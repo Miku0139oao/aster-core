@@ -1511,9 +1511,15 @@ func assertHostInvariants(t *testing.T, c *controller) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	hosts := 0
+	directAddresses, proxyAddresses := 0, 0
 	for addr, address := range c.records {
 		if address.empty() {
 			t.Fatalf("empty address node retained for %s", addr)
+		}
+		if proxy, direct := address.proxyOrDirect(); proxy {
+			proxyAddresses++
+		} else if direct {
+			directAddresses++
 		}
 		if address.extra != nil && len(address.extra) == 0 {
 			t.Fatalf("empty extra map retained for %s", addr)
@@ -1530,6 +1536,9 @@ func assertHostInvariants(t *testing.T, c *controller) {
 	}
 	if uint64(hosts) != c.recordsLen {
 		t.Fatalf("recordsLen=%d actual hosts=%d", c.recordsLen, hosts)
+	}
+	if directAddresses != c.directAddresses || proxyAddresses != c.proxyAddresses {
+		t.Fatalf("decision counters direct=%d/%d proxy=%d/%d", c.directAddresses, directAddresses, c.proxyAddresses, proxyAddresses)
 	}
 	assertLRULocked(t, c)
 }

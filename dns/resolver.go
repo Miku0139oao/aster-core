@@ -81,10 +81,18 @@ func (r *Resolver) LookupIPPrimaryIPv4(ctx context.Context, host string) (ips []
 }
 
 func (r *Resolver) LookupIP(ctx context.Context, host string) (ips []netip.Addr, err error) {
+	if r != nil && !r.ipv6 {
+		return r.lookupIP(ctx, host, D.TypeA)
+	}
+	// The AAAA lookup runs concurrently with A; cancel it when we return
+	// after ipv6Timeout so a slow AAAA upstream does not keep working (and
+	// holding a goroutine) for callers that already have an IPv4 answer.
+	aaaaCtx, cancelAAAA := context.WithCancel(ctx)
+	defer cancelAAAA()
 	ch := make(chan []netip.Addr, 1)
 	go func() {
 		defer close(ch)
-		ip, err := r.lookupIP(ctx, host, D.TypeAAAA)
+		ip, err := r.lookupIP(aaaaCtx, host, D.TypeAAAA)
 		if err != nil {
 			return
 		}
@@ -170,7 +178,7 @@ func (r *Resolver) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.Msg, e
 	}
 	continueFetch := false
 	defer func() {
-		if continueFetch || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		if continueFetch {
 			go func() {
 				ctx, cancel := context.WithTimeout(context.Background(), resolver.DefaultDNSTimeout)
 				defer cancel()
@@ -249,19 +257,15 @@ func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg) (msg *D.M
 		case result = <-ch: // maybe ctxDone and chFinish in same time, get DoChan's result as much as possible
 			break
 		default:
-			go func() { // start a retrying monitor in background
-				result := <-ch
-				ret, err, shared := result.Val, result.Err, result.Shared
-				if err != nil && !shared && ret.Opcode < retryMax { // retry
-					r.group.DoChan(key, fn)
-				}
-			}()
+			// The caller is gone; the shared singleflight call (if any) keeps
+			// running with its own timeout and caches the result. Do not start
+			// a detached retry on the caller's behalf.
 			return nil, ctx.Err()
 		}
 	}
 
 	ret, err, shared := result.Val, result.Err, result.Shared
-	if err != nil && !shared && ret.Opcode < retryMax { // retry
+	if err != nil && !shared && ret.Opcode < retryMax && ctx.Err() == nil { // retry
 		r.group.DoChan(key, fn)
 	}
 

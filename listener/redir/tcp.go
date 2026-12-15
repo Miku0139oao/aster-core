@@ -6,6 +6,7 @@ import (
 	"sync/atomic"
 
 	"github.com/Miku0139oao/aster-core/adapter/inbound"
+	N "github.com/Miku0139oao/aster-core/common/net"
 	"github.com/Miku0139oao/aster-core/component/keepalive"
 	"github.com/Miku0139oao/aster-core/component/mptcp"
 	C "github.com/Miku0139oao/aster-core/constant"
@@ -59,12 +60,9 @@ func New(addr string, tunnel C.Tunnel, additions ...inbound.Addition) (*Listener
 
 	go func() {
 		for {
-			c, err := l.Accept()
-			if err != nil {
-				if rl.closed.Load() {
-					break
-				}
-				continue
+			c, ok := N.AcceptWithBackoff(l, func() bool { return rl.closed.Load() })
+			if !ok {
+				break
 			}
 			go handleRedir(c, tunnel, additions...)
 		}

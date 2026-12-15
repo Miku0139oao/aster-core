@@ -6,6 +6,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	C "github.com/Miku0139oao/aster-core/constant"
 )
@@ -287,5 +288,60 @@ func TestPacketSenderCloseDoesNotStrandInflightSend(t *testing.T) {
 		if got := drops.Load(); got != packets {
 			t.Fatalf("iteration %d drops = %d, want %d", i, got, packets)
 		}
+	}
+}
+
+func TestPacketSenderDestinationMappingsExpireAfterIdleTTL(t *testing.T) {
+	originA := &C.Metadata{DstIP: netip.MustParseAddr("192.0.2.10"), DstPort: 53}
+	originB := &C.Metadata{DstIP: netip.MustParseAddr("192.0.2.11"), DstPort: 443}
+	targetA := &C.Metadata{DstIP: netip.MustParseAddr("198.51.100.10"), DstPort: 53}
+	targetB := &C.Metadata{DstIP: netip.MustParseAddr("198.51.100.11"), DstPort: 443}
+
+	sender := newPacketSender().(*packetSender)
+	t.Cleanup(sender.Close)
+	if !sender.addMapping(originA, targetA) || !sender.addMapping(originB, targetB) {
+		t.Fatal("initial mappings rejected")
+	}
+	keyA := metadataDestinationKey(originA)
+	mappingA := sender.originToTarget[keyA]
+	if mappingA == nil {
+		t.Fatal("second mapping did not promote origin map")
+	}
+	now := time.Now()
+	mappingA.lastUsed = now.Add(-udpDestinationMappingTTL - time.Second)
+	if removed := sender.pruneOriginMappings(now); removed != 1 {
+		t.Fatalf("pruned mappings = %d, want 1", removed)
+	}
+	if sender.originCount() != 1 {
+		t.Fatalf("origin count after expiry = %d, want 1", sender.originCount())
+	}
+	if got := sender.targetAddress(originA); got != nil {
+		t.Fatalf("expired mapping still resolved to %v", got)
+	}
+	if got := sender.RestoreReadFrom(targetA.AddrPort()); got != targetA.AddrPort() {
+		t.Fatalf("expired reverse mapping restored %s", got)
+	}
+	if got := sender.targetAddress(originB); got == nil || got.AddrPort() != targetB.AddrPort() {
+		t.Fatalf("live mapping lost after prune: %v", got)
+	}
+	if got := sender.RestoreReadFrom(targetB.AddrPort()); got != originB.AddrPort() {
+		t.Fatalf("live reverse mapping = %s", got)
+	}
+
+	// Inline single mapping expiry clears both directions.
+	single := newPacketSender().(*packetSender)
+	t.Cleanup(single.Close)
+	if !single.addMapping(originA, targetA) {
+		t.Fatal("single mapping rejected")
+	}
+	single.singleLastUsed = now.Add(-udpDestinationMappingTTL - time.Second)
+	if removed := single.pruneOriginMappings(now); removed != 1 {
+		t.Fatalf("single pruned mappings = %d, want 1", removed)
+	}
+	if single.originCount() != 0 || single.hasSingleRev {
+		t.Fatalf("single mapping not fully expired: origins=%d reverse=%v", single.originCount(), single.hasSingleRev)
+	}
+	if got := single.RestoreReadFrom(targetA.AddrPort()); got != targetA.AddrPort() {
+		t.Fatalf("expired single reverse mapping restored %s", got)
 	}
 }

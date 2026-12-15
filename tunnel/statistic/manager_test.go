@@ -149,10 +149,12 @@ func TestManagerReapCloseIsIdempotent(t *testing.T) {
 	require.True(t, stale.closed)
 	require.Equal(t, 1, stale.closeCount)
 	require.Zero(t, manager.ConnectionCount())
+	require.Zero(t, manager.reapOnce.Size())
 
 	// Simulate handleSocket defer Close after the reaper already closed.
 	require.NoError(t, stale.Close())
 	require.Equal(t, 1, stale.closeCount)
+	require.Zero(t, manager.reapOnce.Size())
 }
 
 func TestManagerReapCloseConcurrentWithHandleSocket(t *testing.T) {
@@ -177,6 +179,25 @@ func TestManagerReapCloseConcurrentWithHandleSocket(t *testing.T) {
 	require.True(t, stale.closed)
 	require.Equal(t, 1, stale.closeCount)
 	require.Zero(t, manager.ConnectionCount())
+	require.Zero(t, manager.reapOnce.Size())
+}
+
+func TestManagerReapCloseAfterExternalCloseLeavesNoEntry(t *testing.T) {
+	manager := &Manager{}
+	stale := newReapTracker(manager, "stale", &TrackerInfo{
+		UUID:          utils.NewUUIDV4(),
+		Start:         time.Now().Add(-time.Minute),
+		UploadTotal:   atomic.NewInt64(0),
+		DownloadTotal: atomic.NewInt64(0),
+		Metadata:      &C.Metadata{NetWork: C.TCP, Type: C.TUN, DstPort: 6651},
+	})
+	manager.Join(stale)
+	// External close (simulating Leave after the reaper snapshotted it).
+	require.NoError(t, stale.Close())
+	// The reaper's late safeReapClose must not leave its once entry behind.
+	manager.safeReapClose(stale)
+	require.Equal(t, 1, stale.closeCount)
+	require.Zero(t, manager.reapOnce.Size())
 }
 
 func TestTrackerEligibleForZeroByteReap(t *testing.T) {

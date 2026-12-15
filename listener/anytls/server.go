@@ -208,12 +208,9 @@ func New(config LC.AnyTLSServer, lc C.InboundListenConfig, tunnel C.Tunnel, addi
 
 		go func() {
 			for {
-				c, err := l.Accept()
-				if err != nil {
-					if sl.closed.Load() {
-						break
-					}
-					continue
+				c, ok := N.AcceptWithBackoff(l, func() bool { return sl.closed.Load() })
+				if !ok {
+					break
 				}
 				go sl.HandleConn(c, h)
 			}

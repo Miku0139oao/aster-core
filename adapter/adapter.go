@@ -7,12 +7,12 @@ import (
 	"net"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Miku0139oao/aster-core/common/atomic"
 	"github.com/Miku0139oao/aster-core/common/queue"
 	"github.com/Miku0139oao/aster-core/common/utils"
-	"github.com/Miku0139oao/aster-core/common/xsync"
 	"github.com/Miku0139oao/aster-core/component/ca"
 	C "github.com/Miku0139oao/aster-core/constant"
 	"github.com/Miku0139oao/aster-core/log"
@@ -24,6 +24,11 @@ var UnifiedDelay = atomic.NewBool(false)
 
 const (
 	defaultHistoriesNum = 10
+	// maxExtraHistories bounds the per-URL delay states kept on each proxy.
+	// The API accepts an arbitrary url for every delay test, so an unbounded
+	// map both retains memory forever and bloats every /proxies response as
+	// the "extra" field grows with each distinct URL ever tested.
+	maxExtraHistories = 8
 )
 
 type internalProxyState struct {
@@ -31,11 +36,83 @@ type internalProxyState struct {
 	history *queue.Queue[C.DelayHistory]
 }
 
+type extraDelayEntry struct {
+	url   string
+	state *internalProxyState
+}
+
+// extraDelayStore is a tiny mutex-guarded LRU of per-URL delay states.
+type extraDelayStore struct {
+	mu      sync.Mutex
+	entries []extraDelayEntry // least recently used first
+}
+
+func newInternalProxyState() *internalProxyState {
+	return &internalProxyState{
+		history: queue.New[C.DelayHistory](defaultHistoriesNum),
+		alive:   atomic.NewBool(true),
+	}
+}
+
+func (s *extraDelayStore) load(url string) (*internalProxyState, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.entries {
+		if s.entries[i].url != url {
+			continue
+		}
+		entry := s.entries[i]
+		copy(s.entries[i:], s.entries[i+1:])
+		s.entries[len(s.entries)-1] = entry
+		return entry.state, true
+	}
+	return nil, false
+}
+
+func (s *extraDelayStore) loadOrStore(url string) *internalProxyState {
+	if state, ok := s.load(url); ok {
+		return state
+	}
+	state := newInternalProxyState()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.entries {
+		if s.entries[i].url == url {
+			return s.entries[i].state
+		}
+	}
+	if len(s.entries) >= maxExtraHistories {
+		copy(s.entries, s.entries[1:])
+		s.entries = s.entries[:len(s.entries)-1]
+	}
+	s.entries = append(s.entries, extraDelayEntry{url: url, state: state})
+	return state
+}
+
+func (s *extraDelayStore) snapshot() map[string]C.ProxyState {
+	s.mu.Lock()
+	entries := append([]extraDelayEntry(nil), s.entries...)
+	s.mu.Unlock()
+	histories := make(map[string]C.ProxyState, len(entries))
+	for _, entry := range entries {
+		queueM := entry.state.history.Copy()
+		var history []C.DelayHistory
+		for _, item := range queueM {
+			history = append(history, item)
+		}
+		histories[entry.url] = C.ProxyState{
+			Alive:   entry.state.alive.Load(),
+			History: history,
+		}
+	}
+	return histories
+}
+
 type Proxy struct {
 	C.ProxyAdapter
 	alive   atomic.Bool
 	history *queue.Queue[C.DelayHistory]
-	extra   xsync.Map[string, *internalProxyState]
+	extra   extraDelayStore
 }
 
 // Adapter implements C.Proxy
@@ -45,7 +122,7 @@ func (p *Proxy) Adapter() C.ProxyAdapter {
 
 // AliveForTestUrl implements C.Proxy
 func (p *Proxy) AliveForTestUrl(url string) bool {
-	if state, ok := p.extra.Load(url); ok {
+	if state, ok := p.extra.load(url); ok {
 		return state.alive.Load()
 	}
 
@@ -78,7 +155,7 @@ func (p *Proxy) DelayHistory() []C.DelayHistory {
 func (p *Proxy) DelayHistoryForTestUrl(url string) []C.DelayHistory {
 	var queueM []C.DelayHistory
 
-	if state, ok := p.extra.Load(url); ok {
+	if state, ok := p.extra.load(url); ok {
 		queueM = state.history.Copy()
 	}
 	histories := []C.DelayHistory{}
@@ -91,26 +168,7 @@ func (p *Proxy) DelayHistoryForTestUrl(url string) []C.DelayHistory {
 // ExtraDelayHistories return all delay histories for each test URL
 // implements C.Proxy
 func (p *Proxy) ExtraDelayHistories() map[string]C.ProxyState {
-	histories := map[string]C.ProxyState{}
-
-	p.extra.Range(func(k string, v *internalProxyState) bool {
-		testUrl := k
-		state := v
-
-		queueM := state.history.Copy()
-		var history []C.DelayHistory
-
-		for _, item := range queueM {
-			history = append(history, item)
-		}
-
-		histories[testUrl] = C.ProxyState{
-			Alive:   state.alive.Load(),
-			History: history,
-		}
-		return true
-	})
-	return histories
+	return p.extra.snapshot()
 }
 
 // LastDelayForTestUrl return last history record of the specified URL. if proxy is not alive, return the max value of uint16.
@@ -121,7 +179,7 @@ func (p *Proxy) LastDelayForTestUrl(url string) (delay uint16) {
 	alive := false
 	var history C.DelayHistory
 
-	if state, ok := p.extra.Load(url); ok {
+	if state, ok := p.extra.load(url); ok {
 		alive = state.alive.Load()
 		history = state.history.Last()
 	}
@@ -179,12 +237,7 @@ func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.In
 			p.history.Pop()
 		}
 
-		state, _ := p.extra.LoadOrStoreFn(url, func() *internalProxyState {
-			return &internalProxyState{
-				history: queue.New[C.DelayHistory](defaultHistoriesNum),
-				alive:   atomic.NewBool(true),
-			}
-		})
+		state := p.extra.loadOrStore(url)
 
 		if !satisfied {
 			record.Delay = 0

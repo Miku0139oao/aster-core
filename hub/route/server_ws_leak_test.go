@@ -94,6 +94,26 @@ func TestWebSocketLogsReleaseSubscriberOnDisconnect(t *testing.T) {
 	require.False(t, log.Enabled(log.DEBUG), "disconnect must release the log subscriber")
 }
 
+func TestWebSocketStreamsCloseOnServerRecreate(t *testing.T) {
+	disconnect, finished := startWebSocketStream(t, "/traffic", traffic)
+	defer disconnect()
+	select {
+	case <-finished:
+		t.Fatal("traffic handler exited before recreate")
+	case <-time.After(50 * time.Millisecond):
+	}
+	ReCreateServer(&Config{})
+	select {
+	case <-finished:
+	case <-time.After(2 * time.Second):
+		t.Fatal("traffic handler did not return after ReCreateServer")
+	}
+	hijackedMu.Lock()
+	remaining := len(hijackedConnections)
+	hijackedMu.Unlock()
+	require.Zero(t, remaining)
+}
+
 func TestWebSocketStreamHandlersExitOnDisconnect(t *testing.T) {
 	tests := []struct {
 		name    string

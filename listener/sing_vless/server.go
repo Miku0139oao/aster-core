@@ -314,12 +314,9 @@ func New(config LC.VlessServer, lc C.InboundListenConfig, tunnel C.Tunnel, addit
 				return
 			}
 			for {
-				c, err := l.Accept()
-				if err != nil {
-					if sl.closed.Load() {
-						break
-					}
-					continue
+				c, ok := N.AcceptWithBackoff(l, func() bool { return sl.closed.Load() })
+				if !ok {
+					break
 				}
 
 				go sl.HandleConn(c, tunnel)

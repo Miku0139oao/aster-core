@@ -5,6 +5,7 @@ import (
 	"errors"
 	stdnet "net"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -177,6 +178,128 @@ func TestConnectionTrackingListenerRemovesAndClosesAcceptedConnections(t *testin
 	listener.CloseConnections()
 	require.Empty(t, listener.conns)
 	assertPeerClosed(t, client2)
+}
+
+type scriptedListener struct {
+	mu        sync.Mutex
+	events    []any // stdnet.Conn or error
+	closed    chan struct{}
+	closeOnce sync.Once
+	calls     int
+}
+
+func newScriptedListener(events ...any) *scriptedListener {
+	return &scriptedListener{events: events, closed: make(chan struct{})}
+}
+
+func (l *scriptedListener) Accept() (stdnet.Conn, error) {
+	l.mu.Lock()
+	l.calls++
+	if len(l.events) > 0 {
+		event := l.events[0]
+		l.events = l.events[1:]
+		l.mu.Unlock()
+		if conn, ok := event.(stdnet.Conn); ok {
+			return conn, nil
+		}
+		return nil, event.(error)
+	}
+	l.mu.Unlock()
+	<-l.closed
+	return nil, stdnet.ErrClosed
+}
+
+func (l *scriptedListener) Close() error {
+	l.closeOnce.Do(func() { close(l.closed) })
+	return nil
+}
+
+func (l *scriptedListener) Addr() stdnet.Addr { return fakeAddr("scripted") }
+
+func (l *scriptedListener) callCount() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.calls
+}
+
+func TestHandleContextListenerRetriesTransientAcceptError(t *testing.T) {
+	server, client := stdnet.Pipe()
+	defer client.Close()
+	base := newScriptedListener(syscall.EMFILE, server)
+	listener := NewHandleContextListener(context.Background(), base, func(_ context.Context, conn stdnet.Conn) (stdnet.Conn, error) {
+		return conn, nil
+	}, nil)
+	defer listener.Close()
+
+	result := make(chan struct {
+		conn stdnet.Conn
+		err  error
+	}, 1)
+	go func() {
+		conn, err := listener.Accept()
+		result <- struct {
+			conn stdnet.Conn
+			err  error
+		}{conn, err}
+	}()
+	select {
+	case got := <-result:
+		require.NoError(t, got.err)
+		require.NotNil(t, got.conn)
+		_ = got.conn.Close()
+	case <-time.After(time.Second):
+		t.Fatal("accept did not recover after transient EMFILE")
+	}
+	require.GreaterOrEqual(t, base.callCount(), 2)
+}
+
+func TestHandleContextListenerTerminalAcceptErrorStopsAccept(t *testing.T) {
+	base := newScriptedListener(syscall.EMFILE, stdnet.ErrClosed)
+	listener := NewHandleContextListener(context.Background(), base, func(_ context.Context, conn stdnet.Conn) (stdnet.Conn, error) {
+		return conn, nil
+	}, nil)
+	defer listener.Close()
+
+	result := make(chan error, 1)
+	go func() {
+		_, err := listener.Accept()
+		result <- err
+	}()
+	select {
+	case err := <-result:
+		require.ErrorIs(t, err, stdnet.ErrClosed)
+	case <-time.After(time.Second):
+		t.Fatal("terminal accept error did not unblock Accept")
+	}
+	// A second Accept must also report net.ErrClosed rather than blocking or
+	// returning the stale transient error.
+	_, err := listener.Accept()
+	require.ErrorIs(t, err, stdnet.ErrClosed)
+}
+
+func TestAcceptWithBackoffRecoversAndExitsOnClosed(t *testing.T) {
+	server, client := stdnet.Pipe()
+	defer client.Close()
+	base := newScriptedListener(syscall.EMFILE, syscall.ENOBUFS, server)
+	conn, ok := AcceptWithBackoff(base, func() bool { return false })
+	require.True(t, ok)
+	require.NotNil(t, conn)
+	_ = conn.Close()
+	require.Equal(t, 3, base.callCount())
+
+	base2 := newScriptedListener(syscall.EMFILE, stdnet.ErrClosed)
+	_, ok = AcceptWithBackoff(base2, func() bool { return false })
+	require.False(t, ok)
+
+	base3 := newScriptedListener()
+	closed := make(chan struct{})
+	go func() {
+		<-closed
+		_ = base3.Close()
+	}()
+	go func() { time.Sleep(10 * time.Millisecond); close(closed) }()
+	_, ok = AcceptWithBackoff(base3, func() bool { return false })
+	require.False(t, ok)
 }
 
 func TestHandleContextListenerReleasesSuccessfulTrackedConnection(t *testing.T) {

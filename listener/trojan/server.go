@@ -257,12 +257,9 @@ func New(config LC.TrojanServer, lc C.InboundListenConfig, tunnel C.Tunnel, addi
 				return
 			}
 			for {
-				c, err := l.Accept()
-				if err != nil {
-					if created.closed.Load() {
-						break
-					}
-					continue
+				c, ok := N.AcceptWithBackoff(l, func() bool { return created.closed.Load() })
+				if !ok {
+					break
 				}
 
 				go created.HandleConn(c, tunnel, additions...)

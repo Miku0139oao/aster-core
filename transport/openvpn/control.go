@@ -12,6 +12,10 @@ import (
 	"github.com/Miku0139oao/aster-core/common/pool"
 )
 
+// controlRecvWindow bounds how far ahead of the expected reliable MessageID
+// out-of-order control packets may be buffered.
+const controlRecvWindow = uint32(64)
+
 type PacketIO interface {
 	ReadPacket(ctx context.Context) ([]byte, error)
 	WritePacket(ctx context.Context, packet []byte) error
@@ -244,6 +248,18 @@ func (c *ControlChannel) read(ctx context.Context, watchSoftReset bool) (*Contro
 		if c.remote == (SessionID{}) && packet.LocalSession != c.local {
 			c.remote = packet.LocalSession
 		}
+		if c.remote != (SessionID{}) && packet.LocalSession != c.remote {
+			// Packet from another session (stale peer, spoofed/replayed
+			// packet): ignore without touching reliable state.
+			c.mu.Unlock()
+			continue
+		}
+		if packet.KeyID != c.keyID {
+			// Packet from another key epoch. A legitimate server-initiated
+			// rekey soft reset is consumed by the watch path above, never here.
+			c.mu.Unlock()
+			continue
+		}
 		for _, ackID := range packet.AckIDs {
 			delete(c.pending, ackID)
 		}
@@ -261,10 +277,14 @@ func (c *ControlChannel) read(ctx context.Context, watchSoftReset bool) (*Contro
 			deliver = packet
 			c.recvMessage++
 		default:
-			if _, exists := c.recvPending[packet.MessageID]; !exists {
-				c.recvPending[packet.MessageID] = packet
+			// Bounded reliable receive window: never retain out-of-order
+			// packets far beyond the expected MessageID.
+			if packet.MessageID-c.recvMessage < controlRecvWindow {
+				if _, exists := c.recvPending[packet.MessageID]; !exists {
+					c.recvPending[packet.MessageID] = packet
+				}
+				sendAck = true
 			}
-			sendAck = true
 		}
 
 		c.mu.Unlock()

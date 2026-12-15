@@ -205,6 +205,36 @@ func (t tunnel) RuleProviders() map[string]P.RuleProvider {
 	return routingState.Load().ruleProviders
 }
 
+// RuleProviderReferenced reports whether any active rule (including rules
+// nested inside logical rules or sub-rules) references the named rule provider.
+// A provider update that no rule consumes cannot change routing decisions, so
+// callers can skip flushing learned kernel-direct state for it.
+func RuleProviderReferenced(name string) bool {
+	state := routingState.Load()
+	if state == nil {
+		return true
+	}
+	contains := func(rules []C.Rule) bool {
+		for _, rule := range rules {
+			for _, providerName := range rule.ProviderNames() {
+				if providerName == name {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	if contains(state.rules) {
+		return true
+	}
+	for _, rules := range state.subRules {
+		if contains(rules) {
+			return true
+		}
+	}
+	return false
+}
+
 func (t tunnel) RuleUpdateCallback() *utils.Callback[P.RuleProvider] {
 	return ruleUpdateCallback
 }

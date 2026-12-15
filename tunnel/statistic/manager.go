@@ -304,6 +304,11 @@ func (m *Manager) safeReapClose(c Tracker) {
 	once.Do(func() {
 		_ = c.Close()
 	})
+	// A normal Leave between the reaper's Range snapshot and this call has
+	// already deleted its key, so deleting here as well guarantees the entry
+	// inserted above never outlives the close attempt (UUIDs are unique, so
+	// the map would otherwise grow forever under connection churn).
+	m.reapOnce.Delete(info.UUID)
 }
 
 func trackerEligibleForZeroByteReap(info *TrackerInfo, now time.Time) bool {

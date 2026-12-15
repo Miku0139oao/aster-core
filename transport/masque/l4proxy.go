@@ -2,6 +2,7 @@ package masque
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"unsafe"
@@ -98,20 +99,55 @@ func (c *L4Client) DialContext(ctx context.Context, network, address string) (ne
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodConnect, "https://"+address, nil)
 	if err != nil {
+		abortRequestStream(stream)
 		return nil, err
 	}
 	req.Host = address
-	if err = stream.SendRequestHeader(req); err != nil {
+	callbackDone := make(chan struct{})
+	stop := contextutils.AfterFunc(ctx, func() {
+		defer close(callbackDone)
+		abortRequestStream(stream)
+	})
+	// finishError releases the header-exchange cancellation hook and aborts
+	// the stream unless it was returned to the caller. Without this every
+	// rejected or failed CONNECT leaves an open HTTP/3 stream tracked by the
+	// shared connection until it closes.
+	finishError := func(err error) (net.Conn, error) {
+		if stop() {
+			abortRequestStream(stream)
+		} else {
+			<-callbackDone
+		}
+		if clientConn.Context().Err() != nil || errors.Is(err, net.ErrClosed) {
+			_ = c.closeConn(clientConn)
+		}
 		return nil, err
+	}
+	if err = stream.SendRequestHeader(req); err != nil {
+		return finishError(err)
 	}
 	response, err := stream.ReadResponse()
 	if err != nil {
-		return nil, err
+		return finishError(err)
 	}
 	if response.StatusCode < 200 || response.StatusCode > 299 {
-		return nil, fmt.Errorf("CONNECT rejected with status %d", response.StatusCode)
+		return finishError(fmt.Errorf("CONNECT rejected with status %d", response.StatusCode))
+	}
+	if !stop() {
+		<-callbackDone
+		abortRequestStream(stream)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		return nil, context.Canceled
 	}
 	return &l4StreamConn{stream, clientConn}, nil
+}
+
+func abortRequestStream(stream *http3.RequestStream) {
+	code := quic.StreamErrorCode(http3.ErrCodeRequestCanceled)
+	stream.CancelRead(code)
+	stream.CancelWrite(code)
 }
 
 type l4StreamConn struct {

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/Miku0139oao/aster-core/adapter/inbound"
+	N "github.com/Miku0139oao/aster-core/common/net"
 	"github.com/Miku0139oao/aster-core/component/ca"
 	"github.com/Miku0139oao/aster-core/component/ech"
 	C "github.com/Miku0139oao/aster-core/constant"
@@ -324,12 +325,9 @@ func New(config LC.VmessServer, lc C.InboundListenConfig, tunnel C.Tunnel, addit
 				return
 			}
 			for {
-				c, err := l.Accept()
-				if err != nil {
-					if created.closed.Load() {
-						break
-					}
-					continue
+				c, ok := N.AcceptWithBackoff(l, func() bool { return created.closed.Load() })
+				if !ok {
+					break
 				}
 
 				go created.HandleConn(c, tunnel)

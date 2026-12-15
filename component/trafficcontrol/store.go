@@ -219,51 +219,115 @@ func (s *Store) Load() (map[string]*policyState, map[string]*reportSeries, int64
 	return states, reports, checkpoint, err
 }
 
+type dirtyPolicy struct {
+	id    string
+	state *policyState
+	seq   uint64
+	data  []byte
+}
+
+type dirtyReport struct {
+	key    string
+	series *reportSeries
+	seq    uint64
+	data   []byte
+}
+
+// Save persists only entries whose dirtySeq changed since the previous save.
+// Every checkpoint used to JSON+zstd encode and rewrite every policy and report
+// series (including full multi-week histories), growing CPU and flash I/O with
+// total accumulated history. Removed entries are deleted from the buckets
+// directly instead of deleting and recreating the buckets.
 func (s *Store) Save(states map[string]*policyState, reports map[string]*reportSeries, checkpoint int64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	stateKeys := make(map[string]struct{}, len(states))
+	var dirtyPolicies []dirtyPolicy
+	for id, state := range states {
+		stateKeys[id] = struct{}{}
+		state.mu.Lock()
+		seq := state.dirtySeq
+		if seq == 0 {
+			state.mu.Unlock()
+			continue
+		}
+		persisted := persistedPolicy{ID: state.ID, Identity: state.Identity, Generation: state.Generation, Counters: state.Counters, Buckets: cloneCountersMap(state.Buckets), OverQuota: state.OverQuota.Load(), LastUpdated: state.LastUpdated, LastReset: state.LastReset, LastSeen: state.LastSeen}
+		state.mu.Unlock()
+		encoded, _, err := s.encodeJSON(persisted)
+		if err != nil {
+			return err
+		}
+		dirtyPolicies = append(dirtyPolicies, dirtyPolicy{id: id, state: state, seq: seq, data: encoded})
+	}
+
+	reportKeys := make(map[string]struct{}, len(reports))
+	var dirtyReports []dirtyReport
+	for key, series := range reports {
+		reportKeys[key] = struct{}{}
+		series.mu.Lock()
+		seq := series.dirtySeq
+		if seq == 0 {
+			series.mu.Unlock()
+			continue
+		}
+		persisted := persistedReport{Key: series.Key, Updated: series.Updated, Hourly: cloneCountersMap(series.Hourly), Daily: cloneCountersMap(series.Daily), Monthly: cloneCountersMap(series.Monthly), Rolled: cloneBoolMap(series.Rolled)}
+		series.mu.Unlock()
+		encoded, _, err := s.encodeJSON(persisted)
+		if err != nil {
+			return err
+		}
+		dirtyReports = append(dirtyReports, dirtyReport{key: key, series: series, seq: seq, data: encoded})
+	}
+
 	var uncompressed int64
 	err := s.db.Update(func(tx *bbolt.Tx) error {
-		if err := replaceBucket(tx, policiesBucket, func(bucket *bbolt.Bucket) error {
-			for id, state := range states {
-				state.mu.Lock()
-				persisted := persistedPolicy{ID: state.ID, Identity: state.Identity, Generation: state.Generation, Counters: state.Counters, Buckets: cloneCountersMap(state.Buckets), OverQuota: state.OverQuota.Load(), LastUpdated: state.LastUpdated, LastReset: state.LastReset, LastSeen: state.LastSeen}
-				state.mu.Unlock()
-				encoded, rawSize, err := s.encodeJSON(persisted)
-				if err != nil {
-					return err
-				}
-				uncompressed += int64(rawSize)
-				if err := bucket.Put([]byte(id), encoded); err != nil {
-					return err
-				}
-			}
-			return nil
-		}); err != nil {
+		policyBucket, err := tx.CreateBucketIfNotExists(policiesBucket)
+		if err != nil {
 			return err
 		}
-		if err := replaceBucket(tx, reportsBucket, func(bucket *bbolt.Bucket) error {
-			for key, series := range reports {
-				series.mu.Lock()
-				persisted := persistedReport{Key: series.Key, Updated: series.Updated, Hourly: cloneCountersMap(series.Hourly), Daily: cloneCountersMap(series.Daily), Monthly: cloneCountersMap(series.Monthly), Rolled: cloneBoolMap(series.Rolled)}
-				series.mu.Unlock()
-				encoded, rawSize, err := s.encodeJSON(persisted)
-				if err != nil {
-					return err
-				}
-				uncompressed += int64(rawSize)
-				if err := bucket.Put([]byte(key), encoded); err != nil {
-					return err
-				}
-			}
-			return nil
-		}); err != nil {
+		if err := pruneMissingKeys(policyBucket, stateKeys); err != nil {
 			return err
 		}
-		return tx.Bucket(metaBucket).Put(checkpointKey, uint64Bytes(uint64(checkpoint)))
+		for _, item := range dirtyPolicies {
+			if err := policyBucket.Put([]byte(item.id), item.data); err != nil {
+				return err
+			}
+		}
+		reportBucket, err := tx.CreateBucketIfNotExists(reportsBucket)
+		if err != nil {
+			return err
+		}
+		if err := pruneMissingKeys(reportBucket, reportKeys); err != nil {
+			return err
+		}
+		for _, item := range dirtyReports {
+			if err := reportBucket.Put([]byte(item.key), item.data); err != nil {
+				return err
+			}
+		}
+		if err := tx.Bucket(metaBucket).Put(checkpointKey, uint64Bytes(uint64(checkpoint))); err != nil {
+			return err
+		}
+		uncompressed = sumBucketRawSize(policyBucket) + sumBucketRawSize(reportBucket)
+		return nil
 	})
 	if err != nil {
 		return err
+	}
+	for _, item := range dirtyPolicies {
+		item.state.mu.Lock()
+		if item.state.dirtySeq == item.seq {
+			item.state.dirtySeq = 0
+		}
+		item.state.mu.Unlock()
+	}
+	for _, item := range dirtyReports {
+		item.series.mu.Lock()
+		if item.series.dirtySeq == item.seq {
+			item.series.dirtySeq = 0
+		}
+		item.series.mu.Unlock()
 	}
 	s.uncompressed.Store(uncompressed)
 	s.saveCount++
@@ -276,6 +340,35 @@ func (s *Store) Save(states map[string]*policyState, reports map[string]*reportS
 		return fmt.Errorf("%w: %d bytes exceeds %d", ErrStoreLimit, size, s.maxSize)
 	}
 	return nil
+}
+
+func pruneMissingKeys(bucket *bbolt.Bucket, keep map[string]struct{}) error {
+	var stale [][]byte
+	cursor := bucket.Cursor()
+	for key, _ := cursor.First(); key != nil; key, _ = cursor.Next() {
+		if _, exists := keep[string(key)]; !exists {
+			stale = append(stale, append([]byte(nil), key...))
+		}
+	}
+	for _, key := range stale {
+		if err := bucket.Delete(key); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func sumBucketRawSize(bucket *bbolt.Bucket) int64 {
+	var total int64
+	cursor := bucket.Cursor()
+	for _, value := cursor.First(); value != nil; _, value = cursor.Next() {
+		if len(value) >= 12 {
+			total += int64(binary.BigEndian.Uint32(value[4:8]))
+		} else {
+			total += int64(len(value))
+		}
+	}
+	return total
 }
 
 func replaceBucket(tx *bbolt.Tx, name []byte, fill func(*bbolt.Bucket) error) error {

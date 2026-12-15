@@ -11,7 +11,6 @@ import (
 	"github.com/Miku0139oao/aster-core/component/resolver"
 
 	"go4.org/netipx"
-	"golang.org/x/exp/slices"
 )
 
 const (
@@ -53,6 +52,82 @@ type addressRecords struct {
 	addr       netip.Addr
 	older      *addressRecords // toward lruCold
 	newer      *addressRecords // toward lruHot
+}
+
+// expiryEntry schedules one host record's deadline. Entries are invalidated
+// lazily: a refreshed record keeps an older entry in the heap, and the expiry
+// path discards any entry whose deadline no longer matches the live record.
+type expiryEntry struct {
+	addr    netip.Addr
+	host    string
+	expires time.Time
+}
+
+type expiryHeap []expiryEntry
+
+func (h *expiryHeap) push(entry expiryEntry) {
+	*h = append(*h, entry)
+	i := len(*h) - 1
+	for i > 0 {
+		parent := (i - 1) / 2
+		if !(*h)[i].expires.Before((*h)[parent].expires) {
+			break
+		}
+		(*h)[i], (*h)[parent] = (*h)[parent], (*h)[i]
+		i = parent
+	}
+}
+
+func (h *expiryHeap) pop() expiryEntry {
+	old := *h
+	top := old[0]
+	last := len(old) - 1
+	old[0] = old[last]
+	old[last] = expiryEntry{}
+	old = old[:last]
+	*h = old
+	if last == 0 {
+		return top
+	}
+	i := 0
+	for {
+		left := i*2 + 1
+		if left >= len(old) {
+			break
+		}
+		smallest := left
+		if right := left + 1; right < len(old) && old[right].expires.Before(old[left].expires) {
+			smallest = right
+		}
+		if !old[smallest].expires.Before(old[i].expires) {
+			break
+		}
+		old[i], old[smallest] = old[smallest], old[i]
+		i = smallest
+	}
+	return top
+}
+
+func expiryHeapify(entries []expiryEntry) expiryHeap {
+	h := expiryHeap(entries)
+	for i := len(h)/2 - 1; i >= 0; i-- {
+		for j := i; ; {
+			left := j*2 + 1
+			if left >= len(h) {
+				break
+			}
+			smallest := left
+			if right := left + 1; right < len(h) && h[right].expires.Before(h[left].expires) {
+				smallest = right
+			}
+			if !h[smallest].expires.Before(h[j].expires) {
+				break
+			}
+			h[j], h[smallest] = h[smallest], h[j]
+			j = smallest
+		}
+	}
+	return h
 }
 
 func (a *addressRecords) lookup(host string) (record, bool) {
@@ -192,29 +267,32 @@ type ControllerStatus struct {
 }
 
 type controller struct {
-	mu           sync.Mutex
-	classifierMu sync.Mutex
-	classifier   Classifier
-	sink         Sink
-	records      map[netip.Addr]*addressRecords
-	maxEntries   uint32
-	maxRecords   uint64
-	recordsLen   uint64
-	lruHot       *addressRecords
-	lruCold      *addressRecords
-	evictions    uint64
-	lastDirect   []netip.Prefix
-	lastProxy    []netip.Prefix
-	nextExpiry   time.Time
-	generation   uint64
-	applied      uint64
-	flushSeq     uint64
-	applyWaiters map[uint64]chan struct{}
-	closed       bool
-	stop         chan struct{}
-	done         chan struct{}
-	publishReqs  chan publishRequest
-	closeOnce    sync.Once
+	mu              sync.Mutex
+	classifierMu    sync.Mutex
+	classifier      Classifier
+	sink            Sink
+	records         map[netip.Addr]*addressRecords
+	maxEntries      uint32
+	maxRecords      uint64
+	recordsLen      uint64
+	lruHot          *addressRecords
+	lruCold         *addressRecords
+	evictions       uint64
+	directAddresses int
+	proxyAddresses  int
+	lastDirect      *netipx.IPSet
+	lastProxy       *netipx.IPSet
+	nextExpiry      time.Time
+	expiry          expiryHeap
+	generation      uint64
+	applied         uint64
+	flushSeq        uint64
+	applyWaiters    map[uint64]chan struct{}
+	closed          bool
+	stop            chan struct{}
+	done            chan struct{}
+	publishReqs     chan publishRequest
+	closeOnce       sync.Once
 }
 
 var activeControllers atomic.Int64
@@ -409,6 +487,7 @@ func (c *controller) observe(host string, answers []DNSAnswer) {
 				}
 				// A new PROXY host must be recorded, but still-valid PROXY
 				// observations stay. Drop DIRECT hosts on this address first.
+				beforeProxy, beforeDirect := addressDecision(address)
 				before := c.recordsLen
 				c.dropDirectHostsLocked(address)
 				if address.empty() {
@@ -417,13 +496,20 @@ func (c *controller) observe(host string, answers []DNSAnswer) {
 					address = nil
 				}
 				if c.recordsLen != before {
-					dirty = true
+					afterProxy, afterDirect := addressDecision(address)
+					if c.recordDecisionChangeLocked(beforeProxy, beforeDirect, afterProxy, afterDirect) {
+						dirty = true
+					}
 				}
 				if address != nil && c.recordsLen >= c.maxRecords {
+					beforeProxy, beforeDirect := addressDecision(address)
 					if !c.dropOldestHostLocked(address, item.expires) {
 						continue
 					}
-					dirty = true
+					afterProxy, afterDirect := addressDecision(address)
+					if c.recordDecisionChangeLocked(beforeProxy, beforeDirect, afterProxy, afterDirect) {
+						dirty = true
+					}
 				}
 			}
 			if address == nil && c.recordsLen >= c.maxRecords {
@@ -450,18 +536,22 @@ func (c *controller) observe(host string, answers []DNSAnswer) {
 			address = &addressRecords{addr: item.addr}
 			c.records[item.addr] = address
 		}
+		beforeProxy, beforeDirect := addressDecision(address)
 		c.touchLocked(address)
 		prev, exists := address.upsert(host, record{direct: item.direct, expires: item.expires})
 		if !exists {
 			c.recordsLen++
-			dirty = true
-		} else if prev.direct != item.direct {
+		}
+		afterProxy, afterDirect := addressDecision(address)
+		if c.recordDecisionChangeLocked(beforeProxy, beforeDirect, afterProxy, afterDirect) {
 			dirty = true
 		}
-		if c.nextExpiry.IsZero() || item.expires.Before(c.nextExpiry) {
-			c.nextExpiry = item.expires
+		if !exists || !prev.expires.Equal(item.expires) {
+			c.scheduleExpiryLocked(item.addr, host, item.expires)
 		}
 	}
+	c.advanceExpiryLocked()
+	c.compactExpiryIfNeededLocked()
 	var sets DecisionSets
 	var generation uint64
 	var changed bool
@@ -526,10 +616,10 @@ func (c *controller) refreshExistingLocked(host string, answers []DNSAnswer, now
 		prev, _ := address.lookup(host)
 		address.setExisting(host, record{direct: prev.direct, expires: expires})
 		c.touchLocked(address)
-		if c.nextExpiry.IsZero() || expires.Before(c.nextExpiry) {
-			c.nextExpiry = expires
-		}
+		c.scheduleExpiryLocked(addr, host, expires)
 	}
+	c.advanceExpiryLocked()
+	c.compactExpiryIfNeededLocked()
 	generation := c.generation
 	if generation <= atomic.LoadUint64(&c.applied) {
 		return true, nil
@@ -593,52 +683,197 @@ func (c *controller) expireLoop() {
 	}
 }
 
+// scheduleExpiryLocked adds a deadline for one host record. Refreshed records
+// leave their previous heap entry behind; it is discarded lazily when its
+// deadline arrives or when the top of the heap no longer matches the record.
+func (c *controller) scheduleExpiryLocked(addr netip.Addr, host string, expires time.Time) {
+	c.expiry.push(expiryEntry{addr: addr, host: host, expires: expires})
+	if c.nextExpiry.IsZero() || expires.Before(c.nextExpiry) {
+		c.nextExpiry = expires
+	}
+}
+
+// advanceExpiryLocked drops stale heap tops (records refreshed or removed
+// since their entry was scheduled) and refreshes nextExpiry from the live
+// minimum. It is O(stale entries popped), not a full record scan.
+func (c *controller) advanceExpiryLocked() {
+	for len(c.expiry) > 0 {
+		top := c.expiry[0]
+		address := c.records[top.addr]
+		if address != nil {
+			if rec, exists := address.lookup(top.host); exists && rec.expires.Equal(top.expires) {
+				break
+			}
+		}
+		c.expiry.pop()
+	}
+	if len(c.expiry) == 0 {
+		c.nextExpiry = time.Time{}
+	} else {
+		c.nextExpiry = c.expiry[0].expires
+	}
+}
+
+// compactExpiryIfNeededLocked bounds the heap: heavy TTL refreshes leave stale
+// entries until their old deadline, so rebuild once they outnumber live
+// records two-to-one. Amortized O(1) per scheduled entry.
+func (c *controller) compactExpiryIfNeededLocked() {
+	if len(c.expiry) <= 2*int(c.recordsLen)+64 {
+		return
+	}
+	entries := make([]expiryEntry, 0, int(c.recordsLen))
+	for addr, address := range c.records {
+		address.forEach(func(host string, rec record) bool {
+			entries = append(entries, expiryEntry{addr: addr, host: host, expires: rec.expires})
+			return true
+		})
+	}
+	c.expiry = expiryHeapify(entries)
+	if len(c.expiry) == 0 {
+		c.nextExpiry = time.Time{}
+	} else {
+		c.nextExpiry = c.expiry[0].expires
+	}
+}
+
+// removeExpiredLocked reports whether the DIRECT/PROXY address decisions
+// changed, not merely whether a host record disappeared: host-only changes
+// cannot alter the published sets.
 func (c *controller) removeExpiredLocked(now time.Time) bool {
 	if len(c.records) == 0 {
 		c.nextExpiry = time.Time{}
+		c.expiry = c.expiry[:0]
 		return false
 	}
-	if !c.nextExpiry.IsZero() && now.Before(c.nextExpiry) {
+	if c.nextExpiry.IsZero() {
+		// nextExpiry is only zero here when records exist but a test (or direct
+		// fixture mutation) forced an immediate scan. Rebuild the heap from the
+		// surviving records so the deadline index heals.
+		return c.scanExpiredLocked(now)
+	}
+	if now.Before(c.nextExpiry) {
 		return false
 	}
 
-	changed := false
-	nextExpiry := time.Time{}
+	dirty := false
+	for len(c.expiry) > 0 && !c.expiry[0].expires.After(now) {
+		entry := c.expiry.pop()
+		address := c.records[entry.addr]
+		if address == nil {
+			continue
+		}
+		rec, exists := address.lookup(entry.host)
+		if !exists || !rec.expires.Equal(entry.expires) {
+			continue // refreshed since this entry was scheduled
+		}
+		beforeProxy, beforeDirect := addressDecision(address)
+		if !address.remove(entry.host) {
+			continue
+		}
+		c.decRecordsLenLocked(1)
+		if address.empty() {
+			c.unlinkLRULocked(address)
+			delete(c.records, entry.addr)
+		}
+		afterProxy, afterDirect := addressDecision(address)
+		if c.recordDecisionChangeLocked(beforeProxy, beforeDirect, afterProxy, afterDirect) {
+			dirty = true
+		}
+	}
+	c.advanceExpiryLocked()
+	c.compactExpiryIfNeededLocked()
+	return dirty
+}
+
+// scanExpiredLocked is the full rescan fallback used when a fixture backdates
+// record deadlines and clears nextExpiry to force expiry. It also rebuilds the
+// deadline heap from the surviving records.
+func (c *controller) scanExpiredLocked(now time.Time) bool {
+	dirty := false
+	entries := make([]expiryEntry, 0, len(c.records))
 	for addr, address := range c.records {
+		beforeProxy, beforeDirect := addressDecision(address)
+		changed := false
 		if address.extra != nil {
 			for host, item := range address.extra {
 				if !item.expires.After(now) {
 					delete(address.extra, host)
 					c.decRecordsLenLocked(1)
 					changed = true
-					continue
-				}
-				if nextExpiry.IsZero() || item.expires.Before(nextExpiry) {
-					nextExpiry = item.expires
 				}
 			}
 			if len(address.extra) == 0 {
 				address.extra = nil
 			}
 		}
-		if address.hasPrimary {
-			if !address.rec.expires.After(now) {
-				address.clearPrimary()
-				address.promoteFromExtra()
-				c.decRecordsLenLocked(1)
-				changed = true
-			}
+		if address.hasPrimary && !address.rec.expires.After(now) {
+			address.clearPrimary()
+			address.promoteFromExtra()
+			c.decRecordsLenLocked(1)
+			changed = true
 		}
-		if address.hasPrimary && (nextExpiry.IsZero() || address.rec.expires.Before(nextExpiry)) {
-			nextExpiry = address.rec.expires
+		if changed {
+			afterProxy, afterDirect := addressDecision(address)
+			if c.recordDecisionChangeLocked(beforeProxy, beforeDirect, afterProxy, afterDirect) {
+				dirty = true
+			}
 		}
 		if address.empty() {
 			c.unlinkLRULocked(address)
 			delete(c.records, addr)
+			continue
+		}
+		address.forEach(func(host string, rec record) bool {
+			entries = append(entries, expiryEntry{addr: addr, host: host, expires: rec.expires})
+			return true
+		})
+	}
+	c.expiry = expiryHeapify(entries)
+	if len(c.expiry) == 0 {
+		c.nextExpiry = time.Time{}
+	} else {
+		c.nextExpiry = c.expiry[0].expires
+	}
+	return dirty
+}
+
+func addressDecision(address *addressRecords) (proxy, direct bool) {
+	if address == nil {
+		return false, false
+	}
+	proxy, direct = address.proxyOrDirect()
+	// Proxy wins when domains of both directions share an address, matching
+	// buildSetsLocked; collapse the aggregate to one effective decision so
+	// change detection and status counters see a transition only on a real
+	// DIRECT<->PROXY flip.
+	if proxy {
+		return true, false
+	}
+	return false, direct
+}
+
+// recordDecisionChangeLocked updates the aggregate DIRECT/PROXY address
+// counters that back Statuses and reports whether the address's effective
+// decision changed.
+func (c *controller) recordDecisionChangeLocked(beforeProxy, beforeDirect, afterProxy, afterDirect bool) bool {
+	if beforeProxy == afterProxy && beforeDirect == afterDirect {
+		return false
+	}
+	if beforeProxy != afterProxy {
+		if afterProxy {
+			c.proxyAddresses++
+		} else {
+			c.proxyAddresses--
 		}
 	}
-	c.nextExpiry = nextExpiry
-	return changed
+	if beforeDirect != afterDirect {
+		if afterDirect {
+			c.directAddresses++
+		} else {
+			c.directAddresses--
+		}
+	}
+	return true
 }
 
 func (c *controller) touchLocked(address *addressRecords) {
@@ -723,9 +958,11 @@ func (c *controller) evictOldestLocked() bool {
 		c.healRecordsLenLocked()
 		return false
 	}
+	oldProxy, oldDirect := addressDecision(address)
 	c.decRecordsLenLocked(uint64(address.lenHosts()))
 	delete(c.records, address.addr)
 	c.unlinkLRULocked(address)
+	c.recordDecisionChangeLocked(oldProxy, oldDirect, false, false)
 	c.evictions++
 	return true
 }
@@ -776,29 +1013,37 @@ func (c *controller) status() ControllerStatus {
 	if c.closed {
 		return ControllerStatus{}
 	}
-	status := ControllerStatus{MaxEntries: c.maxEntries, MaxRecords: uint32(c.maxRecords), LearnedAddresses: len(c.records), LearnedDomains: int(c.recordsLen), Evictions: c.evictions}
-	for _, address := range c.records {
-		proxy, direct := address.proxyOrDirect()
-		if proxy {
-			status.ProxyAddresses++
-		} else if direct {
-			status.DirectAddresses++
-		}
-	}
+	// The aggregate counters are maintained on every decision change, so a
+	// status poll no longer walks all learned records while holding c.mu.
+	status := ControllerStatus{MaxEntries: c.maxEntries, MaxRecords: uint32(c.maxRecords), LearnedAddresses: len(c.records), LearnedDomains: int(c.recordsLen), Evictions: c.evictions, DirectAddresses: c.directAddresses, ProxyAddresses: c.proxyAddresses}
 	return status
 }
 
 func (c *controller) changedSetsLocked() (DecisionSets, uint64, bool) {
 	sets := c.buildSetsLocked()
-	direct := sets.Direct.Prefixes()
-	proxy := sets.Proxy.Prefixes()
-	if slices.Equal(direct, c.lastDirect) && slices.Equal(proxy, c.lastProxy) {
+	if ipSetEqual(sets.Direct, c.lastDirect) && ipSetEqual(sets.Proxy, c.lastProxy) {
 		return DecisionSets{}, c.generation, false
 	}
-	c.lastDirect = append(c.lastDirect[:0], direct...)
-	c.lastProxy = append(c.lastProxy[:0], proxy...)
+	// The sets are immutable, so retaining them avoids copying Prefixes on
+	// every publish and makes the next comparison a range-list scan.
+	c.lastDirect = sets.Direct
+	c.lastProxy = sets.Proxy
 	c.generation++
 	return sets, c.generation, true
+}
+
+func ipSetEqual(a, b *netipx.IPSet) bool {
+	if a == nil {
+		a = &netipx.IPSet{}
+	}
+	if b == nil {
+		b = &netipx.IPSet{}
+	}
+	return a.Equal(b)
+}
+
+func ipSetEmpty(s *netipx.IPSet) bool {
+	return ipSetEqual(s, &netipx.IPSet{})
 }
 
 type publishRequest struct {
@@ -925,7 +1170,10 @@ func (c *controller) flush() {
 	c.lruHot = nil
 	c.lruCold = nil
 	c.nextExpiry = time.Time{}
-	changed := len(c.lastDirect) != 0 || len(c.lastProxy) != 0
+	c.expiry = nil
+	c.directAddresses = 0
+	c.proxyAddresses = 0
+	changed := !ipSetEmpty(c.lastDirect) || !ipSetEmpty(c.lastProxy)
 	c.lastDirect = nil
 	c.lastProxy = nil
 	if changed {

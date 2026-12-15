@@ -30,6 +30,10 @@ func (c *cachefileStore) PutByIP(ip netip.Addr, host string) {
 	c.cache.PutByIP(ip, host)
 }
 
+func (c *cachefileStore) PutPair(host string, ip netip.Addr) {
+	c.cache.PutPair(host, ip)
+}
+
 // DelByIP implements store.DelByIP
 func (c *cachefileStore) DelByIP(ip netip.Addr) {
 	c.cache.DelByIP(ip)

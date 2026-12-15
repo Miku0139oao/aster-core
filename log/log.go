@@ -3,6 +3,7 @@ package log
 import (
 	"fmt"
 	"os"
+	"sync"
 	"sync/atomic"
 
 	"github.com/Miku0139oao/aster-core/common/observable"
@@ -11,13 +12,24 @@ import (
 )
 
 var (
-	logCh  = make(chan Event)
+	// logCh is buffered so producers do not rendezvous with the single
+	// Observable fan-out goroutine on every event.
+	logCh  = make(chan Event, 256)
 	source = observable.NewObservable[Event](logCh)
 	level  atomic.Int32
+
+	// subscriberMinLevel caches the minimum requested level (the most verbose
+	// wanted event) across /logs subscribers, or SILENT when none exist. Hot
+	// path Enabled checks load it atomically instead of taking a lock.
+	subscriberMinLevel atomic.Int32
+	subscriberMu       sync.Mutex
+	subscriberLevels   = map[observable.Subscription[Event]]LogLevel{}
+	subscriberCounts   [SILENT + 1]int
 )
 
 func init() {
 	level.Store(int32(INFO))
+	subscriberMinLevel.Store(int32(SILENT))
 	log.SetOutput(os.Stdout)
 	log.SetLevel(log.DebugLevel)
 	log.SetFormatter(&log.TextFormatter{
@@ -56,12 +68,52 @@ func Fatalln(format string, v ...any) {
 	log.Fatalf(format, v...)
 }
 
+// Subscribe receives every log event, including DEBUG.
 func Subscribe() observable.Subscription[Event] {
-	sub, _ := source.Subscribe()
+	return SubscribeLevel(DEBUG)
+}
+
+// SubscribeLevel receives events at minLevel and above. The requested level
+// bounds global debug work: an error-only dashboard subscriber must not make
+// Enabled(DEBUG) true for hot paths that format debug logs before filtering.
+func SubscribeLevel(minLevel LogLevel) observable.Subscription[Event] {
+	sub, err := source.Subscribe()
+	if err != nil {
+		return nil
+	}
+	if minLevel < DEBUG {
+		minLevel = DEBUG
+	}
+	if minLevel > SILENT {
+		minLevel = SILENT
+	}
+	subscriberMu.Lock()
+	subscriberLevels[sub] = minLevel
+	subscriberCounts[minLevel]++
+	subscriberMinLevel.Store(int32(minSubscriberLevelLocked()))
+	subscriberMu.Unlock()
 	return sub
 }
 
+func minSubscriberLevelLocked() LogLevel {
+	for l := DEBUG; l <= SILENT; l++ {
+		if subscriberCounts[l] > 0 {
+			return l
+		}
+	}
+	return SILENT
+}
+
 func UnSubscribe(sub observable.Subscription[Event]) {
+	subscriberMu.Lock()
+	if minLevel, ok := subscriberLevels[sub]; ok {
+		delete(subscriberLevels, sub)
+		if subscriberCounts[minLevel] > 0 {
+			subscriberCounts[minLevel]--
+		}
+		subscriberMinLevel.Store(int32(minSubscriberLevelLocked()))
+	}
+	subscriberMu.Unlock()
 	source.UnSubscribe(sub)
 }
 
@@ -79,11 +131,14 @@ func SetLevel(newLevel LogLevel) {
 	level.Store(int32(newLevel))
 }
 
-// Enabled reports whether a log call at logLevel has an active destination.
-// Controller log subscribers receive all levels and apply their own filter,
-// so their presence also enables event creation.
+// Enabled reports whether a log call at logLevel has an active destination:
+// either the console level includes it or at least one subscriber requested
+// that level or a more verbose one.
 func Enabled(logLevel LogLevel) bool {
-	return logLevel >= Level() || source.HasSubscribers()
+	if logLevel >= Level() {
+		return true
+	}
+	return LogLevel(subscriberMinLevel.Load()) <= logLevel
 }
 
 func emit(logLevel LogLevel, format string, v ...any) {

@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 
 	"github.com/Miku0139oao/aster-core/adapter/inbound"
+	N "github.com/Miku0139oao/aster-core/common/net"
 	C "github.com/Miku0139oao/aster-core/constant"
 	"github.com/Miku0139oao/aster-core/transport/socks5"
 )
@@ -63,12 +64,9 @@ func New(addr, target, proxy string, lc C.InboundListenConfig, tunnel C.Tunnel, 
 
 	go func() {
 		for {
-			c, err := l.Accept()
-			if err != nil {
-				if rl.closed.Load() {
-					break
-				}
-				continue
+			c, ok := N.AcceptWithBackoff(l, func() bool { return rl.closed.Load() })
+			if !ok {
+				break
 			}
 			go rl.handleTCP(c, tunnel, additions...)
 		}

@@ -12,6 +12,7 @@ import (
 	"net/netip"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Miku0139oao/aster-core/common/atomic"
@@ -47,7 +48,24 @@ type Masque struct {
 	running   atomic.Bool
 	runDevice atomic.Bool
 
+	genMu         sync.Mutex
+	activeGen     *masqueTunnel
+	tunReaderOnce sync.Once
+	tunReaderWG   sync.WaitGroup
+
 	option MasqueOption
+}
+
+// masqueTunnel is one established MASQUE connection generation. The TUN
+// reader goroutine is shared across generations and routes packets to whichever
+// generation is active, so a reconnect never leaks a blocked TUN reader (and
+// its pooled buffer) per failed tunnel.
+type masqueTunnel struct {
+	ipConn      masque.IpConn
+	closer      io.Closer
+	pc          net.PacketConn
+	runCancel   context.CancelFunc
+	cleanupOnce sync.Once
 }
 
 type MasqueOption struct {
@@ -344,6 +362,9 @@ func (w *Masque) startLocked(ctx context.Context) error {
 		}
 		w.runDevice.Store(true)
 	}
+	// One long-lived TUN reader for the Masque lifetime. Closing the stack in
+	// Close unblocks it so it returns its pooled buffer.
+	w.tunReaderOnce.Do(w.startTunReader)
 
 	var pc net.PacketConn
 	var closer io.Closer
@@ -368,53 +389,28 @@ func (w *Masque) startLocked(ctx context.Context) error {
 		}
 	}
 
-	w.running.Store(true)
-
 	runCtx, runCancel := context.WithCancel(w.runCtx)
-	contextutils.AfterFunc(runCtx, func() {
-		w.running.Store(false)
-		_ = ipConn.Close()
-		_ = closer.Close()
-		if pc != nil {
-			_ = pc.Close()
-		}
-	})
-
-	go func() {
-		defer runCancel()
-		buf := pool.Get(pool.UDPBufferSize)
-		defer pool.Put(buf)
-		bufs := [][]byte{buf}
-		sizes := []int{0}
-		for runCtx.Err() == nil {
-			_, err := w.tunDevice.Read(bufs, sizes, 0)
-			if err != nil {
-				log.Errorln("[Masque](%s) error reading from TUN device: %v", w.name, err)
-				return
-			}
-			icmp, err := ipConn.WritePacket(buf[:sizes[0]])
-			if err != nil {
-				if errors.Is(err, net.ErrClosed) || errors.Is(err, io.ErrClosedPipe) {
-					log.Errorln("[Masque](%s) connection closed while writing to IP connection: %v", w.name, err)
-					return
-				}
-				log.Warnln("[Masque](%s) error writing to IP connection: %v, continuing...", w.name, err)
-				continue
-			}
-
-			if len(icmp) > 0 {
-				if _, err := w.tunDevice.Write([][]byte{icmp}, 0); err != nil {
-					log.Warnln("[Masque](%s) error writing ICMP to TUN device: %v, continuing...", w.name, err)
-				}
-			}
-		}
-	}()
+	gen := &masqueTunnel{ipConn: ipConn, closer: closer, pc: pc, runCancel: runCancel}
+	w.genMu.Lock()
+	if w.runCtx.Err() != nil {
+		w.genMu.Unlock()
+		runCancel()
+		w.cleanupGeneration(gen)
+		return w.runCtx.Err()
+	}
+	w.activeGen = gen
+	w.running.Store(true)
+	w.genMu.Unlock()
+	contextutils.AfterFunc(runCtx, func() { w.cleanupGeneration(gen) })
 
 	go func() {
 		defer runCancel()
 		for runCtx.Err() == nil {
 			buf, err := ipConn.ReadPacket()
 			if err != nil {
+				if runCtx.Err() != nil {
+					return
+				}
 				if errors.Is(err, net.ErrClosed) || errors.Is(err, io.ErrClosedPipe) {
 					log.Errorln("[Masque](%s) connection closed while writing to IP connection: %v", w.name, err)
 					return
@@ -432,11 +428,86 @@ func (w *Masque) startLocked(ctx context.Context) error {
 	return nil
 }
 
+func (w *Masque) cleanupGeneration(gen *masqueTunnel) {
+	if gen == nil {
+		return
+	}
+	gen.cleanupOnce.Do(func() {
+		w.genMu.Lock()
+		if w.activeGen == gen {
+			w.activeGen = nil
+			w.running.Store(false)
+		}
+		w.genMu.Unlock()
+		_ = gen.ipConn.Close()
+		_ = gen.closer.Close()
+		if gen.pc != nil {
+			_ = gen.pc.Close()
+		}
+	})
+}
+
+func (w *Masque) startTunReader() {
+	w.tunReaderWG.Add(1)
+	go func() {
+		defer w.tunReaderWG.Done()
+		buf := pool.Get(pool.UDPBufferSize)
+		defer pool.Put(buf)
+		bufs := [][]byte{buf}
+		sizes := []int{0}
+		for {
+			if w.runCtx.Err() != nil {
+				return
+			}
+			_, err := w.tunDevice.Read(bufs, sizes, 0)
+			if err != nil {
+				if w.runCtx.Err() != nil || errors.Is(err, net.ErrClosed) || errors.Is(err, io.ErrClosedPipe) {
+					return
+				}
+				log.Errorln("[Masque](%s) error reading from TUN device: %v", w.name, err)
+				return
+			}
+			w.genMu.Lock()
+			gen := w.activeGen
+			w.genMu.Unlock()
+			if gen == nil {
+				continue
+			}
+			icmp, err := gen.ipConn.WritePacket(buf[:sizes[0]])
+			if err != nil {
+				if errors.Is(err, net.ErrClosed) || errors.Is(err, io.ErrClosedPipe) {
+					// Cancel only the generation that failed; a newer
+					// reconnect may already be active.
+					gen.runCancel()
+					continue
+				}
+				log.Warnln("[Masque](%s) error writing to IP connection: %v, continuing...", w.name, err)
+				continue
+			}
+			if len(icmp) > 0 {
+				if _, err := w.tunDevice.Write([][]byte{icmp}, 0); err != nil {
+					log.Warnln("[Masque](%s) error writing ICMP to TUN device: %v, continuing...", w.name, err)
+				}
+			}
+		}
+	}()
+}
+
 // Close implements C.ProxyAdapter
 func (w *Masque) Close() error {
 	w.runCancel()
+	w.genMu.Lock()
+	gen := w.activeGen
+	w.activeGen = nil
+	w.running.Store(false)
+	w.genMu.Unlock()
+	if gen != nil {
+		gen.runCancel()
+		w.cleanupGeneration(gen)
+	}
 	if w.tunDevice != nil {
-		w.tunDevice.Close()
+		_ = w.tunDevice.Close()
+		w.tunReaderWG.Wait()
 	}
 	if w.l4Client != nil {
 		w.l4Client.Close()
