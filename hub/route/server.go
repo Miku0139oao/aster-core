@@ -6,6 +6,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -474,7 +475,33 @@ func authentication(secret string) func(http.Handler) http.Handler {
 	}
 }
 
+const streamWriteTimeout = 10 * time.Second
+
+// wsReadPump drains the client side of an upgraded websocket connection.
+// After Hijack, net/http no longer watches the connection and does not cancel
+// the request context on peer disconnect, so without a reader a closed client
+// is noticed only when the next write fails. The returned channel is closed
+// when the peer disconnects or the handler closes the connection; the pump
+// never closes the connection itself.
+func wsReadPump(conn net.Conn) <-chan struct{} {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = io.Copy(io.Discard, conn)
+	}()
+	return done
+}
+
+func wsWriteServerTextWithDeadline(conn net.Conn, data []byte) error {
+	_ = conn.SetWriteDeadline(time.Now().Add(streamWriteTimeout))
+	defer func() { _ = conn.SetWriteDeadline(time.Time{}) }()
+	return wsWriteServerText(conn, data)
+}
+
 func writeStreamingResponse(w http.ResponseWriter, data []byte) error {
+	controller := http.NewResponseController(w)
+	_ = controller.SetWriteDeadline(time.Now().Add(streamWriteTimeout))
+	defer func() { _ = controller.SetWriteDeadline(time.Time{}) }()
 	if _, err := w.Write(data); err != nil {
 		return err
 	}
@@ -490,6 +517,7 @@ func hello(w http.ResponseWriter, r *http.Request) {
 
 func traffic(w http.ResponseWriter, r *http.Request) {
 	var wsConn net.Conn
+	var wsDone <-chan struct{}
 	if isWebSocketRequest(r) {
 		var err error
 		wsConn, _, err = wsUpgrade(r, w)
@@ -500,6 +528,7 @@ func traffic(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		defer wsConn.Close()
+		wsDone = wsReadPump(wsConn)
 	}
 
 	if wsConn == nil {
@@ -515,6 +544,8 @@ func traffic(w http.ResponseWriter, r *http.Request) {
 	for {
 		select {
 		case <-r.Context().Done():
+			return
+		case <-wsDone:
 			return
 		case <-tick.C:
 			buf.Reset()
@@ -532,7 +563,7 @@ func traffic(w http.ResponseWriter, r *http.Request) {
 			if wsConn == nil {
 				err = writeStreamingResponse(w, buf.Bytes())
 			} else {
-				err = wsWriteServerText(wsConn, buf.Bytes())
+				err = wsWriteServerTextWithDeadline(wsConn, buf.Bytes())
 			}
 
 			if err != nil {
@@ -544,6 +575,7 @@ func traffic(w http.ResponseWriter, r *http.Request) {
 
 func memory(w http.ResponseWriter, r *http.Request) {
 	var wsConn net.Conn
+	var wsDone <-chan struct{}
 	if isWebSocketRequest(r) {
 		var err error
 		wsConn, _, err = wsUpgrade(r, w)
@@ -554,6 +586,7 @@ func memory(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		defer wsConn.Close()
+		wsDone = wsReadPump(wsConn)
 	}
 
 	if wsConn == nil {
@@ -570,6 +603,8 @@ func memory(w http.ResponseWriter, r *http.Request) {
 	for {
 		select {
 		case <-r.Context().Done():
+			return
+		case <-wsDone:
 			return
 		case <-tick.C:
 			buf.Reset()
@@ -590,7 +625,7 @@ func memory(w http.ResponseWriter, r *http.Request) {
 			if wsConn == nil {
 				err = writeStreamingResponse(w, buf.Bytes())
 			} else {
-				err = wsWriteServerText(wsConn, buf.Bytes())
+				err = wsWriteServerTextWithDeadline(wsConn, buf.Bytes())
 			}
 
 			if err != nil {
@@ -635,6 +670,7 @@ func getLogs(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var wsConn net.Conn
+	var wsDone <-chan struct{}
 	if isWebSocketRequest(r) {
 		var err error
 		wsConn, _, err = wsUpgrade(r, w)
@@ -645,6 +681,7 @@ func getLogs(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		defer wsConn.Close()
+		wsDone = wsReadPump(wsConn)
 	}
 
 	if wsConn == nil {
@@ -670,6 +707,8 @@ func getLogs(w http.ResponseWriter, r *http.Request) {
 	for {
 		select {
 		case <-r.Context().Done():
+			return
+		case <-wsDone:
 			return
 		case logM, ok := <-ch:
 			if !ok {
@@ -706,7 +745,7 @@ func getLogs(w http.ResponseWriter, r *http.Request) {
 			if wsConn == nil {
 				err = writeStreamingResponse(w, buf.Bytes())
 			} else {
-				err = wsWriteServerText(wsConn, buf.Bytes())
+				err = wsWriteServerTextWithDeadline(wsConn, buf.Bytes())
 			}
 
 			if err != nil {

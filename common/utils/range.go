@@ -87,17 +87,25 @@ func newIntRange[T constraints.Integer](s string, parseFn func(string) (T, error
 }
 
 func parseUnsigned[T constraints.Unsigned](s string) (T, error) {
-	if val, err := strconv.ParseUint(s, 10, 64); err == nil {
-		return T(val), nil
-	} else {
+	val, err := strconv.ParseUint(s, 10, 64)
+	if err != nil {
 		return 0, err
 	}
+	t := T(val)
+	if uint64(t) != val {
+		return 0, fmt.Errorf("value %q out of range", s)
+	}
+	return t, nil
 }
 
 func parseSigned[T constraints.Signed](s string) (T, error) {
-	if val, err := strconv.ParseInt(s, 10, 64); err == nil {
-		return T(val), nil
-	} else {
+	val, err := strconv.ParseInt(s, 10, 64)
+	if err != nil {
 		return 0, err
 	}
+	t := T(val)
+	if int64(t) != val {
+		return 0, fmt.Errorf("value %q out of range", s)
+	}
+	return t, nil
 }

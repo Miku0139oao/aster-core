@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/Miku0139oao/aster-core/adapter/inbound"
 	N "github.com/Miku0139oao/aster-core/common/net"
@@ -30,6 +31,11 @@ import (
 	M "github.com/metacubex/sing/common/metadata"
 	"github.com/metacubex/tls"
 )
+
+// anyTLSHandshakeTimeout bounds how long an accepted connection may stay in
+// the authentication preamble (and, for TLS listeners, the TLS handshake)
+// before it is closed. It is a variable so tests can shorten it.
+var anyTLSHandshakeTimeout = 10 * time.Second
 
 type Listener struct {
 	closed      atomic.Bool
@@ -367,6 +373,9 @@ func (l *Listener) HandleConn(conn net.Conn, h *sing.ListenerHandler) {
 		return
 	}
 	defer l.pending.Delete(pending)
+	// Bound the unauthenticated preamble (password hash + padding) so idle
+	// clients cannot pin a goroutine, fd and pending entry indefinitely.
+	_ = conn.SetReadDeadline(time.Now().Add(anyTLSHandshakeTimeout))
 
 	var passwordSha256 [32]byte
 	if _, err := io.ReadFull(conn, passwordSha256[:]); err != nil {
@@ -394,6 +403,9 @@ func (l *Listener) HandleConn(conn net.Conn, h *sing.ListenerHandler) {
 		return
 	}
 	defer l.connections.Delete(active)
+	// The handshake preamble is complete; clear the deadline so the long-lived
+	// session is not interrupted by it.
+	_ = conn.SetReadDeadline(time.Time{})
 
 	session := session.NewServerSession(conn, func(stream *session.Stream) {
 		defer stream.Close()

@@ -73,10 +73,27 @@ func (pc *prefixedRecorderConn) GetBufferedAndRecorded() []byte {
 	if r, ok := pc.Conn.(interface{ GetBufferedAndRecorded() []byte }); ok {
 		rest = r.GetBufferedAndRecorded()
 	}
-	out := make([]byte, 0, len(pc.prefix)+len(rest))
+	// sConn reads through an internal preBufferedConn holding the probed bytes.
+	// Bytes not yet pulled by the obfs reader are not part of sConn's recorded
+	// or pending slices, so include them after them.
+	tail := pendingPreBufferedTail(pc.Conn)
+	out := make([]byte, 0, len(pc.prefix)+len(rest)+len(tail))
 	out = append(out, pc.prefix...)
 	out = append(out, rest...)
+	out = append(out, tail...)
 	return out
+}
+
+func pendingPreBufferedTail(conn net.Conn) []byte {
+	sc, ok := conn.(*sudoku.Conn)
+	if !ok {
+		return nil
+	}
+	base, ok := sc.Conn.(interface{ PendingBuffered() []byte })
+	if !ok {
+		return nil
+	}
+	return base.PendingBuffered()
 }
 
 // bufferedRecorderConn wraps a net.Conn and a shared bufio.Reader so we can expose buffered bytes.
@@ -127,6 +144,10 @@ type preBufferedConn struct {
 	net.Conn
 	buf []byte
 }
+
+// PendingBuffered returns bytes already read from the underlying conn that
+// have not been consumed by reads yet.
+func (p *preBufferedConn) PendingBuffered() []byte { return p.buf }
 
 func (p *preBufferedConn) Read(b []byte) (int, error) {
 	if len(p.buf) > 0 {

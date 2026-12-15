@@ -16,11 +16,16 @@ type geoip2Country struct {
 	} `maxminddb:"country"`
 }
 
+// IPReader queries an IP database. An IPReader returned by IPInstance resolves
+// the live global reader under the package lock for every lookup, so a
+// concurrent update cannot close it mid-lookup. An IPReader built directly with
+// a Reader uses that reader as-is.
 type IPReader struct {
 	*maxminddb.Reader
 	databaseType
 }
 
+// ASNReader queries an ASN database. See IPReader for the two forms.
 type ASNReader struct {
 	*maxminddb.Reader
 }
@@ -36,10 +41,27 @@ type IPInfo struct {
 }
 
 func (r IPReader) LookupCode(ipAddress net.IP) []string {
-	switch r.databaseType {
+	if r.Reader != nil {
+		return lookupCode(r.Reader, r.databaseType, ipAddress)
+	}
+	ipMu.RLock()
+	if !ipLoaded {
+		ipMu.RUnlock()
+		ensureIPLoaded()
+		ipMu.RLock()
+	}
+	defer ipMu.RUnlock()
+	if !ipLoaded || ipReader == nil {
+		return []string{}
+	}
+	return lookupCode(ipReader, ipType, ipAddress)
+}
+
+func lookupCode(reader *maxminddb.Reader, dbType databaseType, ipAddress net.IP) []string {
+	switch dbType {
 	case typeMaxmind:
 		var country geoip2Country
-		_ = r.Lookup(ipAddress, &country)
+		_ = reader.Lookup(ipAddress, &country)
 		if country.Country.IsoCode == "" {
 			return []string{}
 		}
@@ -47,7 +69,7 @@ func (r IPReader) LookupCode(ipAddress net.IP) []string {
 
 	case typeSing:
 		var code string
-		_ = r.Lookup(ipAddress, &code)
+		_ = reader.Lookup(ipAddress, &code)
 		if code == "" {
 			return []string{}
 		}
@@ -55,36 +77,61 @@ func (r IPReader) LookupCode(ipAddress net.IP) []string {
 
 	case typeMetaV0:
 		var record any
-		_ = r.Lookup(ipAddress, &record)
+		_ = reader.Lookup(ipAddress, &record)
 		switch record := record.(type) {
 		case string:
 			return []string{record}
 		case []any: // lookup returned type of slice is []any
 			result := make([]string, 0, len(record))
 			for _, item := range record {
-				result = append(result, item.(string))
+				if code, ok := item.(string); ok {
+					result = append(result, code)
+				}
 			}
 			return result
 		}
 		return []string{}
 
 	default:
-		panic(fmt.Sprint("unknown geoip database type:", r.databaseType))
+		panic(fmt.Sprint("unknown geoip database type:", dbType))
 	}
 }
 
 func (r ASNReader) LookupASN(ip net.IP) (string, string) {
-	switch r.Metadata.DatabaseType {
+	if r.Reader != nil {
+		return lookupASN(r.Reader, ip)
+	}
+	asnMu.RLock()
+	if !asnLoaded {
+		asnMu.RUnlock()
+		ensureASNLoaded()
+		asnMu.RLock()
+	}
+	defer asnMu.RUnlock()
+	if !asnLoaded || asnReader == nil {
+		return "", ""
+	}
+	return lookupASN(asnReader, ip)
+}
+
+func lookupASN(reader *maxminddb.Reader, ip net.IP) (string, string) {
+	switch reader.Metadata.DatabaseType {
 	case "GeoLite2-ASN", "DBIP-ASN-Lite (compat=GeoLite2-ASN)":
 		var result GeoLite2
-		_ = r.Lookup(ip, &result)
+		_ = reader.Lookup(ip, &result)
 		return fmt.Sprint(result.AutonomousSystemNumber), result.AutonomousSystemOrganization
 	case "ipinfo generic_asn_free.mmdb":
 		var result IPInfo
-		_ = r.Lookup(ip, &result)
-		return result.ASN[2:], result.Name
+		if err := reader.Lookup(ip, &result); err != nil {
+			return "", ""
+		}
+		asn := strings.TrimPrefix(result.ASN, "AS")
+		if asn == "" {
+			return "", ""
+		}
+		return asn, result.Name
 	default:
-		log.Warnln("Unsupported ASN type: %s", r.Metadata.DatabaseType)
+		log.Warnln("Unsupported ASN type: %s", reader.Metadata.DatabaseType)
 	}
 	return "", ""
 }

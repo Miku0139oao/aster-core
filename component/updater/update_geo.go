@@ -67,12 +67,10 @@ func UpdateMMDB() (err error) {
 	}
 	_ = instance.Close()
 
-	defer mmdb.ReloadIP()
-	mmdb.IPInstance().Reader.Close() //  mmdb is loaded with mmap, so it needs to be closed before overwriting the file
-	if err = vehicle.Write(data); err != nil {
-		return fmt.Errorf("can't save MMDB database file: %w", err)
-	}
-	return nil
+	// ReplaceIP stages the file, closes the live mmap reader under the write
+	// lock, renames the new file into place and swaps in a fresh reader. On
+	// failure the old reader and file keep serving.
+	return mmdb.ReplaceIP(vehicle.Path(), data)
 }
 
 func UpdateASN() (err error) {
@@ -98,12 +96,9 @@ func UpdateASN() (err error) {
 	}
 	_ = instance.Close()
 
-	defer mmdb.ReloadASN()
-	mmdb.ASNInstance().Reader.Close() //  mmdb is loaded with mmap, so it needs to be closed before overwriting the file
-	if err = vehicle.Write(data); err != nil {
-		return fmt.Errorf("can't save ASN database file: %w", err)
-	}
-	return nil
+	// See UpdateMMDB: ReplaceASN swaps the live reader and file without ever
+	// closing a reader lookups may be holding.
+	return mmdb.ReplaceASN(vehicle.Path(), data)
 }
 
 func UpdateGeoIp() (err error) {

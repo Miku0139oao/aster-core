@@ -159,9 +159,12 @@ func relayDnsPacket(ctx context.Context, readBuff *buf.Buffer, rwOptions network
 		writeBuff.Release()
 		return
 	}
-	err = conn.WritePacket(writeBuff, dest) // WritePacket will release writeBuff
+	err = conn.WritePacket(writeBuff, dest)
+	// Some PacketWriters (e.g. sing-tun's system stack) do not release the
+	// buffer. Release it unconditionally: for writers that already released
+	// it, Release is a no-op because sing's Buffer.Release clears the struct.
+	writeBuff.Release()
 	if err != nil {
-		writeBuff.Release()
 		return
 	}
 }

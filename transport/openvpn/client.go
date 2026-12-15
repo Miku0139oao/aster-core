@@ -284,13 +284,13 @@ func (c *Client) ReadIPPacket(ctx context.Context) ([]byte, error) {
 // the control channel stops, the client is terminated.
 func (c *Client) watchControl() {
 	for {
-		err := c.control.waitForSoftReset(c.runCtx)
+		serverKeyID, err := c.control.waitForSoftReset(c.runCtx)
 		if err != nil {
 			c.cancel()
 			_ = c.mux.Close()
 			return
 		}
-		if err := c.renegotiate(); err != nil {
+		if err := c.renegotiate(serverKeyID); err != nil {
 			c.cancel()
 			_ = c.mux.Close()
 			return
@@ -302,19 +302,20 @@ func (c *Client) watchControl() {
 // connection has been established.
 var errRenegotiateNoTLS = errors.New("cannot renegotiate: tls connection not established")
 
-// renegotiate performs a single TLS renegotiation cycle:
-// 1. Send our own soft reset to acknowledge the server's rekey request
+// renegotiate performs a single TLS renegotiation cycle in reply to a server
+// soft reset advertising serverKeyID:
+// 1. Send our own soft reset at the server-advertised key epoch
 // 2. Renegotiate the TLS session on the existing tlsConn
 // 3. Exchange fresh key method 2 records and derive new data channel keys
 // 4. Atomically replace c.data with the new DataChannel
-func (c *Client) renegotiate() error {
+func (c *Client) renegotiate(serverKeyID uint8) error {
 	if c.tlsConn == nil {
 		return errRenegotiateNoTLS
 	}
 	renegCtx, cancel := context.WithTimeout(c.runCtx, renegotiateTimeout)
 	defer cancel()
 
-	if err := c.control.SendSoftReset(renegCtx); err != nil {
+	if err := c.control.SendSoftResetTo(renegCtx, serverKeyID); err != nil {
 		return fmt.Errorf("send soft reset: %w", err)
 	}
 

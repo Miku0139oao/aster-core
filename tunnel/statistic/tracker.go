@@ -312,6 +312,10 @@ func (tt *tcpTracker) Upstream() any {
 
 func NewTCPTracker(conn C.Conn, manager *Manager, metadata *C.Metadata, rule C.Rule, uploadTotal int64, downloadTotal int64, pushToManager bool) *tcpTracker {
 	metadata.RemoteDst = conn.RemoteDestination()
+	// RawSrcAddr/RawDstAddr are write-only for listeners and excluded from JSON;
+	// drop them so the tracker does not pin their pointees for its lifetime.
+	metadata.RawSrcAddr = nil
+	metadata.RawDstAddr = nil
 	traffic := openTrafficSession(metadata, rule, conn.Chains())
 	var control *tcpControl
 	if traffic != nil {
@@ -501,6 +505,8 @@ func (ut *udpTracker) Upstream() any {
 
 func NewUDPTracker(conn C.PacketConn, manager *Manager, metadata *C.Metadata, rule C.Rule, uploadTotal int64, downloadTotal int64, pushToManager bool) *udpTracker {
 	metadata.RemoteDst = conn.RemoteDestination()
+	metadata.RawSrcAddr = nil
+	metadata.RawDstAddr = nil
 	traffic := openTrafficSession(metadata, rule, conn.Chains())
 
 	ut := &udpTracker{

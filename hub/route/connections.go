@@ -43,6 +43,7 @@ func getConnections(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer conn.Close()
+	wsDone := wsReadPump(conn)
 
 	buf := &bytes.Buffer{}
 	sendSnapshot := func() error {
@@ -52,7 +53,7 @@ func getConnections(w http.ResponseWriter, r *http.Request) {
 			return err
 		}
 
-		return wsWriteServerText(conn, buf.Bytes())
+		return wsWriteServerTextWithDeadline(conn, buf.Bytes())
 	}
 
 	if err := sendSnapshot(); err != nil {
@@ -64,6 +65,8 @@ func getConnections(w http.ResponseWriter, r *http.Request) {
 	for {
 		select {
 		case <-r.Context().Done():
+			return
+		case <-wsDone:
 			return
 		case <-tick.C:
 			if err := sendSnapshot(); err != nil {

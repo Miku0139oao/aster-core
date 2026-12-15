@@ -277,9 +277,8 @@ func (gb *GroupBase) onDialFailed(adapterType C.AdapterType, err error, fn func(
 			return
 		}
 
+		shouldCheck := false
 		gb.failedTestMux.Lock()
-		defer gb.failedTestMux.Unlock()
-
 		gb.failedTimes++
 		if gb.failedTimes == 1 {
 			log.Debugln("ProxyGroup: %s first failed", gb.Name())
@@ -287,14 +286,22 @@ func (gb *GroupBase) onDialFailed(adapterType C.AdapterType, err error, fn func(
 		} else {
 			if time.Since(gb.failedTime) > time.Duration(gb.testTimeout)*time.Millisecond {
 				gb.failedTimes = 0
+				gb.failedTestMux.Unlock()
 				return
 			}
 
 			log.Debugln("ProxyGroup: %s failed count: %d", gb.Name(), gb.failedTimes)
 			if gb.failedTimes >= gb.maxFailedTimes {
-				log.Warnln("because %s failed multiple times, activate health check", gb.Name())
-				fn()
+				shouldCheck = true
 			}
+		}
+		gb.failedTestMux.Unlock()
+
+		// Run fn outside the lock: it is healthCheck(), which resets the
+		// counters under failedTestMux and would otherwise self-deadlock.
+		if shouldCheck {
+			log.Warnln("because %s failed multiple times, activate health check", gb.Name())
+			fn()
 		}
 	}()
 }
@@ -317,11 +324,15 @@ func (gb *GroupBase) healthCheck() {
 
 	wg.Wait()
 	gb.failedTesting.Store(false)
+	gb.failedTestMux.Lock()
 	gb.failedTimes = 0
+	gb.failedTestMux.Unlock()
 }
 
 func (gb *GroupBase) onDialSuccess() {
 	if !gb.failedTesting.Load() {
+		gb.failedTestMux.Lock()
 		gb.failedTimes = 0
+		gb.failedTestMux.Unlock()
 	}
 }

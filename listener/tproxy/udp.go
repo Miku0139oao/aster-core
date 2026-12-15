@@ -6,6 +6,7 @@ import (
 	"sync/atomic"
 
 	"github.com/Miku0139oao/aster-core/adapter/inbound"
+	PK "github.com/Miku0139oao/aster-core/common/net/packet"
 	"github.com/Miku0139oao/aster-core/common/pool"
 	C "github.com/Miku0139oao/aster-core/constant"
 	"github.com/Miku0139oao/aster-core/transport/socks5"
@@ -96,6 +97,9 @@ func NewUDP(addr string, tunnel C.Tunnel, additions ...inbound.Addition) (*UDPLi
 				// try to unmap 4in6 address
 				lAddr = netip.AddrPortFrom(lAddr.Addr().Unmap(), lAddr.Port())
 			}
+			// The packet and its buffer outlive this loop while queued in the
+			// tunnel; release the full read slab for small datagrams first.
+			buf = PK.RightSizeBuf(buf, n)
 			handlePacketConn(l, tunnel, buf[:n], lAddr, rAddr, additions...)
 		}
 	}()

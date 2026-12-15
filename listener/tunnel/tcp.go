@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"sync/atomic"
 
 	"github.com/Miku0139oao/aster-core/adapter/inbound"
 	C "github.com/Miku0139oao/aster-core/constant"
@@ -15,7 +16,7 @@ type Listener struct {
 	addr     string
 	target   socks5.Addr
 	proxy    string
-	closed   bool
+	closed   atomic.Bool
 }
 
 // RawAddress implements C.Listener
@@ -30,7 +31,7 @@ func (l *Listener) Address() string {
 
 // Close implements C.Listener
 func (l *Listener) Close() error {
-	l.closed = true
+	l.closed.Store(true)
 	return l.listener.Close()
 }
 
@@ -64,7 +65,7 @@ func New(addr, target, proxy string, lc C.InboundListenConfig, tunnel C.Tunnel, 
 		for {
 			c, err := l.Accept()
 			if err != nil {
-				if rl.closed {
+				if rl.closed.Load() {
 					break
 				}
 				continue

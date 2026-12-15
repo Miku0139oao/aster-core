@@ -1,6 +1,7 @@
 package lru
 
 import (
+	"sync"
 	"testing"
 	"time"
 
@@ -181,4 +182,119 @@ func TestCloneTo(t *testing.T) {
 
 	n.Set("5", 5)
 	assert.False(t, n.Exist("1"))
+}
+
+// TestExpireWithoutMaxAge checks that a per-entry expiry stored by
+// SetWithExpire is honored even when the cache was created without WithAge,
+// while entries written by Set on such a cache never expire.
+func TestExpireWithoutMaxAge(t *testing.T) {
+	c := New[int, int](WithSize[int, int](10))
+	now := time.Now()
+
+	c.Set(1, 10)
+
+	c.SetWithExpire(2, 20, now.Add(-time.Second))
+	if got, ok := c.Get(2); ok || got != 0 {
+		t.Fatalf("Get(2) expired = (%d,%t), want (0,false)", got, ok)
+	}
+	if _, _, ok := c.GetWithExpire(3); ok {
+		t.Fatal("GetWithExpire(3) on missing key = ok, want miss")
+	}
+
+	c.SetWithExpire(3, 30, now.Add(time.Hour))
+	if got, ok := c.Get(3); !ok || got != 30 {
+		t.Fatalf("Get(3) unexpired = (%d,%t), want (30,true)", got, ok)
+	}
+
+	// Set overwrites a stored expiry and restores eternal semantics.
+	c.Set(3, 31)
+	if got, ok := c.Get(3); !ok || got != 31 {
+		t.Fatalf("Get(3) after Set = (%d,%t), want (31,true)", got, ok)
+	}
+
+	// An expired entry sitting behind a non-expiring entry is still refused.
+	c.SetWithExpire(4, 40, now.Add(-time.Second))
+	if got, ok := c.Get(4); ok || got != 0 {
+		t.Fatalf("Get(4) expired = (%d,%t), want (0,false)", got, ok)
+	}
+	if got, ok := c.Get(1); !ok || got != 10 {
+		t.Fatalf("Get(1) after expired reads = (%d,%t), want (10,true)", got, ok)
+	}
+
+	// maybeDeleteOldest drops an expired entry sitting at the front.
+	e := New[int, int](WithSize[int, int](10))
+	e.SetWithExpire(9, 90, now.Add(-time.Second))
+	e.mu.Lock()
+	remaining := e.lru.Len()
+	e.mu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("expired front entry not removed: lru length = %d, want 0", remaining)
+	}
+}
+
+// TestWithAgeZeroExpires ensures a cache created WithAge keeps the existing
+// behavior where expires==0 is treated as already expired.
+func TestWithAgeZeroExpires(t *testing.T) {
+	c := New[int, int](WithAge[int, int](60))
+	c.SetWithExpire(1, 10, time.Unix(0, 0))
+	if got, ok := c.Get(1); ok || got != 0 {
+		t.Fatalf("Get(1) = (%d,%t), want (0,false)", got, ok)
+	}
+}
+
+func TestCloneToDeepCopy(t *testing.T) {
+	o := New[string, int](WithSize[string, int](10))
+	o.Set("1", 1)
+	o.SetWithExpire("2", 2, time.Now().Add(time.Hour))
+	oExpire, _, ok := o.GetWithExpire("2")
+	if !ok || oExpire != 2 {
+		t.Fatalf("o.GetWithExpire(2) = (%d,_,%t), want (2,_,true)", oExpire, ok)
+	}
+
+	n := New[string, int](WithSize[string, int](10))
+	o.CloneTo(n)
+
+	// Updating the clone must not leak into the source cache.
+	n.SetWithExpire("1", 999, time.Now().Add(time.Hour))
+	if got, ok := o.Get("1"); !ok || got != 1 {
+		t.Fatalf("o.Get(1) after n update = (%d,%t), want (1,true)", got, ok)
+	}
+	if got, ok := n.Get("1"); !ok || got != 999 {
+		t.Fatalf("n.Get(1) = (%d,%t), want (999,true)", got, ok)
+	}
+	if got, ok := n.Get("2"); !ok || got != 2 {
+		t.Fatalf("n.Get(2) = (%d,%t), want (2,true)", got, ok)
+	}
+}
+
+// TestCloneToConcurrentUpdates runs under -race: after CloneTo, updates on the
+// source and target caches for the same key must not share mutable entries.
+func TestCloneToConcurrentUpdates(t *testing.T) {
+	for i := 0; i < 100; i++ {
+		o := New[int, int](WithSize[int, int](4))
+		o.Set(1, 1)
+		n := New[int, int](WithSize[int, int](4))
+		o.CloneTo(n)
+
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			for j := 0; j < 50; j++ {
+				o.SetWithExpire(1, j, time.Now().Add(time.Hour))
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			for j := 0; j < 50; j++ {
+				n.SetWithExpire(1, j, time.Now().Add(time.Hour))
+				n.Get(1)
+			}
+		}()
+		close(start)
+		wg.Wait()
+	}
 }

@@ -31,8 +31,9 @@ import (
 const (
 	mbpsToBps = 125000
 
-	DefaultStreamReceiveWindow     = 15728640 // 15 MB/s
-	DefaultConnectionReceiveWindow = 67108864 // 64 MB/s
+	// DefaultStreamReceiveWindow and DefaultConnectionReceiveWindow live in
+	// hysteria_window_standard.go / hysteria_window_low_memory.go so the
+	// with_low_memory build keeps smaller QUIC receive windows.
 
 	DefaultALPN        = "hysteria"
 	DefaultProtocol    = "udp"

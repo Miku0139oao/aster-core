@@ -254,6 +254,10 @@ func TestManagerSnapshotAndUserIndexTrackMutations(t *testing.T) {
 	snapshot, err := manager.ManagementSnapshot(managed.name)
 	require.NoError(t, err)
 	require.Len(t, snapshot.Listeners, 1)
+	require.Equal(t, managed.name, snapshot.Listeners[0].Name)
+	require.Equal(t, "vless", snapshot.Listeners[0].Protocol)
+	require.Equal(t, 2, snapshot.Listeners[0].UserCount)
+	require.Equal(t, 2, snapshot.Listeners[0].EnabledUserCount)
 	require.Len(t, snapshot.Users, 2)
 	require.Equal(t, snapshot.Listeners[0].Revision, snapshot.Users[0].Revision)
 	require.Equal(t, snapshot.Listeners[0].Revision, snapshot.Users[1].Revision)
@@ -269,6 +273,56 @@ func TestManagerSnapshotAndUserIndexTrackMutations(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, records[0].User.ID, remaining.ID)
 	require.Positive(t, revision)
+}
+
+func TestManagementSnapshotSummarizesAllListenersWhenFiltered(t *testing.T) {
+	vless := newManagedVLESSTestListener()
+	anytls := &managedTestListener{
+		name:   "anytls-in",
+		schema: C.ManagedUserSchema{Protocol: "anytls", Credential: "password"},
+		configured: []C.ManagedUser{{
+			PrincipalID: "legacy-anytls", Name: "legacy-anytls", Password: "secret-password",
+		}},
+	}
+	anytls.current = append([]C.ManagedUser(nil), anytls.configured...)
+	listener.PatchInboundListeners(map[string]C.InboundListener{
+		vless.name:  vless,
+		anytls.name: anytls,
+	}, nil, true)
+	t.Cleanup(func() {
+		listener.PatchInboundListeners(map[string]C.InboundListener{}, nil, true)
+	})
+
+	manager := NewManager()
+	storePath := filepath.Join(t.TempDir(), "aster-state.json")
+	require.NoError(t, manager.Configure(managerTestConfig(storePath, vless.name, anytls.name)))
+	t.Cleanup(func() { _ = manager.Configure(nil) })
+
+	vlessRecords, err := manager.ListUserRecords(vless.name)
+	require.NoError(t, err)
+	require.Len(t, vlessRecords, 1)
+	disabled := false
+	_, _, err = manager.UpdateUser(vlessRecords[0].User.ID, UpdateUserInput{Enabled: &disabled}, vlessRecords[0].Revision)
+	require.NoError(t, err)
+
+	all, err := manager.ManagementSnapshot("")
+	require.NoError(t, err)
+	require.Len(t, all.Listeners, 2)
+	require.Len(t, all.Users, 2)
+	require.Equal(t, "anytls-in", all.Listeners[0].Name)
+	require.Equal(t, "anytls", all.Listeners[0].Protocol)
+	require.Equal(t, 1, all.Listeners[0].UserCount)
+	require.Equal(t, 1, all.Listeners[0].EnabledUserCount)
+	require.Equal(t, "vless-in", all.Listeners[1].Name)
+	require.Equal(t, "vless", all.Listeners[1].Protocol)
+	require.Equal(t, 1, all.Listeners[1].UserCount)
+	require.Equal(t, 0, all.Listeners[1].EnabledUserCount)
+
+	filtered, err := manager.ManagementSnapshot(vless.name)
+	require.NoError(t, err)
+	require.Equal(t, all.Listeners, filtered.Listeners, "filtering users must not drop listener summaries")
+	require.Len(t, filtered.Users, 1)
+	require.Equal(t, vless.name, filtered.Users[0].User.Inbound)
 }
 
 func TestManagerTrafficRecordingDoesNotWaitForPersistence(t *testing.T) {

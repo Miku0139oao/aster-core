@@ -289,14 +289,14 @@ func (l *Listener) handleUDP(stream *snell.Snell, clientID string, tunnel C.Tunn
 	writeMu := &sync.Mutex{}
 	buf := make([]byte, maxPacketLength)
 	for {
-		n, err := stream.Read(buf)
+		frame, err := stream.ReadPacketFrameInto(buf)
 		if err != nil {
 			if errors.Is(err, io.EOF) || errors.Is(err, shadowaead.ErrZeroChunk) {
 				return nil
 			}
 			return err
 		}
-		request, err := snell.ParseUDPRequest(buf[:n])
+		request, err := snell.ParseUDPRequest(frame)
 		if err != nil {
 			return err
 		}

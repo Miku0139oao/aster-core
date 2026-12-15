@@ -17,6 +17,10 @@ These changes do not by themselves establish a measured reduction in whole-proce
 
 The [performance report](/en/reference/performance) now includes Windows/Linux verification and seven-round WSL2 A/B results. Median RSS with 4,096 DNS cache entries fell 2.5%, with overlapping ranges; 1,000 TCP connections did not use less RAM. Large-pool Get/Put and full DNS-message cache hits became slower; full-message hit allocations rose from 252 B / 5 allocs to 516 B / 10 allocs. Natural-GC TCP heap profiles were insufficient to complete P0-1 attribution. The planned items below remain unaccepted.
 
+## December 16 follow-up
+
+This wave implemented P0-2 (right-sized queued UDP packets: payloads <= 2 KiB release the 16 KiB receive slab in the common packet layer, tproxy, and tunnel listeners), part of P1-3 (`with_low_memory` defaults of 2 MiB stream / 8 MiB connection receive windows for TUIC, ShadowQUIC, and Hysteria v1; Hysteria2 still follows sing-quic defaults and was not changed), part of P1-4 (connection snapshot pre-sized from `xsync.Map.Size()`; compact `TrackerInfo` JSON was not done), P2-7 (trackers no longer retain raw addresses), and P3-8 (non-blocking `Emit` with a dropped counter). P2-5 was evaluated and not adopted: the intrusive-list redesign only saves >30% relative to payload, about 12-15% of live bytes, and breaks `CloneTo` semantics. Whole-process heap attribution for P0-1 and the P2-6 / P3-9 measurements remain outstanding.
+
 ## Priorities
 
 1. Attribute idle TCP memory with heap profiles for SOCKS-to-DIRECT and SOCKS-to-TLS-proxy scenarios before changing relay buffers. Preserve splice, read-waiter, protocol headroom, counters, and connection lifecycle behavior.

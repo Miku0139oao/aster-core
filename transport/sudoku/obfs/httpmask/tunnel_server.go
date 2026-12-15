@@ -201,6 +201,11 @@ func (s *TunnelServer) HandleConn(rawConn net.Conn) (HandleResult, net.Conn, err
 	if tunnelHeader == "" {
 		// The explicit mode header is part of the stream/poll protocol. A request
 		// without it belongs to the normal HTTP fallback path.
+		if s.passThroughOnReject {
+			// Mark the buffered request as rejected so a configured fallback relays
+			// the complete request instead of re-entering the Sudoku handshake.
+			return passThroughRejected(req.replayPrefix())
+		}
 		return passThrough(req.replayPrefix())
 	}
 

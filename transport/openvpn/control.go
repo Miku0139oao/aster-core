@@ -84,14 +84,35 @@ func (c *ControlChannel) KeyID() uint8 {
 	return c.keyID
 }
 
-// SendSoftReset sends a P_CONTROL_SOFT_RESET_V1 and rotates the key ID.
-// Called during TLS renegotiation (rekey) to transition to a new key epoch.
-// The old pending/recvPending maps are cleared because they belong to the
-// previous key epoch; the message counters are reset for the new epoch.
+// errSoftResetSameEpoch is returned when a soft reset would not move the
+// control channel to a new key epoch.
+var errSoftResetSameEpoch = errors.New("soft reset key epoch equals current epoch")
+
+// SendSoftReset sends a P_CONTROL_SOFT_RESET_V1 for a client-initiated rekey,
+// advancing the key ID to the next epoch (mod 8). Called during TLS
+// renegotiation (rekey) to transition to a new key epoch. The old
+// pending/recvPending maps are cleared because they belong to the previous key
+// epoch; the message counters are reset for the new epoch.
 func (c *ControlChannel) SendSoftReset(ctx context.Context) error {
 	c.mu.Lock()
-	newKeyID := c.keyID ^ 1 // toggle 0<->1
-	c.keyID = newKeyID
+	nextKeyID := (c.keyID + 1) & KeyIDMask
+	c.mu.Unlock()
+	return c.SendSoftResetTo(ctx, nextKeyID)
+}
+
+// SendSoftResetTo sends a P_CONTROL_SOFT_RESET_V1 at targetKeyID and adopts
+// that key epoch. A server-initiated rekey must be answered at the epoch the
+// server advertised in its soft reset. The old pending/recvPending maps are
+// cleared because they belong to the previous key epoch; the message counters
+// are reset for the new epoch.
+func (c *ControlChannel) SendSoftResetTo(ctx context.Context, targetKeyID uint8) error {
+	targetKeyID &= KeyIDMask
+	c.mu.Lock()
+	if targetKeyID == c.keyID {
+		c.mu.Unlock()
+		return errSoftResetSameEpoch
+	}
+	c.keyID = targetKeyID
 	c.sendMessage = 0
 	c.recvMessage = 0
 	c.ackPending = nil
@@ -151,17 +172,19 @@ func (c *ControlChannel) Read(ctx context.Context) (*ControlPacket, error) {
 	return c.read(ctx, false)
 }
 
-func (c *ControlChannel) waitForSoftReset(ctx context.Context) error {
+// waitForSoftReset waits for a server-initiated rekey soft reset and returns
+// the key epoch advertised by the server.
+func (c *ControlChannel) waitForSoftReset(ctx context.Context) (uint8, error) {
 	for {
 		packet, err := c.read(ctx, true)
 		if err != nil {
-			return err
+			return 0, err
 		}
 		if packet.Opcode == PControlSoftResetV1 {
-			return nil
+			return packet.KeyID & KeyIDMask, nil
 		}
 		if err := c.SendAck(ctx); err != nil {
-			return err
+			return 0, err
 		}
 	}
 }
@@ -264,10 +287,12 @@ func (c *ControlChannel) classifyWatchPacketLocked(packet *ControlPacket) (softR
 		return false, false
 	}
 	if packet.Opcode == PControlSoftResetV1 {
-		// Accept soft resets that carry a different key ID than the current
-		// active key epoch. This handles both server-initiated rekeys (new
-		// key ID) and the symmetric toggle between key ID 0 and 1.
-		return packet.KeyID != c.keyID, packet.KeyID != c.keyID
+		// A server-initiated rekey advertises the next key epoch in the soft
+		// reset header. Accept only a different epoch than the current one so
+		// duplicate/retransmitted soft resets are ignored; the advertised
+		// epoch is adopted by SendSoftResetTo once the rekey completes.
+		newEpoch := packet.KeyID&KeyIDMask != c.keyID
+		return newEpoch, newEpoch
 	}
 	return false, packet.KeyID == c.keyID
 }

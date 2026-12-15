@@ -8,11 +8,6 @@ import (
 	c "github.com/metacubex/quic-go/congestion"
 )
 
-const (
-	DefaultStreamReceiveWindow     = 15728640 // 15 MB/s
-	DefaultConnectionReceiveWindow = 67108864 // 64 MB/s
-)
-
 func SetCongestionController(quicConn *quic.Conn, cc string, cwnd int, profile string) {
 	if cwnd == 0 {
 		cwnd = 32

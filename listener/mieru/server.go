@@ -57,33 +57,40 @@ func Handle(conn net.Conn, tunnel C.Tunnel, request *mierumodel.Request, additio
 	case mieruconstant.Socks5UDPAssociateCmd: // UDP
 		additions = append(additions, inbound.WithInUser(user))
 		pc := mierucommon.NewPacketOverStreamTunnel(conn)
-		ep := N.NewEnhancePacketConn(pc)
-		defer ep.Close()
-		for {
-			data, put, addr, err := ep.WaitReadFrom()
-			if err != nil {
-				if put != nil {
-					// Unresolved UDP packet, return buffer to the pool.
-					put()
-				}
-				// mieru returns EOF or ErrUnexpectedEOF when a session is closed.
-				if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.ErrClosedPipe) {
-					break
-				}
-				continue
+		handleUDPAssociate(N.NewEnhancePacketConn(pc), tunnel, additions...)
+	}
+}
+
+func handleUDPAssociate(ep N.EnhancePacketConn, tunnel C.Tunnel, additions ...inbound.Addition) {
+	defer ep.Close()
+	for {
+		data, put, addr, err := ep.WaitReadFrom()
+		if err != nil {
+			if put != nil {
+				// Unresolved UDP packet, return buffer to the pool.
+				put()
 			}
-			target, payload, err := socks5.DecodeUDPPacket(data)
-			if err != nil {
+			// mieru returns EOF or ErrUnexpectedEOF when a session is closed.
+			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.ErrClosedPipe) {
 				return
 			}
-			packet := &packet{
-				pc:      ep,
-				addr:    addr,
-				payload: payload,
-				put:     put,
-			}
-			tunnel.HandleUDPPacket(inbound.NewPacket(target, packet, C.MIERU, additions...))
+			continue
 		}
+		target, payload, err := socks5.DecodeUDPPacket(data)
+		if err != nil {
+			// Unresolved UDP packet, return buffer to the pool and drop it.
+			if put != nil {
+				put()
+			}
+			continue
+		}
+		packet := &packet{
+			pc:      ep,
+			addr:    addr,
+			payload: payload,
+			put:     put,
+		}
+		tunnel.HandleUDPPacket(inbound.NewPacket(target, packet, C.MIERU, additions...))
 	}
 }
 

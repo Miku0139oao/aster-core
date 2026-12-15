@@ -109,6 +109,9 @@ func (c *FakeIpStore) DelByIP(ip netip.Addr) {
 }
 
 func (c *FakeIpStore) FlushFakeIP() error {
+	if c.DB == nil {
+		return nil
+	}
 	err := c.DB.Batch(func(t *bbolt.Tx) error {
 		bucket := t.Bucket(c.bucketName)
 		if bucket == nil {
@@ -116,5 +119,60 @@ func (c *FakeIpStore) FlushFakeIP() error {
 		}
 		return t.DeleteBucket(c.bucketName)
 	})
+	return err
+}
+
+// PurgeOutOfRange deletes persisted host<->IP pairs whose address lies outside
+// the [first, last) interval used for allocations. Keys listed in reservedKeys
+// (the allocation state sentinels) are left untouched. It is a no-op when the
+// cache file is not open.
+func (c *FakeIpStore) PurgeOutOfRange(first, last netip.Addr, reservedKeys ...string) error {
+	if c.DB == nil {
+		return nil
+	}
+	inWindow := func(ip netip.Addr) bool {
+		return ip.IsValid() && !ip.Less(first) && ip.Less(last)
+	}
+	isReserved := func(key []byte) bool {
+		for _, reserved := range reservedKeys {
+			if string(key) == reserved {
+				return true
+			}
+		}
+		return false
+	}
+	err := c.DB.Batch(func(t *bbolt.Tx) error {
+		bucket := t.Bucket(c.bucketName)
+		if bucket == nil {
+			return nil
+		}
+		var stale [][]byte
+		cursor := bucket.Cursor()
+		for k, v := cursor.First(); k != nil; k, v = cursor.Next() {
+			if isReserved(k) {
+				continue
+			}
+			if ip, ok := netip.AddrFromSlice(k); ok {
+				// IP -> host reverse mapping.
+				if !inWindow(ip) {
+					stale = append(stale, append([]byte(nil), k...))
+				}
+				continue
+			}
+			if ip, ok := netip.AddrFromSlice(v); ok && !inWindow(ip) {
+				// host -> IP forward mapping.
+				stale = append(stale, append([]byte(nil), k...))
+			}
+		}
+		for _, key := range stale {
+			if err := bucket.Delete(key); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		log.Warnln("[CacheFile] purge fake-ip cache from %s failed: %s", c.DB.Path(), err.Error())
+	}
 	return err
 }

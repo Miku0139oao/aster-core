@@ -46,7 +46,21 @@ import (
 	"github.com/Miku0139oao/aster-core/tunnel/statistic"
 )
 
+// mux serializes full configuration applies, PATCH mutations and config
+// parsing. config.Parse temporarily applies the candidate General settings to
+// live globals (temporaryUpdateGeneral) and rolls them back on return, so
+// concurrent parses or patches would otherwise interleave and a failing parse
+// could roll back another request's applied settings.
 var mux sync.Mutex
+
+// ParseError reports a configuration that could not be read or parsed. Callers
+// use it to distinguish invalid input from a failure to apply a valid config.
+type ParseError struct {
+	Err error
+}
+
+func (e *ParseError) Error() string { return e.Err.Error() }
+func (e *ParseError) Unwrap() error { return e.Err }
 
 func readConfig(path string) ([]byte, error) {
 	if _, err := os.Stat(path); os.IsNotExist(err) {
@@ -81,6 +95,8 @@ func ParseWithPath(path string) (*config.Config, error) {
 
 // ParseWithBytes config with buffer
 func ParseWithBytes(buf []byte) (*config.Config, error) {
+	mux.Lock()
+	defer mux.Unlock()
 	return config.Parse(buf)
 }
 
@@ -88,6 +104,41 @@ func ParseWithBytes(buf []byte) (*config.Config, error) {
 func ApplyConfig(cfg *config.Config, force bool) error {
 	mux.Lock()
 	defer mux.Unlock()
+	return applyConfigLocked(cfg, force)
+}
+
+// ApplyFromBytes parses and applies a configuration inside one critical
+// section, so the parse-time temporary general settings update cannot
+// interleave with another parse, apply or patch.
+func ApplyFromBytes(buf []byte, force bool) error {
+	mux.Lock()
+	defer mux.Unlock()
+	cfg, err := config.Parse(buf)
+	if err != nil {
+		return &ParseError{Err: err}
+	}
+	return applyConfigLocked(cfg, force)
+}
+
+// ApplyFromPath reads, parses and applies a configuration file like
+// ApplyFromBytes.
+func ApplyFromPath(path string, force bool) error {
+	buf, err := readConfig(path)
+	if err != nil {
+		return &ParseError{Err: err}
+	}
+	return ApplyFromBytes(buf, force)
+}
+
+// PatchConfig runs a PATCH-style live mutation while holding the configuration
+// lock, so it serializes with reloads and other patches.
+func PatchConfig(fn func() error) error {
+	mux.Lock()
+	defer mux.Unlock()
+	return fn()
+}
+
+func applyConfigLocked(cfg *config.Config, force bool) error {
 	log.SetLevel(cfg.General.LogLevel)
 
 	tunnel.OnSuspend()
@@ -109,8 +160,13 @@ func ApplyConfig(cfg *config.Config, force bool) error {
 	updateUsers(cfg.Users)
 	updateProxies(cfg.Proxies, cfg.Providers)
 	updateRules(cfg.Rules, cfg.SubRules, cfg.RuleProviders)
+	// Traffic-control Configure is transactional internally, so a failure keeps
+	// its old runtime. It must not abort the rest of the apply: updateProxies
+	// and updateRules already published the new maps, and skipping the rest
+	// would leave providers uninitialized and listeners/TUN/DNS on the old config.
+	var trafficControlErr error
 	if err := trafficControl.Default.Configure(cfg.TrafficControl); err != nil {
-		return fmt.Errorf("apply traffic-control configuration: %w", err)
+		trafficControlErr = fmt.Errorf("apply traffic-control configuration: %w", err)
 	}
 	updateSniffer(cfg.Sniffer)
 	updateHosts(cfg.Hosts)
@@ -138,7 +194,7 @@ func ApplyConfig(cfg *config.Config, force bool) error {
 	updateUpdater(cfg)
 
 	resolver.ResetConnection()
-	return errors.Join(inboundErr, tunErr)
+	return errors.Join(trafficControlErr, inboundErr, tunErr)
 }
 
 func updateInbounds(cfg *config.Config, force bool) error {
@@ -225,7 +281,7 @@ func GetGeneral() *config.General {
 		Mode:         tunnel.Mode(),
 		UnifiedDelay: adapter.UnifiedDelay.Load(),
 		LogLevel:     log.Level(),
-		IPv6:         !resolver.DisableIPv6,
+		IPv6:         !resolver.DisableIPv6(),
 		Interface:    dialer.DefaultInterface.Load(),
 		RoutingMark:  int(dialer.DefaultRoutingMark.Load()),
 		GeoXUrl: config.GeoXUrl{
@@ -475,7 +531,7 @@ func temporaryUpdateGeneral(general *config.General) func() {
 func updateGeneral(general *config.General, logging bool) {
 	tunnel.SetMode(general.Mode)
 	tunnel.SetFindProcessMode(general.FindProcessMode)
-	resolver.DisableIPv6 = !general.IPv6
+	resolver.SetDisableIPv6(!general.IPv6)
 
 	dialer.SetTcpConcurrent(general.TCPConcurrent)
 	if logging && general.TCPConcurrent {

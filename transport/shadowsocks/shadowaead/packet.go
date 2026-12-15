@@ -87,7 +87,11 @@ func (c *PacketConn) ReadFrom(b []byte) (int, net.Addr, error) {
 	if err != nil {
 		return n, addr, err
 	}
-	bb, err := Unpack(b[c.Cipher.SaltSize():], b[:n], c)
+	saltSize := c.Cipher.SaltSize()
+	if n < saltSize {
+		return 0, addr, ErrShortPacket
+	}
+	bb, err := Unpack(b[saltSize:], b[:n], c)
 	if err != nil {
 		return n, addr, err
 	}
@@ -100,7 +104,14 @@ func (c *PacketConn) WaitReadFrom() (data []byte, put func(), addr net.Addr, err
 	if err != nil {
 		return
 	}
-	data, err = Unpack(data[c.Cipher.SaltSize():], data, c)
+	saltSize := c.Cipher.SaltSize()
+	if len(data) < saltSize {
+		if put != nil {
+			put()
+		}
+		return nil, nil, addr, ErrShortPacket
+	}
+	data, err = Unpack(data[saltSize:], data, c)
 	if err != nil {
 		if put != nil {
 			put()

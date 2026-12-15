@@ -58,6 +58,7 @@ func HandleConn(c net.Conn, tunnel C.Tunnel, store auth.AuthStore, additions ...
 
 	authenticator := store.Authenticator()
 	trusted := authenticator == nil // disable authenticate if lru is nil
+	trustedUser := ""               // last username that passed Verify on this connection
 	lastUser := ""
 	inUserIdx := -1
 
@@ -89,10 +90,14 @@ func HandleConn(c net.Conn, tunnel C.Tunnel, store auth.AuthStore, additions ...
 		}
 
 		request.RemoteAddr = conn.RemoteAddr().String()
+		// Read the proxy keep-alive request header before removeHopByHopHeaders
+		// strips Proxy-* headers from the request.
+		proxyKeepAlive := isProxyKeepAlive(request.Header.Get("Proxy-Connection"))
 
 		resp, user := authenticate(request, authenticator) // always call authenticate function to get user
 		if resp == nil {
 			trusted = true
+			trustedUser = user
 		}
 
 		if trusted {
@@ -103,7 +108,7 @@ func HandleConn(c net.Conn, tunnel C.Tunnel, store auth.AuthStore, additions ...
 				}
 
 				hijacked, metadata := inbound.NewHTTPS(request, conn, additions...)
-				metadata.InUser = user
+				metadata.InUser = trustedUser
 				tunnel.HandleTCPConn(hijacked, metadata)
 
 				return // hijack connection
@@ -113,7 +118,7 @@ func HandleConn(c net.Conn, tunnel C.Tunnel, store auth.AuthStore, additions ...
 				additions = append(additions, inbound.Placeholder) // Add a placeholder for InUser
 				inUserIdx = len(additions) - 1
 			}
-			additions[inUserIdx] = inbound.WithInUser(user)
+			additions[inUserIdx] = inbound.WithInUser(trustedUser)
 
 			if client == nil {
 				client, ctx, cancel = newClientWithContext(c, tunnel, additions)
@@ -134,9 +139,9 @@ func HandleConn(c net.Conn, tunnel C.Tunnel, store auth.AuthStore, additions ...
 
 			// ensure there is a client with correct additions
 			// when the authenticated user changed, outbound client should close idle connections
-			if user != lastUser {
+			if trustedUser != lastUser {
 				client.CloseIdleConnections()
-				lastUser = user
+				lastUser = trustedUser
 			}
 
 			removeHopByHopHeaders(request.Header)
@@ -171,7 +176,7 @@ func HandleConn(c net.Conn, tunnel C.Tunnel, store auth.AuthStore, additions ...
 			removeHopByHopHeaders(resp.Header)
 		}
 
-		keepAlive := isProxyKeepAlive(request.Header.Get("Proxy-Connection"))
+		keepAlive := proxyKeepAlive
 		if !keepAlive {
 			resp.Close = true // close connection if keep-alive is not set
 		}
@@ -209,7 +214,8 @@ func authenticate(request *http.Request, authenticator auth.Authenticator) (resp
 	authed := authenticator == nil || (err == nil && authenticator.Verify(user, pass))
 	if !authed {
 		log.Infoln("Auth failed from %s", request.RemoteAddr)
-		return responseWith(request, http.StatusForbidden), user
+		// Never expose a username that failed verification.
+		return responseWith(request, http.StatusForbidden), ""
 	}
 	log.Debugln("Auth success from %s -> %s", request.RemoteAddr, user)
 	return

@@ -176,6 +176,31 @@ func acquireUDPWaitSlot() *udpWaitSlot {
 	return s
 }
 
+// udpRightSizeThreshold is the largest datagram payload copied into a
+// right-sized pooled buffer after a read. Internet UDP payloads fit in 2 KiB;
+// the allocator size classes up to 2 KiB are ordinary sync.Pool buckets.
+const udpRightSizeThreshold = 2 << 10
+
+// RightSizeBuf shrinks a received datagram that currently occupies a full
+// pool.Get(pool.UDPBufferSize) read slab: when 0 < n <= udpRightSizeThreshold
+// and n < len(buf), the first n bytes are copied into a pool.Get(n) buffer,
+// the full slab is returned to the pool immediately, and the smaller buffer
+// (len n, cap equal to the allocator's power-of-two class >= n) is returned.
+// In-place consumers such as shadowaead.Unpack rely on cap >= len and are
+// satisfied by pool.Get(n).
+//
+// For n <= 0, n > udpRightSizeThreshold or n >= len(buf) buf is returned
+// unchanged so callers keep their existing slicing and pool.Put behavior.
+func RightSizeBuf(buf []byte, n int) []byte {
+	if n <= 0 || n > udpRightSizeThreshold || n >= len(buf) {
+		return buf
+	}
+	small := pool.Get(n)
+	copy(small, buf[:n])
+	_ = pool.Put(buf)
+	return small
+}
+
 func (c *enhanceUDPConn) WaitReadFrom() (data []byte, put func(), addr net.Addr, err error) {
 	if c.rawConn == nil {
 		c.rawConn, _ = c.UDPConn.SyscallConn()
@@ -191,6 +216,15 @@ func (c *enhanceUDPConn) WaitReadFrom() (data []byte, put func(), addr net.Addr,
 		s.release()
 		return
 	}
+	// rawRead only leaves s.buf set after a successful recv, so the slab can be
+	// swapped here without touching the platform read paths. s.buf is what put
+	// returns to the pool, so it must hold the right-sized buffer.
+	if s.buf != nil {
+		if n := len(s.data); n > 0 {
+			s.buf = RightSizeBuf(s.buf, n)
+			s.data = s.buf[:n]
+		}
+	}
 	data, addr = s.data, s.addr
 	if s.buf != nil {
 		put = s.putFn
@@ -205,6 +239,7 @@ func waitReadFrom(pc net.PacketConn) (data []byte, put func(), addr net.Addr, er
 	var readN int
 	readN, addr, err = pc.ReadFrom(readBuf)
 	if readN > 0 {
+		readBuf = RightSizeBuf(readBuf, readN)
 		data = readBuf[:readN]
 		put = acquireBufPut(readBuf)
 	} else {

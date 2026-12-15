@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"testing"
@@ -74,6 +75,13 @@ func TestManagerMatchesFourDimensionsAndPersists(t *testing.T) {
 			t.Fatalf("policy %s restored %d bytes", policy.Policy.ID, policy.Counters.TotalBytes())
 		}
 	}
+}
+
+func TestResetUnknownPolicyReturnsSentinel(t *testing.T) {
+	manager := NewManager()
+	require.NoError(t, manager.Configure(testManagerConfig(filepath.Join(t.TempDir(), "traffic.db"))))
+	t.Cleanup(func() { _ = manager.Close() })
+	require.ErrorIs(t, manager.Reset("missing"), ErrPolicyNotFound)
 }
 
 func TestReportRollupDoesNotDoubleCount(t *testing.T) {
@@ -673,4 +681,188 @@ func TestRecordRecoversAfterQuotaWindowWithoutRescanningEveryPacket(t *testing.T
 	require.Equal(t, int64(1), state.rolling.UploadBytes)
 	require.Equal(t, int64(101), state.Counters.UploadBytes)
 	session.Close()
+}
+
+func TestOrphanCleanupKeepsConfiguredPolicies(t *testing.T) {
+	t0 := time.Date(2026, time.August, 6, 12, 0, 0, 0, time.UTC)
+	path := filepath.Join(t.TempDir(), "traffic.db")
+	config := &Config{
+		Enabled: true, StorePath: path, CheckpointInterval: time.Hour, MaxStoreSize: DefaultStoreLimit,
+		Reports: ReportsConfig{
+			Enabled: true, HourlyRetention: DefaultHourlyRetention, DailyRetention: DefaultDailyRetention,
+			MonthlyRetention: DefaultMonthlyRetention, OrphanRetention: 24 * time.Hour,
+		},
+		Policies: []Policy{
+			{ID: "global", Kind: PolicyGlobal, Enabled: true},
+			{ID: "phone", Kind: PolicyDevice, Enabled: true, SourceCIDRs: []netip.Prefix{netip.MustParsePrefix("192.0.2.9/32")}},
+		},
+	}
+	manager := NewManager()
+	now := t0
+	manager.now = func() time.Time { return now }
+	require.NoError(t, manager.Configure(config))
+	require.NoError(t, manager.stopFlusher())
+
+	deviceSession := manager.Open(Flow{SourceIP: netip.MustParseAddr("192.0.2.9")})
+	require.NotNil(t, deviceSession)
+	deviceSession.Record(Upload, 4096)
+	deviceSession.Close()
+	deviceState := manager.states["phone"]
+	require.NotNil(t, deviceState)
+	require.Equal(t, uint64(1), deviceState.Generation)
+
+	// Flush path (rollupAndPruneLocked): the configured device policy is idle
+	// and its LastSeen is older than OrphanRetention.
+	now = t0.Add(48 * time.Hour)
+	globalSession := manager.Open(Flow{})
+	require.NotNil(t, globalSession)
+	globalSession.Record(Upload, 1)
+	globalSession.Close()
+	require.NoError(t, manager.Flush())
+	require.Same(t, deviceState, manager.states["phone"])
+	require.Equal(t, int64(4096), deviceState.Counters.UploadBytes)
+
+	// The flushed state must still be persisted for a cold start.
+	require.NoError(t, manager.Close())
+	restoredNow := now
+	restored := NewManager()
+	restored.now = func() time.Time { return restoredNow }
+	require.NoError(t, restored.Configure(config))
+	defer restored.Close()
+	restoredState := restored.states["phone"]
+	require.NotNil(t, restoredState)
+	require.Equal(t, uint64(1), restoredState.Generation)
+	require.Equal(t, int64(4096), restoredState.Counters.UploadBytes)
+
+	// Configure path (cleanupStagedOrphans): a configured state whose persisted
+	// LastSeen predates the retention is reused, not dropped mid-reload.
+	staleNow := restoredNow.Add(48 * time.Hour)
+	restoredNow = staleNow
+	restoredState.mu.Lock()
+	restoredState.LastSeen = staleNow.Add(-48 * time.Hour).Unix()
+	restoredState.mu.Unlock()
+	require.NoError(t, restored.Configure(config))
+	require.NoError(t, restored.Flush())
+	require.Same(t, restoredState, restored.states["phone"])
+	require.Equal(t, int64(4096), restored.states["phone"].Counters.UploadBytes)
+
+	// A policy removed from the configuration still expires when idle.
+	restoredState.mu.Lock()
+	restoredState.LastSeen = staleNow.Add(-48 * time.Hour).Unix()
+	restoredState.mu.Unlock()
+	withoutDevice := config.Clone()
+	withoutDevice.Policies = withoutDevice.Policies[:1]
+	require.NoError(t, restored.Configure(withoutDevice))
+	_, exists := restored.states["phone"]
+	require.False(t, exists)
+}
+
+func TestPortalURLTruncatesMatchedPolicyIDs(t *testing.T) {
+	config := &Config{
+		Enabled: true, StorePath: filepath.Join(t.TempDir(), "traffic.db"), CheckpointInterval: time.Hour, MaxStoreSize: DefaultStoreLimit,
+		Portal: PortalConfig{Listen: "127.0.0.1:0"},
+		Reports: ReportsConfig{
+			Enabled: true, HourlyRetention: DefaultHourlyRetention, DailyRetention: DefaultDailyRetention,
+			MonthlyRetention: DefaultMonthlyRetention, OrphanRetention: DefaultOrphanRetention,
+		},
+	}
+	quota := QuotaConfig{TotalBytes: 1, Window: time.Hour, OverageUploadBPS: 64_000, OverageDownloadBPS: 256_000, Portal: true}
+	config.Policies = append(config.Policies, Policy{ID: "global", Kind: PolicyGlobal, Enabled: true, Quota: quota})
+	for i := 0; i < maxPortalPolicyIDs; i++ {
+		config.Policies = append(config.Policies, Policy{
+			ID: fmt.Sprintf("device-%d", i), Kind: PolicyDevice, Enabled: true,
+			SourceCIDRs: []netip.Prefix{netip.MustParsePrefix("192.0.2.9/32")}, Quota: quota,
+		})
+	}
+	manager := NewManager()
+	require.NoError(t, manager.Configure(config))
+	defer manager.Close()
+
+	session := manager.Open(Flow{SourceIP: netip.MustParseAddr("192.0.2.9")})
+	require.NotNil(t, session)
+	defer session.Close()
+	require.Len(t, session.binding.Load().policies, maxPortalPolicyIDs+1)
+	session.Record(Upload, 1)
+
+	portalURL := session.PortalURL()
+	require.NotEmpty(t, portalURL)
+	parsed, err := url.Parse(portalURL)
+	require.NoError(t, err)
+	ids, ok := manager.validatePortalToken(parsed.Query())
+	require.True(t, ok, "emitted portal URL must validate")
+	require.Len(t, ids, maxPortalPolicyIDs)
+
+	response, err := http.Get(portalURL)
+	require.NoError(t, err)
+	response.Body.Close()
+	require.Equal(t, http.StatusOK, response.StatusCode)
+
+	// The validator bound is unchanged: an externally signed 9-ID token is
+	// still rejected, so URL length stays bounded by the shared constant.
+	oversized := make([]string, 0, maxPortalPolicyIDs+1)
+	for i := 0; i <= maxPortalPolicyIDs; i++ {
+		oversized = append(oversized, fmt.Sprintf("device-%d", i))
+	}
+	rejectedURL, err := url.Parse(manager.signedPortalURL(oversized, manager.now().Add(5*time.Minute)))
+	require.NoError(t, err)
+	_, ok = manager.validatePortalToken(rejectedURL.Query())
+	require.False(t, ok)
+}
+
+func TestReloadDoesNotRecountReportConnections(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "traffic.db")
+	manager := NewManager()
+	now := time.Date(2026, time.August, 6, 12, 0, 0, 0, time.UTC)
+	manager.now = func() time.Time { return now }
+	config := testManagerConfig(path)
+	require.NoError(t, manager.Configure(config))
+	defer manager.Close()
+
+	session := manager.Open(Flow{})
+	require.NotNil(t, session)
+	defer session.Close()
+	session.Record(Upload, 1)
+
+	require.NoError(t, manager.Configure(config.Clone()))
+	session.Record(Upload, 1)
+
+	hourStart := now.Truncate(time.Hour)
+	buckets, err := manager.Reports("global:global", "hour", hourStart, hourStart.Add(time.Hour))
+	require.NoError(t, err)
+	require.Equal(t, []UsageBucket{{Start: hourStart.Unix(), Counters: Counters{UploadBytes: 2, Connections: 1}}}, buckets)
+
+	updated := config.Clone()
+	updated.Policies[0].UploadBPS = 1_000_000
+	require.NoError(t, manager.Configure(updated))
+	session.Record(Upload, 1)
+
+	buckets, err = manager.Reports("global:global", "hour", hourStart, hourStart.Add(time.Hour))
+	require.NoError(t, err)
+	require.Equal(t, []UsageBucket{{Start: hourStart.Unix(), Counters: Counters{UploadBytes: 3, Connections: 1}}}, buckets)
+}
+
+func TestSessionCountsConnectionsWhenReportsEnabledAfterOpen(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "traffic.db")
+	manager := NewManager()
+	now := time.Date(2026, time.August, 6, 12, 0, 0, 0, time.UTC)
+	manager.now = func() time.Time { return now }
+	config := testManagerConfig(path)
+	config.Reports.Enabled = false
+	require.NoError(t, manager.Configure(config))
+	defer manager.Close()
+
+	session := manager.Open(Flow{})
+	require.NotNil(t, session)
+	defer session.Close()
+	session.Record(Upload, 1)
+
+	enabled := config.Clone()
+	enabled.Reports.Enabled = true
+	require.NoError(t, manager.Configure(enabled))
+	session.Record(Upload, 1)
+
+	hourStart := now.Truncate(time.Hour)
+	buckets, err := manager.Reports("global:global", "hour", hourStart, hourStart.Add(time.Hour))
+	require.NoError(t, err)
+	require.Equal(t, []UsageBucket{{Start: hourStart.Unix(), Counters: Counters{UploadBytes: 1, Connections: 1}}}, buckets)
 }

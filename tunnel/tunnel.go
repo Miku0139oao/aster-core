@@ -960,6 +960,9 @@ func getRules(metadata *C.Metadata, state *routingSnapshot) []C.Rule {
 }
 
 func observeKernelDirectFlow(metadata *C.Metadata, proxy C.ProxyAdapter) {
+	if !kerneldirect.HasConsumers() {
+		return
+	}
 	if metadata == nil || !kernelDirectProxyIsDirect(metadata, proxy) {
 		return
 	}

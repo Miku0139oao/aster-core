@@ -150,3 +150,28 @@ func TestHostsSearchSelfAliasDoesNotHang(t *testing.T) {
 		t.Fatal("Hosts.Search hung on a self-alias")
 	}
 }
+
+func TestHostsSearchHitNoAllocs(t *testing.T) {
+	tree := trie.New[HostValue]()
+	wantIP := netip.MustParseAddr("192.0.2.1")
+	ip, err := NewHostValueByIPs([]netip.Addr{wantIP})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tree.Insert("foo.example", ip); err != nil {
+		t.Fatal(err)
+	}
+	hosts := NewHosts(tree)
+
+	var hit bool
+	allocs := testing.AllocsPerRun(1000, func() {
+		got, ok := hosts.Search("foo.example", false)
+		hit = ok && got != nil && !got.IsDomain && len(got.IPs) == 1 && got.IPs[0] == wantIP
+	})
+	if allocs != 0 {
+		t.Fatalf("Hosts.Search allocated %.2f times per hit, want 0", allocs)
+	}
+	if !hit {
+		t.Fatal("Hosts.Search miss for a hosts entry")
+	}
+}

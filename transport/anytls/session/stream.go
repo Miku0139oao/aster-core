@@ -21,8 +21,10 @@ type Stream struct {
 	pipeW         *pipe.PipeWriter
 	writeDeadline pipe.PipeDeadline
 
-	dieOnce sync.Once
-	dieHook func()
+	dieOnce     sync.Once
+	dieHook     func()
+	died        bool
+	dieHookLock sync.Mutex
 	// dieErr is set once the stream dies, and is read by Read and Write from
 	// whichever goroutine is using that direction.
 	dieErr atomic.Pointer[error]
@@ -81,6 +83,31 @@ func (s *Stream) Close() error {
 	return s.closeWithError(io.ErrClosedPipe)
 }
 
+// setDieHook registers the hook to run once the stream dies. The hook is run
+// immediately if the stream has already died, so a close racing with setup can
+// never drop it. Safe to call concurrently with closeLocally/closeWithError.
+func (s *Stream) setDieHook(hook func()) {
+	s.dieHookLock.Lock()
+	if s.died {
+		s.dieHookLock.Unlock()
+		hook()
+		return
+	}
+	s.dieHook = hook
+	s.dieHookLock.Unlock()
+}
+
+func (s *Stream) runDieHook() {
+	s.dieHookLock.Lock()
+	s.died = true
+	hook := s.dieHook
+	s.dieHook = nil
+	s.dieHookLock.Unlock()
+	if hook != nil {
+		hook()
+	}
+}
+
 // closeLocally only closes Stream and don't notify remote peer
 func (s *Stream) closeLocally() {
 	var once bool
@@ -90,10 +117,7 @@ func (s *Stream) closeLocally() {
 		once = true
 	})
 	if once {
-		if s.dieHook != nil {
-			s.dieHook()
-			s.dieHook = nil
-		}
+		s.runDieHook()
 	}
 }
 
@@ -106,10 +130,7 @@ func (s *Stream) closeWithError(err error) error {
 	})
 	if once {
 		err := s.sess.streamClosed(s.id)
-		if s.dieHook != nil {
-			s.dieHook()
-			s.dieHook = nil
-		}
+		s.runDieHook()
 		return err
 	} else {
 		return s.dieError()

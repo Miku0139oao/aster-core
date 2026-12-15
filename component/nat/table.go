@@ -5,6 +5,7 @@ import (
 	"net"
 	"sync/atomic"
 
+	"github.com/Miku0139oao/aster-core/common/utils"
 	"github.com/Miku0139oao/aster-core/common/xsync"
 	C "github.com/Miku0139oao/aster-core/constant"
 	"github.com/Miku0139oao/aster-core/constant/features"
@@ -52,7 +53,9 @@ func natCacheSlot(key C.UDPNatKey) uint {
 		return uint(key.AddrPort.Port()) & (natHitSlots - 1)
 	}
 	if n := len(key.Raw); n > 0 {
-		return uint(key.Raw[0]) & (natHitSlots - 1)
+		// Raw keys start with a nearly constant prefix (UUIDs, listener ids,
+		// protocol tags), so the whole string must select the slot.
+		return uint(utils.MapHashComparable(key.Raw)) & (natHitSlots - 1)
 	}
 	return uint(key.IngressType) & (natHitSlots - 1)
 }

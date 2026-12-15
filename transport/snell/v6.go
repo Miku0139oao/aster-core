@@ -151,6 +151,25 @@ func (c *v6Conn) initWriter() error {
 	}
 }
 
+// ReadPacketFrame returns the payload of the next complete record. Snell v6
+// carries exactly one UDP packet frame per record, including frames larger
+// than the legacy 0x3fff packet buffer, so packet readers must use this
+// instead of Read, which splits records that exceed the caller's buffer.
+func (c *v6Conn) ReadPacketFrame() ([]byte, error) {
+	c.rMux.Lock()
+	defer c.rMux.Unlock()
+
+	if c.r == nil {
+		c.initReader()
+	}
+	if len(c.rBuf) > 0 {
+		payload := c.rBuf
+		c.rBuf = nil
+		return payload, nil
+	}
+	return c.r.readRecord()
+}
+
 func (c *v6Conn) Read(b []byte) (int, error) {
 	c.rMux.Lock()
 	defer c.rMux.Unlock()

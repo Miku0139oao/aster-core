@@ -479,7 +479,10 @@ func TestTunnelServerDownlinkHalfCloseKeepsUplink(t *testing.T) {
 			const token = "half-closed-session"
 
 			appConn, sessionConn := newHalfPipe()
-			server := NewTunnelServer(TunnelServerOptions{PullReadTimeout: 20 * time.Millisecond})
+			// Keep the idle-pull timeout generous: on loaded Windows CI runners a short
+			// scheduling pause after the writer half-closes could expire the deadline
+			// first and replace the EOF trailer with a plain keepalive terminator.
+			server := NewTunnelServer(TunnelServerOptions{PullReadTimeout: time.Second})
 			server.sessionAdd(token, sessionConn)
 			t.Cleanup(func() {
 				_ = appConn.Close()

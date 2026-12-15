@@ -1,8 +1,12 @@
 package statistic
 
 import (
+	"context"
+	"encoding/json"
 	"io"
 	"net"
+	"net/netip"
+	"strings"
 	"testing"
 	"time"
 
@@ -284,4 +288,124 @@ func BenchmarkTCPTrackerUnwrapReader(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		sinkReader, sinkCounts = tracker.UnwrapReader()
 	}
+}
+
+type rawAddrTrackerConn struct {
+	C.Conn
+	remoteDst string
+}
+
+func (c *rawAddrTrackerConn) RemoteDestination() string { return c.remoteDst }
+
+type rawAddrTrackerPacketConn struct {
+	remoteDst string
+}
+
+func (*rawAddrTrackerPacketConn) ReadFrom([]byte) (int, net.Addr, error) {
+	return 0, nil, net.ErrClosed
+}
+func (*rawAddrTrackerPacketConn) WriteTo(p []byte, _ net.Addr) (int, error) { return len(p), nil }
+func (*rawAddrTrackerPacketConn) Close() error                              { return nil }
+func (*rawAddrTrackerPacketConn) LocalAddr() net.Addr {
+	return &net.UDPAddr{IP: net.IPv4(192, 0, 2, 10), Port: 51000}
+}
+func (*rawAddrTrackerPacketConn) SetDeadline(time.Time) error      { return nil }
+func (*rawAddrTrackerPacketConn) SetReadDeadline(time.Time) error  { return nil }
+func (*rawAddrTrackerPacketConn) SetWriteDeadline(time.Time) error { return nil }
+func (*rawAddrTrackerPacketConn) WaitReadFrom() ([]byte, func(), net.Addr, error) {
+	return nil, nil, nil, net.ErrClosed
+}
+
+func (*rawAddrTrackerPacketConn) Chains() C.Chain                               { return C.Chain{"DIRECT"} }
+func (*rawAddrTrackerPacketConn) ProviderChains() C.Chain                       { return nil }
+func (*rawAddrTrackerPacketConn) AppendToChains(C.ProxyAdapter)                 {}
+func (c *rawAddrTrackerPacketConn) RemoteDestination() string                   { return c.remoteDst }
+func (*rawAddrTrackerPacketConn) ResolveUDP(context.Context, *C.Metadata) error { return nil }
+
+func trackerTestMetadata(network C.NetWork, typ C.Type, remoteDst string) *C.Metadata {
+	return &C.Metadata{
+		NetWork:      network,
+		Type:         typ,
+		SrcIP:        netip.MustParseAddr("192.0.2.10"),
+		DstIP:        netip.MustParseAddr("203.0.113.20"),
+		SrcGeoIP:     []string{"US"},
+		DstGeoIP:     []string{"JP"},
+		SrcIPASN:     "AS64500",
+		DstIPASN:     "AS64501",
+		SrcPort:      51000,
+		DstPort:      443,
+		InIP:         netip.MustParseAddr("198.51.100.1"),
+		InPort:       7890,
+		InName:       "mixed-in",
+		InUser:       "alice",
+		RematchName:  "rematch",
+		Host:         "example.com",
+		DNSMode:      C.DNSNormal,
+		Uid:          1000,
+		Process:      "curl",
+		ProcessPath:  "/usr/bin/curl",
+		SpecialProxy: "DIRECT",
+		SpecialRules: "ruleset",
+		RemoteDst:    remoteDst,
+		DSCP:         46,
+		SniffHost:    "sniff.example",
+	}
+}
+
+// TestTrackerClearsRawAddresses pins P2-7: the write-only, non-JSON Raw*
+// address fields must not be held for the connection lifetime, while every
+// tagged /connections field and the RemoteDst update stay byte-identical.
+func TestTrackerClearsRawAddresses(t *testing.T) {
+	const remoteDst = "remote.example:443"
+	manager := &Manager{}
+
+	check := func(t *testing.T, metadata, info *C.Metadata, before []byte) {
+		t.Helper()
+		require.Same(t, metadata, info)
+		require.Nil(t, info.RawSrcAddr)
+		require.Nil(t, info.RawDstAddr)
+		require.Equal(t, remoteDst, info.RemoteDst)
+
+		after, err := json.Marshal(info)
+		require.NoError(t, err)
+		require.Equal(t, string(before), string(after), "tracker JSON must be byte-identical")
+		for _, field := range []string{
+			`"network":`,
+			`"type":`,
+			`"sourceIP":"192.0.2.10"`,
+			`"destinationIP":"203.0.113.20"`,
+			`"sourcePort":"51000"`,
+			`"destinationPort":"443"`,
+			`"dnsMode":"\"normal\""`,
+			`"remoteDestination":"remote.example:443"`,
+			`"sniffHost":"sniff.example"`,
+		} {
+			require.True(t, strings.Contains(string(after), field), "metadata JSON missing %s: %s", field, after)
+		}
+	}
+
+	t.Run("tcp", func(t *testing.T) {
+		metadata := trackerTestMetadata(C.TCP, C.SOCKS5, remoteDst)
+		metadata.RawSrcAddr = &net.TCPAddr{IP: net.IP{192, 0, 2, 10}, Port: 51000}
+		metadata.RawDstAddr = &net.TCPAddr{IP: net.IP{203, 0, 113, 20}, Port: 443}
+		before, err := json.Marshal(metadata)
+		require.NoError(t, err)
+
+		conn, _ := newTrackerTestConn(t)
+		tracker := NewTCPTracker(&rawAddrTrackerConn{Conn: conn, remoteDst: remoteDst}, manager, metadata, nil, 0, 0, true)
+		t.Cleanup(func() { _ = tracker.Close() })
+		check(t, metadata, tracker.Info().Metadata, before)
+	})
+
+	t.Run("udp", func(t *testing.T) {
+		metadata := trackerTestMetadata(C.UDP, C.TUN, remoteDst)
+		metadata.RawSrcAddr = &net.UDPAddr{IP: net.IP{192, 0, 2, 10}, Port: 51000}
+		metadata.RawDstAddr = &net.UDPAddr{IP: net.IP{203, 0, 113, 20}, Port: 443}
+		before, err := json.Marshal(metadata)
+		require.NoError(t, err)
+
+		tracker := NewUDPTracker(&rawAddrTrackerPacketConn{remoteDst: remoteDst}, manager, metadata, nil, 0, 0, true)
+		t.Cleanup(func() { _ = tracker.Close() })
+		check(t, metadata, tracker.Info().Metadata, before)
+	})
 }

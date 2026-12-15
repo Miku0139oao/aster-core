@@ -2,9 +2,12 @@ package dns
 
 import (
 	"net/netip"
+	"path/filepath"
 	"testing"
 
 	"github.com/Miku0139oao/aster-core/component/fakeip"
+	"github.com/Miku0139oao/aster-core/component/profile/cachefile"
+	C "github.com/Miku0139oao/aster-core/constant"
 )
 
 func newTestPool(t *testing.T, prefix string) *fakeip.Pool {
@@ -57,21 +60,70 @@ func TestFindHostByIPTwoPoolsFiltersByRange(t *testing.T) {
 	}
 }
 
-// TestFindHostByIPSinglePoolKeepsStaleEntry is the behaviour-preservation
-// guard: with a single pool the range gate is skipped, so a mapping that is
-// outside the pool's current range still resolves the way it always did.
-func TestFindHostByIPSinglePoolKeepsStaleEntry(t *testing.T) {
+// TestFindHostByIPMappingResolvesOutsidePoolRange pins the mapping LRU
+// semantics: explicit real-IP -> host mappings are not range-gated, even with
+// a single pool. Pool lookups themselves are always range-gated (see
+// TestFindHostByIPSinglePoolRejectsOutOfRangePoolEntry).
+func TestFindHostByIPMappingResolvesOutsidePoolRange(t *testing.T) {
 	pool := newTestPool(t, "198.18.0.0/16")
 	h := NewEnhancer(EnhancerConfig{EnhancedMode: 3})
 	h.fakeIPPool = pool
 
-	// Simulate a persisted entry from an older, different range.
+	// Simulate an explicit mapping entry from an older, different range.
 	stale := netip.MustParseAddr("203.0.113.9")
 	h.mapping.Set(stale, "stale.example.com")
 
 	host, ok := h.FindHostByIP(stale)
 	if !ok || host != "stale.example.com" {
 		t.Fatalf("stale mapping = %q,%v; want stale.example.com,true", host, ok)
+	}
+}
+
+// TestFindHostByIPSinglePoolRejectsOutOfRangePoolEntry pins that the pool
+// range gate applies even when only one pool exists: a persisted binding from
+// an older range must not resolve through the pool.
+func TestFindHostByIPSinglePoolRejectsOutOfRangePoolEntry(t *testing.T) {
+	prevHome := C.Path.HomeDir()
+	tempDir := t.TempDir()
+	C.SetHomeDir(tempDir)
+	cache := cachefile.Cache()
+	if cache.DB == nil || filepath.Clean(filepath.Dir(cache.DB.Path())) != filepath.Clean(tempDir) {
+		C.SetHomeDir(prevHome)
+		t.Skip("cachefile singleton was initialized before this test")
+	}
+	t.Cleanup(func() {
+		db := cache.DB
+		cache.DB = nil
+		if db != nil {
+			_ = db.Close()
+		}
+		C.SetHomeDir(prevHome)
+	})
+
+	pool, err := fakeip.New(fakeip.Options{
+		IPNet:       netip.MustParsePrefix("198.18.0.0/16"),
+		Size:        64,
+		Persistence: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed a binding outside the pool's current range, as if it came from a
+	// previous configuration.
+	stale := netip.MustParseAddr("203.0.113.9")
+	store := cache.FakeIpStore()
+	store.PutByHost("stale.example.com", stale)
+	store.PutByIP(stale, "stale.example.com")
+	if host, ok := pool.LookBack(stale); !ok || host != "stale.example.com" {
+		t.Fatalf("seed LookBack = %q,%v; want stale.example.com,true", host, ok)
+	}
+
+	h := NewEnhancer(EnhancerConfig{})
+	h.mode = 3 // C.DNSFakeIP
+	h.fakeIPPool = pool
+	if host, ok := h.FindHostByIP(stale); ok {
+		t.Fatalf("FindHostByIP(%v) = %q,%v with a single pool; out-of-range pool entry must be rejected", stale, host, ok)
 	}
 }
 

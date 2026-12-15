@@ -69,9 +69,12 @@ func NewTLSKeyPairLoader(certificate, privateKey string) (func() (*tls.Certifica
 	}
 	return func() (*tls.Certificate, error) {
 		defer runtime.KeepAlive(gcFlag)
+		// Return a copy: the watcher replaces cert wholesale on reload, and
+		// callers read the returned struct without holding updateMutex.
 		updateMutex.RLock()
-		defer updateMutex.RUnlock()
-		return &cert, nil
+		c := cert
+		updateMutex.RUnlock()
+		return &c, nil
 	}, nil
 }
 

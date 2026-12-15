@@ -6,7 +6,7 @@ description: Aster Core 自 Mihomo v1.19.29 基準點以來的繁體中文變更
 # 更新紀錄
 
 > [!NOTE]
-> 本頁是 Aster Core 的 rolling snapshot changelog，最新補充為 `2026-09-07`。內容只涵蓋基準提交 `e26714a1`（Mihomo `v1.19.29`）之後的 Aster 時代變更；日期依提交／review 日期整理，不代表正式版本號。最上方的「未發布」項目在合併進 `main` 且 Prerelease-main 更新前，不應視為已下載版本。
+> 本頁是 Aster Core 的 rolling snapshot changelog，最新補充為 `2026-12-16`。內容只涵蓋基準提交 `e26714a1`（Mihomo `v1.19.29`）之後的 Aster 時代變更；日期依提交／review 日期整理，不代表正式版本號。最上方的「未發布」項目在合併進 `main` 且 Prerelease-main 更新前，不應視為已下載版本。
 
 Aster Core 目前尚未發布正式的 Aster `v*` 版本。GitHub 上的 `Prerelease-main` 是持續更新中的預發布版本，使用前請留意它可能隨 `main` 改變。
 
@@ -15,6 +15,23 @@ Aster Core 目前尚未發布正式的 Aster `v*` 版本。GitHub 上的 `Prerel
 - [English version](/en/changelog)
 
 完整的功能差異與相容性說明，請看[Aster 與 Mihomo 的差異](/reference/mihomo-differences)；本頁只整理有日期的 Aster 變更重點。
+
+## 未發布｜2026-12-16 可靠性、效能與資源邊界修正
+
+- **核心並發與資料結構：** `queue` 的 `Pop`／`Last` 長度檢查移入鎖內；`arc` 的 ghost entry 視為 miss，不再誤減 `len`；`picker` 的 cancel 不再於關閉時寫入 nil；`LruCache` 保留自訂過期時間、`CloneTo` 改深拷貝；`ToStringSlice(nil)` 回傳明確錯誤；整數範圍解析新增寬度檢查；`resolver.DisableIPv6` 改為 atomic getter/setter；`observable`／`log` 的 `Emit` 改非阻塞並累計 dropped；tracker 不再保留 `RawSrcAddr`／`RawDstAddr`，connections snapshot 依連線數預配置；NAT raw-key 快取槽位改分散雜湊。
+- **Kernel DIRECT 與 TUN：** 非 eBPF 的 `kernel-direct` 在啟動時探測 nftables，不可用或 Android 未啟用 `kernel-direct-ebpf` 時拒絕啟動；`/kernel-direct/status` 的 fallback backend 依實際探測回報（無法使用時為 `unavailable`）；停用規則時 flush learned set；classifier 略過停用的規則、special proxy 優先於模式判斷；沒有觀察者時略過 flow／DNS 記錄；UDP 讀取緩衝改為右尺寸（≤2 KiB 封包複製後立即歸還 16 KiB slab），tproxy 與 tunnel listener 同步；sing-tun DNS relay 一定歸還 `writeBuff`；AnyTLS 握手加上 10 秒讀取期限；mieru UDP 解碼失敗歸還 buffer；Hysteria2 realm 套用 `alpn`。
+- **DNS、規則與 Geodata：** DNS service 改原子發布，nil service 回 SERVFAIL；fake-IP pool 拒絕並清除視窗外的持久化 IP；`FindHostByIP` 移除會取出已過期項目的雙 pool 旁路；EDNS0 Client Subnet 保留既有 OPT 記錄；trie `DataPtr` 提供不可變 alias、domain split 使用 stack buffer；hosts 查詢不再逃逸；GeoSite regex TLD 分桶修正誤判；logic rule 格式支援 regex 字元類別與跳脫；MMDB reader 支援鎖內重載與原子替換（`ReplaceIP`／`ReplaceASN`），ASN 解析修正；geodata 更新先下載到同目錄暫存檔並驗證，成功後才 rename，重試會重新驗證全部路徑。
+- **監聽器與傳輸：** HTTP proxy 驗證失敗不再沿用先前使用者名稱、`Proxy-Connection` 在剝除標頭前讀取；Sudoku 回退時保留已緩衝請求，httpmask 對無 tunnel header 的合法 HTTP 請求正確 pass-through；SOCKS／mixed UDP 在設定認證時丟棄未認證 datagram；Snell v6 支援封包 frame 解碼（含伺服端 UDP）；MASQUE 先檢查 capsule 型別、排空未知 capsule 並限制 DATAGRAM payload；SSR 多個 auth 協定補上邊界檢查；AnyTLS session 緩衝與 dieHook 同步；OpenVPN soft-reset 使用伺服端回傳的 key epoch；`with_low_memory` 下 TUIC／ShadowQUIC／Hysteria v1 預設接收視窗降為 stream 2 MiB／connection 8 MiB；shadowaead 短封包回傳 `ErrShortPacket` 而非 panic。
+- **Provider、出站群組、CA 與 dialer：** healthcheck 在鎖內快照 proxy 與選項；outboundgroup 的 selected user 改原子存取，dial-failed callback 先解鎖並修正測試鎖死；Sudoku handshake 失敗關閉底層 socket；CA keypair 回傳憑證副本、cert pool 改 copy-on-write；TFO 修正 `Close`／`Dial` 競爭與錯誤傳遞。
+- **Traffic Control、API 與設定：** 孤兒清理保留已設定的 policy；portal URL 截斷過長 policy ID；session rebind 不重複計算 report connection；reset 不存在的 policy 回 404（新增 `ErrPolicyNotFound`）；executor 讓解析、完整套用與 PATCH 共用同一把鎖，Traffic Control 設定失敗不再中止其餘套用；config PUT／PATCH 改走同一執行器介面；WebSocket stream handler（traffic／memory／logs／connections）加上讀取 pump、寫入 deadline 與斷線即退出；Aster management snapshot 的 listeners 改結構化摘要並避免整份複製；listener 的 allow-lan／bind-address 改原子存取，TUIC 設定與 ports 讀取加鎖，位址產生改用 `net.JoinHostPort`。
+
+### 相容性注意
+
+- `Observable.Emit` 與 `log` 發送改為非阻塞：慢訂閱者的 buffer 滿時直接丟棄，不再阻塞其他 goroutine；可用 `Observable.Dropped()`／`log.Dropped()` 觀察丟棄數。
+- SOCKS／mixed 入站在設定 `users` 或全域認證時，未經認證的 UDP datagram 會被丟棄（socket 仍會綁定）；需要認證 UDP 請改用 TUN、Sudoku 等具認證的傳輸，或不要在該 listener 設定認證。
+- `kernel-direct` 非 eBPF 路徑需要可用的 nftables，否則啟動 TUN 會失敗；Android 必須使用 `kernel-direct-ebpf` 或關閉 `kernel-direct`。`/api/aster/kernel-direct/status` 在沒有 eBPF fast path 且 nftables 探測失敗時，`backend` 為 `unavailable`。
+- `with_low_memory` build 的 TUIC／ShadowQUIC／Hysteria v1 預設接收視窗縮小為 stream 2 MiB／connection 8 MiB，可用設定檔覆寫；一般 build 不變。
+- OpenVPN renegotiation 現在採用伺服端 soft-reset 回傳的 key ID。
 
 ## 未發布｜2026-11-25 同步 Mihomo 1.19.34、Xray 安全項
 

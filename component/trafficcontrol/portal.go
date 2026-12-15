@@ -22,6 +22,11 @@ import (
 	"github.com/Miku0139oao/aster-core/component/mptcp"
 )
 
+// maxPortalPolicyIDs bounds the policy IDs carried by a signed portal token.
+// PortalURL truncates its sorted ID list to this limit so every URL the
+// manager emits passes validatePortalToken.
+const maxPortalPolicyIDs = 8
+
 type portalService struct {
 	server  *http.Server
 	listen  net.Listener
@@ -158,6 +163,9 @@ func (s *Session) PortalURL() string {
 		return ""
 	}
 	sort.Strings(ids)
+	if len(ids) > maxPortalPolicyIDs {
+		ids = ids[:maxPortalPolicyIDs]
+	}
 	return s.manager.signedPortalURL(ids, now.Add(5*time.Minute))
 }
 
@@ -228,7 +236,7 @@ func (m *Manager) validatePortalToken(values url.Values) ([]string, bool) {
 		return nil, false
 	}
 	ids := strings.Split(joined, ",")
-	if len(ids) == 0 || len(ids) > 8 {
+	if len(ids) == 0 || len(ids) > maxPortalPolicyIDs {
 		return nil, false
 	}
 	return ids, true

@@ -47,12 +47,22 @@ func (p *Pool) Lookup(host string) netip.Addr {
 	// RFC4343: DNS Case Insensitive, we SHOULD return result with all cases.
 	host = strings.ToLower(host)
 	if ip, exist := p.store.GetByHost(host); exist {
-		return ip
+		if p.inRange(ip) {
+			return ip
+		}
+		// A persisted binding from another range must not be handed out:
+		// IsFakeIP would reject it and the TUN would treat it as real.
+		p.store.DelByIP(ip)
 	}
 
 	ip := p.get(host)
 	p.store.PutByHost(host, ip)
 	return ip
+}
+
+// inRange reports whether ip belongs to the allocation window of the pool.
+func (p *Pool) inRange(ip netip.Addr) bool {
+	return !ip.Less(p.first) && ip.Less(p.last)
 }
 
 // LookBack return host with the fake ip
@@ -156,6 +166,11 @@ func (p *Pool) StoreState() {
 
 func (p *Pool) restoreState() {
 	if s, ok := p.store.(*cachefileStore); ok {
+		// Drop persisted bindings outside the current allocation window before
+		// restoring the offset: an unclean shutdown or a narrowed range can
+		// leave host->IP pairs that IsFakeIP rejects. Sentinel keys are kept.
+		_ = s.cache.PurgeOutOfRange(p.first, p.last, offsetKey, cycleKey)
+
 		if _, exist := s.GetByHost(cycleKey); exist {
 			p.cycle = true
 		}

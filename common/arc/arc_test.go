@@ -1,7 +1,11 @@
 package arc
 
 import (
+	"math/rand"
 	"testing"
+	"time"
+
+	list "github.com/bahlo/generic-list-go"
 )
 
 func TestInsertion(t *testing.T) {
@@ -100,6 +104,138 @@ func TestEviction(t *testing.T) {
 	for _, tt := range tests[1:] {
 		if got, ok := cache.Get(tt.k); !ok || got != tt.v {
 			t.Errorf("cache.Get(%v): got (%v,%t) want (%v,true)", tt.k, got, ok, tt.v)
+		}
+	}
+}
+
+// TestGetGhostDoesNotMutate checks that reading a key that only survives as a
+// ghost in B1/B2 is a pure miss: it must not evict live entries or change Len.
+func TestGetGhostDoesNotMutate(t *testing.T) {
+	cache := New[string, string](WithSize[string, string](2))
+	cache.Set("A", "a")
+	cache.Set("B", "b")
+	if got, ok := cache.Get("A"); !ok || got != "a" {
+		t.Fatalf("Get(A): got (%q,%t) want (\"a\",true)", got, ok)
+	}
+	// B is evicted from T1 into B1 as a ghost.
+	cache.Set("C", "c")
+
+	for i := 0; i < 3; i++ {
+		if got, ok := cache.Get("B"); ok || got != "" {
+			t.Fatalf("ghost Get(B) #%d: got (%q,%t) want (\"\",false)", i, got, ok)
+		}
+		if got, want := cache.Len(), 2; got != want {
+			t.Fatalf("Len() after ghost Get(B) #%d: got %d want %d", i, got, want)
+		}
+	}
+	if got, _, ok := cache.GetWithExpire("B"); ok {
+		t.Fatalf("ghost GetWithExpire(B): got (%q,_,true) want miss", got)
+	}
+	if got, want := cache.Len(), 2; got != want {
+		t.Fatalf("Len() after ghost GetWithExpire(B): got %d want %d", got, want)
+	}
+	if got, ok := cache.Get("A"); !ok || got != "a" {
+		t.Fatalf("Get(A) after ghost miss: got (%q,%t) want (\"a\",true)", got, ok)
+	}
+	if got, ok := cache.Get("C"); !ok || got != "c" {
+		t.Fatalf("Get(C) after ghost miss: got (%q,%t) want (\"c\",true)", got, ok)
+	}
+}
+
+// TestDeleteGhostKeepsLen checks that dropping a ghost from B1/B2 while
+// inserting a new key does not decrement Len, which counts live entries only.
+func TestDeleteGhostKeepsLen(t *testing.T) {
+	cache := New[string, string](WithSize[string, string](2))
+	cache.Set("A", "a")
+	cache.Set("B", "b")
+	cache.Get("A")
+	cache.Set("C", "c") // evicts B into B1
+	// T1=[C], B1=[B], T2=[A]: inserting D hits Case IV A and drops ghost B
+	// from B1 before evicting C.
+	cache.Set("D", "d")
+	if got, want := cache.Len(), 2; got != want {
+		t.Fatalf("Len() = %d want %d", got, want)
+	}
+	if got, ok := cache.Get("A"); !ok || got != "a" {
+		t.Fatalf("Get(A): got (%q,%t) want (\"a\",true)", got, ok)
+	}
+	if got, ok := cache.Get("D"); !ok || got != "d" {
+		t.Fatalf("Get(D): got (%q,%t) want (\"d\",true)", got, ok)
+	}
+}
+
+func checkARCInvariants[K comparable, V any](t *testing.T, a *ARC[K, V], capacity int) {
+	t.Helper()
+	live := 0
+	for e := a.t1.Front(); e != nil; e = e.Next() {
+		if e.Value.ghost {
+			t.Fatalf("ghost entry in T1: %v", e.Value.key)
+		}
+		live++
+	}
+	for e := a.t2.Front(); e != nil; e = e.Next() {
+		if e.Value.ghost {
+			t.Fatalf("ghost entry in T2: %v", e.Value.key)
+		}
+		live++
+	}
+	for b := a.b1.Front(); b != nil; b = b.Next() {
+		if !b.Value.ghost {
+			t.Fatalf("live entry in B1: %v", b.Value.key)
+		}
+	}
+	for b := a.b2.Front(); b != nil; b = b.Next() {
+		if !b.Value.ghost {
+			t.Fatalf("live entry in B2: %v", b.Value.key)
+		}
+	}
+	if got := a.len; got != live {
+		t.Fatalf("a.len = %d, live entries in T1+T2 = %d", got, live)
+	}
+	if got := a.Len(); got < 0 || got > capacity {
+		t.Fatalf("Len() = %d out of range [0,%d]", got, capacity)
+	}
+	if got := a.t1.Len() + a.b1.Len(); got > capacity {
+		t.Fatalf("|T1|+|B1| = %d exceeds capacity %d", got, capacity)
+	}
+	if got := a.t1.Len() + a.t2.Len() + a.b1.Len() + a.b2.Len(); got > 2*capacity {
+		t.Fatalf("total entries = %d exceeds 2*capacity %d", got, 2*capacity)
+	}
+	// Every entry in the lists is in the map, and the map holds no live entry
+	// missing from the lists.
+	listed := 0
+	for _, lst := range []*list.List[*entry[K, V]]{a.t1, a.t2, a.b1, a.b2} {
+		for e := lst.Front(); e != nil; e = e.Next() {
+			listed++
+			if got, ok := a.cache[e.Value.key]; !ok || got != e.Value {
+				t.Fatalf("entry %v in list missing or mismatched in cache map", e.Value.key)
+			}
+		}
+	}
+	if listed != len(a.cache) {
+		t.Fatalf("listed entries = %d, cache map size = %d", listed, len(a.cache))
+	}
+}
+
+// TestInvariantsRandomized drives the cache with a deterministic random
+// sequence and checks ARC invariants after every operation.
+func TestInvariantsRandomized(t *testing.T) {
+	for _, capacity := range []int{1, 2, 4} {
+		r := rand.New(rand.NewSource(1))
+		cache := New[int, int](WithSize[int, int](capacity))
+		for i := 0; i < 3000; i++ {
+			key := r.Intn(8)
+			switch r.Intn(4) {
+			case 0:
+				cache.Set(key, i)
+			case 1:
+				cache.Get(key)
+			case 2:
+				cache.GetWithExpire(key)
+			default:
+				cache.SetWithExpire(key, i, time.Unix(int64(i), 0))
+			}
+			checkARCInvariants(t, cache, capacity)
 		}
 	}
 }

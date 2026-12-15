@@ -207,7 +207,7 @@ tun:
 
 Release build 已包含 `with_gvisor`。TUN 的 route、auto-redirect、UID/package include/exclude 及平台差異很多，請先在目標平台用最小設定驗證。
 
-`kernel-direct` 是 Linux/OpenWrt 專用的 kernel forwarding 模式。Aster 觀察自己處理的真實 A/AAAA 回應，並可從已判定為 `DIRECT`／`Compatible` 的 live flow 學習純 IP 目的地（會 unwrap 選擇器／URLTest／fallback，因此 `漏網之魚` → `DIRECT` 也會學到），使用目前路由規則做保守分類，將可由目的網域/IP 單獨確定為 `DIRECT` 的位址放進 nftables auto-redirect exclude set；之後的新連線留在 Linux forwarding/NAT path，不再建立 Aster `DIRECT` socket。它要求 `auto-route: true`、`auto-redirect: true`、可用的 nftables，以及 client DNS 經過 Aster。共享 IP 出現任何代理判定時採 proxy-wins；source/process/inbound/port 等無法以目的 IP 等價表達的規則不會 bypass。規則、proxy、mode 或 provider 更新會立即清空 learned set，等待新的 DNS 或 live flow 重新學習；fake-IP、private、loopback、link-local 與其他非 global 位址永不學習。`backend: nftables` 是此功能的推薦正常狀態，不是降級錯誤。
+`kernel-direct` 是 Linux/OpenWrt 專用的 kernel forwarding 模式。Aster 觀察自己處理的真實 A/AAAA 回應，並可從已判定為 `DIRECT`／`Compatible` 的 live flow 學習純 IP 目的地（會 unwrap 選擇器／URLTest／fallback，因此 `漏網之魚` → `DIRECT` 也會學到），使用目前路由規則做保守分類，將可由目的網域/IP 單獨確定為 `DIRECT` 的位址放進 nftables auto-redirect exclude set；之後的新連線留在 Linux forwarding/NAT path，不再建立 Aster `DIRECT` socket。它要求 `auto-route: true`、`auto-redirect: true`、可用的 nftables，以及 client DNS 經過 Aster。未啟用 `kernel-direct-ebpf` 時，Aster 會在啟動 TUN 前探測 nftables，不可用便拒絕啟動（Android 沒有 nftables，必須啟用 eBPF 或關閉 `kernel-direct`），不再出現設定成功但 learned 位址全被丟棄的情況。共享 IP 出現任何代理判定時採 proxy-wins；source/process/inbound/port 等無法以目的 IP 等價表達的規則不會 bypass。規則、proxy、mode 或 provider 更新會立即清空 learned set，等待新的 DNS 或 live flow 重新學習；fake-IP、private、loopback、link-local 與其他非 global 位址永不學習。`backend: nftables` 是此功能的推薦正常狀態，不是降級錯誤。
 
 不要在 userspace 丟本機來源的 REDIR／TUN SYN 來「防迴圈」：`auto-redirect` 已經拿走唯一一份封包，直接 return 會黑洞 DIRECT 與未綁定介面的節點。迴圈防護是 `DIRECT.CheckConn`（只拒絕已登記的 outbound AddrPort）、`ObserveFlow`，以及 30 秒零位元組 TCP reaper（略過 UDP，含 `500`／`4500`）。
 
@@ -232,7 +232,7 @@ Map 更新先發布奇數 generation，使 classifier 暫時 fail-open，再同�
 - `kernel-direct-ebpf-flow-entries`：5-tuple LRU 容量，預設 65536。
 - `kernel-direct-ebpf-direct-prefixes`／`kernel-direct-ebpf-proxy-prefixes`：可選靜態 CIDR；longest-prefix 優先，相同 prefix 時 PROXY 優先。
 
-狀態可從 `GET /api/aster/kernel-direct/status` 取得；未啟用 TC 時 backend 為推薦的 `nftables`，相容 mark 模式為 `ebpf-tc-lpm-lru`，TC 直接導入 TUN 時為 `ebpf-tc-lpm-lru-redirect`。`packets`／`bytes` 等同 DIRECT 計數，PROXY 使用獨立的 `proxy-packets`／`proxy-bytes`；狀態也會回傳 redirect interface、direct/proxy/bypass prefix、flow hits、LRU 容量與最後同步錯誤。
+狀態可從 `GET /api/aster/kernel-direct/status` 取得；未啟用 TC 時 backend 為推薦的 `nftables`（主機無法初始化 nftables 時回報 `unavailable`），相容 mark 模式為 `ebpf-tc-lpm-lru`，TC 直接導入 TUN 時為 `ebpf-tc-lpm-lru-redirect`。`packets`／`bytes` 等同 DIRECT 計數，PROXY 使用獨立的 `proxy-packets`／`proxy-bytes`；狀態也會回傳 redirect interface、direct/proxy/bypass prefix、flow hits、LRU 容量與最後同步錯誤。
 
 同一個回應還包含 `learned_sets`、`process`、`aster_traffic` 與相容欄位 `proxy_traffic`：
 

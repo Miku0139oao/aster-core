@@ -87,9 +87,9 @@ func (c *Client) CreateStream(ctx context.Context) (net.Conn, error) {
 		return nil, fmt.Errorf("failed to create stream: %w", err)
 	}
 
-	stream.dieHook = func() {
+	stream.setDieHook(func() {
 		c.recycleSession(session)
-	}
+	})
 
 	return stream, nil
 }

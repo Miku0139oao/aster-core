@@ -6,6 +6,8 @@ import (
 	"net/netip"
 	"testing"
 
+	PK "github.com/Miku0139oao/aster-core/common/net/packet"
+	"github.com/Miku0139oao/aster-core/common/pool"
 	C "github.com/Miku0139oao/aster-core/constant"
 
 	"github.com/stretchr/testify/require"
@@ -78,5 +80,60 @@ func BenchmarkPacketLocalAddrPerDatagram(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		_, _ = p.LocalAddr(), p.LocalAddr()
 		_, _ = p.LocalAddr(), p.LocalAddr()
+	}
+}
+
+func tproxyClassCap(n int) int {
+	c := 64
+	for c < n {
+		c <<= 1
+	}
+	return c
+}
+
+// TestPacketDropRecyclesRightSizedAndFullBuffers pins the tproxy read loops'
+// buffer contract: small datagrams right-sized before handlePacketConn and
+// returned by packet.Drop land back in their power-of-two class, while
+// unshrunk full slabs still round-trip through pool get/put.
+func TestPacketDropRecyclesRightSizedAndFullBuffers(t *testing.T) {
+	for _, n := range []int{0, 1, 200, 2048, 2049, pool.UDPBufferSize} {
+		buf := pool.Get(pool.UDPBufferSize)
+		for i := range buf {
+			buf[i] = byte(i)
+		}
+		resized := PK.RightSizeBuf(buf, n)
+		wantClass := pool.UDPBufferSize
+		if n > 0 && n <= 2048 {
+			wantClass = tproxyClassCap(n)
+			require.Equal(t, n, len(resized))
+		}
+		require.Equal(t, wantClass, cap(resized))
+		require.GreaterOrEqual(t, cap(resized), n)
+
+		p := &packet{buf: resized[:n]}
+		p.Drop()
+		require.Nil(t, p.Data())
+
+		reused := pool.Get(wantClass)
+		require.Equal(t, wantClass, cap(reused))
+		require.NoError(t, pool.Put(reused))
+	}
+}
+
+// BenchmarkCreateOrGetLocalConnHit measures the NAT-hit path taken by every
+// tproxy UDP reply datagram. Only the remote String() key should allocate;
+// lAddr is formatted only when listenLocalConn fails.
+func BenchmarkCreateOrGetLocalConnHit(b *testing.B) {
+	rAddr := netip.MustParseAddrPort("1.1.1.1:53")
+	lAddr := netip.MustParseAddrPort("192.0.2.1:12345")
+	flow := C.UDPNatKey{AddrPort: lAddr}
+	var tunnel C.Tunnel = packetTestTunnel{nat: &packetTestNatTable{}}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		conn, err := createOrGetLocalConn(flow, rAddr, lAddr, tunnel)
+		if err != nil || conn != nil {
+			b.Fatalf("conn=%v err=%v", conn, err)
+		}
 	}
 }

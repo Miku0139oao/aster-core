@@ -43,3 +43,7 @@ wire 格式（含 `dnsMode` 現存的雙重引號行為，刻意保留）。
 - `go build ./...`、`-tags with_low_memory`、`CGO_ENABLED=0 GOOS=linux` 均通過。
 - `go vet` 涵蓋所有修改套件；`gofmt -l` 對所有變更 .go 檔為空。
 - `-race` 在 Windows 本機不可用（缺 gcc），需在 Linux CI 執行。
+
+## 2026-12-16 後續修正
+
+- SN-1 的「未採用」理由已不成立：目前 `xsync.Map` 提供 `Size()`，後續分支已用它預配置 `Manager.Snapshot()` 切片並加上 `-race` 測試；上述「未採用」保留為 2026-11-05 當時紀錄。

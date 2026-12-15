@@ -112,11 +112,13 @@ func (a *ARC[K, V]) Get(key K) (value V, ok bool) {
 
 func (a *ARC[K, V]) get(key K) (e *entry[K, V], ok bool) {
 	ent, ok := a.cache[key]
-	if !ok {
+	// A ghost hit (resident in B1/B2) is a pure miss: ghost adaptation and
+	// revival are handled only by setWithExpire.
+	if !ok || ent.ghost {
 		return ent, false
 	}
 	a.req(ent)
-	return ent, !ent.ghost
+	return ent, true
 }
 
 // GetWithExpire returns any representation of a cached response,
@@ -206,7 +208,10 @@ func (a *ARC[K, V]) req(ent *entry[K, V]) {
 func (a *ARC[K, V]) delLRU(list *list.List[*entry[K, V]]) {
 	lru := list.Back()
 	list.Remove(lru)
-	a.len--
+	// Ghost entries in B1/B2 are not counted in a.len; only live entries are.
+	if !lru.Value.ghost {
+		a.len--
+	}
 	delete(a.cache, lru.Value.key)
 }
 
