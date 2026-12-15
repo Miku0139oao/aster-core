@@ -217,14 +217,18 @@ func TestPacketSenderDestinationMappingIsBounded(t *testing.T) {
 	}
 	overflowOrigin := &C.Metadata{DstIP: netip.MustParseAddr("192.0.2.1"), DstPort: 1}
 	overflowTarget := &C.Metadata{DstIP: netip.MustParseAddr("198.51.100.1"), DstPort: 1}
-	if sender.addMapping(overflowOrigin, overflowTarget) {
-		t.Fatal("mapping beyond per-association limit was accepted")
+	if !sender.addMapping(overflowOrigin, overflowTarget) {
+		t.Fatal("mapping at the per-association cap was rejected instead of evicting the oldest")
 	}
 	if sender.originCount() != maxUDPDestinationMappings {
 		t.Fatalf("origin count = %d, want %d", sender.originCount(), maxUDPDestinationMappings)
 	}
-	if got := sender.targetAddress(overflowOrigin); got != nil {
-		t.Fatalf("rejected mapping retained target %v", got)
+	if got := sender.targetAddress(overflowOrigin); got == nil || got.AddrPort() != overflowTarget.AddrPort() {
+		t.Fatalf("new mapping after eviction target = %v", got)
+	}
+	evictedOrigin := &C.Metadata{DstIP: netip.AddrFrom4([4]byte{10, 0, 0, 0}), DstPort: 0}
+	if got := sender.targetAddress(evictedOrigin); got != nil {
+		t.Fatalf("oldest mapping survived eviction: %v", got)
 	}
 }
 

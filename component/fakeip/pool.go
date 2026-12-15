@@ -56,7 +56,9 @@ func (p *Pool) Lookup(host string) netip.Addr {
 	}
 
 	ip := p.get(host)
-	p.store.PutByHost(host, ip)
+	if _, paired := p.store.(pairStore); !paired {
+		p.store.PutByHost(host, ip)
+	}
 	return ip
 }
 
@@ -124,12 +126,21 @@ func (p *Pool) CloneFrom(o *Pool) {
 	}
 }
 
+type pairStore interface {
+	PutPair(host string, ip netip.Addr)
+}
+
 func (p *Pool) get(host string) netip.Addr {
 	p.offset = p.offset.Next()
 
 	if !p.offset.Less(p.last) {
 		p.cycle = true
 		p.offset = p.first
+	}
+
+	if pair, ok := p.store.(pairStore); ok {
+		pair.PutPair(host, p.offset)
+		return p.offset
 	}
 
 	if p.cycle || p.store.Exist(p.offset) {
@@ -221,7 +232,16 @@ func New(options Options) (*Pool, error) {
 		ipnet:   options.IPNet,
 	}
 	if options.Persistence {
-		pool.store = newCachefileStore(cachefile.Cache(), options.IPNet)
+		cache := cachefile.Cache()
+		if cache != nil && cache.DB != nil {
+			pool.store = newCachefileStore(cache, options.IPNet)
+		} else {
+			// Persistence requested but the cache file is unavailable: fall
+			// back to an in-memory store so repeated Lookups for the same host
+			// return a stable address instead of allocating (and logging a
+			// failed write) forever.
+			pool.store = newMemoryStore(options.Size)
+		}
 	} else {
 		pool.store = newMemoryStore(options.Size)
 	}

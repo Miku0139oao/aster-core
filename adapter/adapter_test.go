@@ -3,6 +3,7 @@ package adapter
 import (
 	"bufio"
 	"context"
+	"fmt"
 	"net"
 	"net/http"
 	"testing"
@@ -60,4 +61,30 @@ func TestURLTestSubMillisecondDelayIsNotAFailure(t *testing.T) {
 		assert.GreaterOrEqual(t, delay, uint16(1), "iteration %d: a successful test must not report a zero delay", i)
 		assert.True(t, proxy.AliveForTestUrl("http://example.com"))
 	}
+}
+
+func TestExtraDelayHistoriesRemainBounded(t *testing.T) {
+	proxy := NewProxy(&staticDialAdapter{})
+	for i := 0; i < 50; i++ {
+		// Invalid URLs fail before dialing but still record per-URL state,
+		// which is exactly the path a dashboard probing arbitrary URLs hits.
+		_, _ = proxy.URLTest(context.Background(), fmt.Sprintf("://url-%d", i), nil)
+	}
+	histories := proxy.ExtraDelayHistories()
+	assert.Len(t, histories, maxExtraHistories)
+	_, newest := histories["://url-49"]
+	assert.True(t, newest)
+	_, oldest := histories["://url-0"]
+	assert.False(t, oldest)
+
+	// Touching an entry keeps it recent; the next distinct URL evicts a
+	// different entry rather than the one just used by a group health check.
+	assert.False(t, proxy.AliveForTestUrl("://url-49"))
+	_, _ = proxy.URLTest(context.Background(), "://url-50", nil)
+	histories = proxy.ExtraDelayHistories()
+	assert.Len(t, histories, maxExtraHistories)
+	_, kept := histories["://url-49"]
+	assert.True(t, kept)
+	_, evicted := histories["://url-42"]
+	assert.False(t, evicted)
 }

@@ -7,6 +7,7 @@ import (
 	"math"
 	"net/netip"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strings"
 	"sync"
@@ -87,6 +88,9 @@ type policyState struct {
 	LastUpdated int64
 	LastReset   int64
 	LastSeen    int64
+	// dirtySeq is bumped on every persisted-field mutation; Store.Save only
+	// encodes/saves entries whose dirtySeq is non-zero. Guarded by mu.
+	dirtySeq uint64
 }
 
 type runtimePolicy struct {
@@ -119,6 +123,8 @@ type reportSeries struct {
 	Daily   map[int64]Counters
 	Monthly map[int64]Counters
 	Rolled  map[int64]bool
+	// dirtySeq is bumped on every persisted-field mutation; guarded by mu.
+	dirtySeq uint64
 }
 
 type Manager struct {
@@ -296,19 +302,20 @@ func (m *Manager) prepareConfiguration(config *Config) (*stagedConfiguration, er
 		identity := policyIdentity(spec)
 		state := stage.states[spec.ID]
 		if state == nil {
-			state = &policyState{ID: spec.ID, Identity: identity, Generation: 1, Buckets: make(map[int64]Counters), LastReset: now}
+			state = &policyState{ID: spec.ID, Identity: identity, Generation: 1, Buckets: make(map[int64]Counters), LastReset: now, dirtySeq: 1}
 			stage.states[spec.ID] = state
 		} else if state.Identity != identity {
 			state.mu.Lock()
 			generation := state.Generation + 1
 			state.mu.Unlock()
-			state = &policyState{ID: spec.ID, Identity: identity, Generation: generation, Buckets: make(map[int64]Counters), LastReset: now}
+			state = &policyState{ID: spec.ID, Identity: identity, Generation: generation, Buckets: make(map[int64]Counters), LastReset: now, dirtySeq: 1}
 			stage.states[spec.ID] = state
 		}
 		stage.touched = append(stage.touched, state)
 		stage.runtime.policies = append(stage.runtime.policies, newRuntimePolicy(spec, state))
 	}
 	cleanupStagedOrphans(stage.states, config.Reports.OrphanRetention, now, configuredPolicyIDs(stage.runtime.policies))
+	pruneStagedOrphanReportSeries(stage.reports, config.Reports.OrphanRetention, now, stage.runtime.policies)
 
 	currentPortal := m.portal.Load()
 	if currentPortal != nil && strings.TrimSpace(currentPortal.requestedListen()) == strings.TrimSpace(config.Portal.Listen) {
@@ -342,6 +349,14 @@ func (stage *stagedConfiguration) dispose() {
 }
 
 func (m *Manager) configure(config *Config) error {
+	// A semantically identical reconfigure (the executor calls Configure on
+	// every ApplyConfig) would otherwise rewrite the whole store for nothing.
+	// Still bump the revision so optimistic ConfigureAtRevision callers observe
+	// a completed update.
+	if oldRuntime := m.runtime.Load(); configsEquivalent(oldRuntime.config, config) {
+		m.revision.Add(1)
+		return nil
+	}
 	stage, err := m.prepareConfiguration(config)
 	if err != nil {
 		return err
@@ -356,18 +371,33 @@ func (m *Manager) configure(config *Config) error {
 		return err
 	}
 
-	oldRuntime.recordGate.Lock()
+	// Persist pending traffic before swapping. This does the disk I/O without
+	// holding oldRuntime.recordGate, so active sessions are not stalled behind
+	// the full store save; recordGate is only taken for the pointer swap below.
 	m.mu.Lock()
-	if err := m.flushLocked(); err != nil {
-		m.mu.Unlock()
-		oldRuntime.recordGate.Unlock()
+	flushErr := m.flushLocked()
+	m.mu.Unlock()
+	if flushErr != nil {
 		if oldInterval > 0 {
 			m.startFlusher(oldInterval)
 		}
 		stage.dispose()
-		return err
+		return flushErr
 	}
 
+	oldRuntime.recordGate.Lock()
+	m.mu.Lock()
+	if stage.reuseStore && stage.config != nil {
+		// Series created by Record after prepareConfiguration cloned the map
+		// must survive the swap; re-snapshot the live map and apply the same
+		// orphan/limit policy used during preparation.
+		m.reportsMu.RLock()
+		freshReports := cloneReportMap(m.reports)
+		m.reportsMu.RUnlock()
+		pruneStagedOrphanReportSeries(freshReports, stage.config.Reports.OrphanRetention, m.now().Unix(), stage.runtime.policies)
+		limitStagedReports(freshReports)
+		stage.reports = freshReports
+	}
 	oldStore := m.store
 	oldPortal := m.portal.Load()
 	m.store = stage.store
@@ -384,7 +414,10 @@ func (m *Manager) configure(config *Config) error {
 	now := m.now().Unix()
 	for _, state := range stage.touched {
 		state.mu.Lock()
-		state.LastSeen = now
+		if state.LastSeen != now {
+			state.LastSeen = now
+			state.dirtySeq++
+		}
 		state.mu.Unlock()
 	}
 	generation := m.revision.Add(1)
@@ -412,6 +445,13 @@ func (m *Manager) configure(config *Config) error {
 		_ = oldStore.Close()
 	}
 	return nil
+}
+
+func configsEquivalent(a, b *Config) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return reflect.DeepEqual(a, b)
 }
 
 func newRuntimePolicy(spec Policy, state *policyState) *runtimePolicy {
@@ -791,14 +831,26 @@ func (p *runtimePolicy) refreshQuota(now time.Time) {
 	state := p.state
 	state.mu.Lock()
 	defer state.mu.Unlock()
-	p.pruneBucketsLocked(state, now.Add(-p.spec.Quota.Window).Unix())
-	state.OverQuota.Store(quotaExceeded(p.spec.Quota, state.rolling))
+	cutoff := now.Add(-p.spec.Quota.Window).Unix()
+	// state.nextCutoff is the earliest bucket expiry; when the cutoff has not
+	// reached it no bucket can expire, so the rolling counters are still
+	// exact and the ~1000-bucket map scan can be skipped. AllowPacket and
+	// Status call this on every packet/poll while over quota.
+	changed := false
+	if cutoff >= state.nextCutoff {
+		changed = p.pruneBucketsLocked(state, cutoff)
+	}
+	over := quotaExceeded(p.spec.Quota, state.rolling)
+	if state.OverQuota.Swap(over) != over || changed {
+		state.dirtySeq++
+	}
 }
 
 func (p *runtimePolicy) record(direction Direction, bytes int64, now time.Time) bool {
 	state := p.state
 	state.mu.Lock()
 	defer state.mu.Unlock()
+	state.dirtySeq++
 	state.Counters.add(direction, bytes)
 	unix := now.Unix()
 	state.LastUpdated = unix
@@ -830,22 +882,28 @@ func (p *runtimePolicy) record(direction Direction, bytes int64, now time.Time) 
 	return over && !previous
 }
 
-func (p *runtimePolicy) pruneBucketsLocked(state *policyState, cutoff int64) {
+func (p *runtimePolicy) pruneBucketsLocked(state *policyState, cutoff int64) bool {
 	width := p.bucketWidthSecs
 	next := int64(math.MaxInt64)
+	changed := false
 	for key, counters := range state.Buckets {
 		expireAt := key + width
 		if expireAt <= cutoff {
 			state.rolling.UploadBytes -= counters.UploadBytes
 			state.rolling.DownloadBytes -= counters.DownloadBytes
 			delete(state.Buckets, key)
+			changed = true
 			continue
 		}
 		if expireAt < next {
 			next = expireAt
 		}
 	}
+	if state.nextCutoff != next {
+		changed = true
+	}
 	state.nextCutoff = next
+	return changed
 }
 
 func quotaBucketWidth(window time.Duration) time.Duration {
@@ -911,6 +969,7 @@ func (m *Manager) Reset(policyID string) error {
 		state.nextCutoff = 0
 		state.LastReset = m.now().Unix()
 		state.OverQuota.Store(false)
+		state.dirtySeq++
 		state.mu.Unlock()
 		m.dirty.Store(true)
 		return m.Flush()
@@ -1167,12 +1226,85 @@ func (m *Manager) reportSeries(key string) *reportSeries {
 	defer m.reportsMu.Unlock()
 	if series = m.reports[key]; series == nil {
 		if len(m.reports) >= maxReportSeries {
-			return nil
+			m.evictOldestReportSeriesLocked()
 		}
-		series = &reportSeries{Key: key, Hourly: make(map[int64]Counters), Daily: make(map[int64]Counters), Monthly: make(map[int64]Counters), Rolled: make(map[int64]bool)}
+		series = &reportSeries{Key: key, Hourly: make(map[int64]Counters), Daily: make(map[int64]Counters), Monthly: make(map[int64]Counters), Rolled: make(map[int64]bool), dirtySeq: 1}
 		m.reports[key] = series
 	}
 	return series
+}
+
+// evictOldestReportSeriesLocked drops the least recently updated series so a
+// stream of stale auto-generated dimension keys cannot permanently exhaust the
+// series budget and silently stop recording active policies.
+func (m *Manager) evictOldestReportSeriesLocked() bool {
+	if len(m.reports) == 0 {
+		return false
+	}
+	var oldestKey string
+	oldestUpdated := int64(math.MaxInt64)
+	found := false
+	for key, series := range m.reports {
+		series.mu.Lock()
+		updated := series.Updated
+		series.mu.Unlock()
+		if !found || updated < oldestUpdated || (updated == oldestUpdated && key < oldestKey) {
+			oldestKey = key
+			oldestUpdated = updated
+			found = true
+		}
+	}
+	if !found {
+		return false
+	}
+	delete(m.reports, oldestKey)
+	return true
+}
+
+// updateReportHourly applies one hourly increment for every key while holding
+// reportsMu for reading. Pruning and orphan cleanup delete series under the
+// write lock, so a writer can never hold a stale series pointer outside the
+// map lock.
+func (m *Manager) updateReportHourly(keys []string, hour, updated int64, apply func(*Counters)) {
+	m.reportsMu.RLock()
+	var missing []string
+	for _, key := range keys {
+		series := m.reports[key]
+		if series == nil {
+			missing = append(missing, key)
+			continue
+		}
+		series.mu.Lock()
+		counters := series.Hourly[hour]
+		apply(&counters)
+		series.Hourly[hour] = counters
+		series.Updated = updated
+		series.dirtySeq++
+		series.mu.Unlock()
+	}
+	m.reportsMu.RUnlock()
+	if len(missing) == 0 {
+		return
+	}
+	m.reportsMu.Lock()
+	for _, key := range missing {
+		series := m.reports[key]
+		if series == nil {
+			if len(m.reports) >= maxReportSeries && !m.evictOldestReportSeriesLocked() {
+				continue
+			}
+			series = &reportSeries{Key: key, Hourly: make(map[int64]Counters), Daily: make(map[int64]Counters), Monthly: make(map[int64]Counters), Rolled: make(map[int64]bool), dirtySeq: 1}
+			m.reports[key] = series
+		}
+		series.mu.Lock()
+		counters := series.Hourly[hour]
+		apply(&counters)
+		series.Hourly[hour] = counters
+		series.Updated = updated
+		series.dirtySeq++
+		series.mu.Unlock()
+	}
+	m.reportsMu.Unlock()
 }
 
 func (m *Manager) recordReports(keys []string, direction Direction, bytes int64, now time.Time) {
@@ -1181,18 +1313,10 @@ func (m *Manager) recordReports(keys []string, direction Direction, bytes int64,
 		return
 	}
 	hour := now.Unix() / 3600 * 3600
-	for _, key := range keys {
-		series := m.reportSeries(key)
-		if series == nil {
-			continue
-		}
-		series.mu.Lock()
-		counters := series.Hourly[hour]
+	updated := now.Unix()
+	m.updateReportHourly(keys, hour, updated, func(counters *Counters) {
 		counters.add(direction, bytes)
-		series.Hourly[hour] = counters
-		series.Updated = now.Unix()
-		series.mu.Unlock()
-	}
+	})
 }
 
 func (m *Manager) recordReportConnections(keys []string, count int64) {
@@ -1202,18 +1326,9 @@ func (m *Manager) recordReportConnections(keys []string, count int64) {
 	}
 	now := m.now()
 	hour := now.Unix() / 3600 * 3600
-	for _, key := range keys {
-		series := m.reportSeries(key)
-		if series == nil {
-			continue
-		}
-		series.mu.Lock()
-		counters := series.Hourly[hour]
+	m.updateReportHourly(keys, hour, now.Unix(), func(counters *Counters) {
 		counters.Connections += count
-		series.Hourly[hour] = counters
-		series.Updated = now.Unix()
-		series.mu.Unlock()
-	}
+	})
 }
 
 func (m *Manager) recordReportExceeded(keys []string, now time.Time) {
@@ -1222,18 +1337,93 @@ func (m *Manager) recordReportExceeded(keys []string, now time.Time) {
 		return
 	}
 	hour := now.Unix() / 3600 * 3600
-	for _, key := range keys {
-		series := m.reportSeries(key)
-		if series == nil {
+	m.updateReportHourly(keys, hour, now.Unix(), func(counters *Counters) {
+		counters.ExceededEvents++
+	})
+}
+
+// configuredReportDimensions returns every report dimension string the active
+// policies can produce. Report keys are either one dimension or a sorted pair
+// of two dimensions.
+func configuredReportDimensions(policies []*runtimePolicy) map[string]struct{} {
+	dimensions := make(map[string]struct{}, len(policies))
+	for _, policy := range policies {
+		dimensions[policy.dimension] = struct{}{}
+	}
+	return dimensions
+}
+
+func reportKeyConfigured(key string, dimensions map[string]struct{}) bool {
+	if _, ok := dimensions[key]; ok {
+		return true
+	}
+	left, right, paired := strings.Cut(key, "|")
+	if !paired {
+		return false
+	}
+	_, leftOK := dimensions[left]
+	_, rightOK := dimensions[right]
+	return leftOK && rightOK
+}
+
+func seriesIsStale(series *reportSeries, cutoff int64) bool {
+	series.mu.Lock()
+	updated := series.Updated
+	series.mu.Unlock()
+	return updated < cutoff
+}
+
+func pruneStagedOrphanReportSeries(reports map[string]*reportSeries, retention time.Duration, now int64, policies []*runtimePolicy) {
+	cutoff := now - int64(retention.Seconds())
+	dimensions := configuredReportDimensions(policies)
+	for key, series := range reports {
+		if reportKeyConfigured(key, dimensions) {
 			continue
 		}
-		series.mu.Lock()
-		counters := series.Hourly[hour]
-		counters.ExceededEvents++
-		series.Hourly[hour] = counters
-		series.Updated = now.Unix()
-		series.mu.Unlock()
+		if seriesIsStale(series, cutoff) {
+			delete(reports, key)
+		}
 	}
+}
+
+// pruneOrphanReportSeriesLocked removes report series whose dimensions no
+// longer belong to any configured policy and whose last activity predates the
+// orphan retention window. Without this, renamed or auto-ID-churned policies
+// leave series (and their 397-day Daily/Monthly history) alive until the
+// global 4096-series cap is reached.
+func (m *Manager) pruneOrphanReportSeriesLocked(retention time.Duration, now int64, policies []*runtimePolicy) {
+	cutoff := now - int64(retention.Seconds())
+	dimensions := configuredReportDimensions(policies)
+	m.reportsMu.RLock()
+	candidates := make([]struct {
+		key    string
+		series *reportSeries
+	}, 0)
+	for key, series := range m.reports {
+		if reportKeyConfigured(key, dimensions) {
+			continue
+		}
+		if seriesIsStale(series, cutoff) {
+			candidates = append(candidates, struct {
+				key    string
+				series *reportSeries
+			}{key: key, series: series})
+		}
+	}
+	m.reportsMu.RUnlock()
+	if len(candidates) == 0 {
+		return
+	}
+	m.reportsMu.Lock()
+	for _, candidate := range candidates {
+		if m.reports[candidate.key] != candidate.series {
+			continue
+		}
+		if seriesIsStale(candidate.series, cutoff) {
+			delete(m.reports, candidate.key)
+		}
+	}
+	m.reportsMu.Unlock()
 }
 
 func (m *Manager) rollupAndPruneLocked(now time.Time) error {
@@ -1243,44 +1433,93 @@ func (m *Manager) rollupAndPruneLocked(now time.Time) error {
 	}
 	reports := runtime.config.Reports
 	m.cleanupOrphansLocked(reports.OrphanRetention, now.Unix(), configuredPolicyIDs(runtime.policies))
-	m.reportsMu.Lock()
-	defer m.reportsMu.Unlock()
+	m.pruneOrphanReportSeriesLocked(reports.OrphanRetention, now.Unix(), runtime.policies)
+
+	type seriesSnapshot struct {
+		key    string
+		series *reportSeries
+	}
+	// Snapshot map entries under a read lock, then roll up and prune each
+	// series under its own mutex. Holding reportsMu for writing across the
+	// whole scan stalled every Session.Record report update on every 5-minute
+	// checkpoint as series and history grew.
+	m.reportsMu.RLock()
+	snapshot := make([]seriesSnapshot, 0, len(m.reports))
 	for key, series := range m.reports {
+		snapshot = append(snapshot, seriesSnapshot{key: key, series: series})
+	}
+	m.reportsMu.RUnlock()
+
+	currentHour := now.UTC().Truncate(time.Hour).Unix()
+	hourlyCutoff := now.Add(-reports.HourlyRetention).Unix()
+	dailyCutoff := now.Add(-reports.DailyRetention).Unix()
+	monthlyCutoff := now.Add(-reports.MonthlyRetention).Unix()
+	var empty []seriesSnapshot
+	for _, item := range snapshot {
+		series := item.series
 		series.mu.Lock()
+		changed := false
 		for start, counters := range series.Hourly {
-			if start < now.UTC().Truncate(time.Hour).Unix() && !series.Rolled[start] {
+			if start < currentHour && !series.Rolled[start] {
 				t := time.Unix(start, 0).UTC()
 				day := time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, time.UTC).Unix()
 				month := time.Date(t.Year(), t.Month(), 1, 0, 0, 0, 0, time.UTC).Unix()
 				series.Daily[day] = addCounters(series.Daily[day], counters)
 				series.Monthly[month] = addCounters(series.Monthly[month], counters)
 				series.Rolled[start] = true
+				changed = true
 			}
-			if start < now.Add(-reports.HourlyRetention).Unix() {
+			if start < hourlyCutoff {
 				delete(series.Hourly, start)
+				changed = true
 			}
 		}
 		for start := range series.Rolled {
 			if _, exists := series.Hourly[start]; !exists {
 				delete(series.Rolled, start)
+				changed = true
 			}
 		}
 		for start := range series.Daily {
-			if start < now.Add(-reports.DailyRetention).Unix() {
+			if start < dailyCutoff {
 				delete(series.Daily, start)
+				changed = true
 			}
 		}
 		for start := range series.Monthly {
-			if start < now.Add(-reports.MonthlyRetention).Unix() {
+			if start < monthlyCutoff {
 				delete(series.Monthly, start)
+				changed = true
 			}
 		}
-		empty := len(series.Hourly) == 0 && len(series.Daily) == 0 && len(series.Monthly) == 0
+		if changed {
+			series.dirtySeq++
+		}
+		isEmpty := len(series.Hourly) == 0 && len(series.Daily) == 0 && len(series.Monthly) == 0
 		series.mu.Unlock()
-		if empty {
-			delete(m.reports, key)
+		if isEmpty {
+			empty = append(empty, item)
 		}
 	}
+	if len(empty) == 0 {
+		return nil
+	}
+	// Delete only series that are still empty under the write lock; a
+	// concurrent Record may have repopulated Hourly since the snapshot scan.
+	m.reportsMu.Lock()
+	for _, item := range empty {
+		if m.reports[item.key] != item.series {
+			continue
+		}
+		series := item.series
+		series.mu.Lock()
+		stillEmpty := len(series.Hourly) == 0 && len(series.Daily) == 0 && len(series.Monthly) == 0
+		series.mu.Unlock()
+		if stillEmpty {
+			delete(m.reports, item.key)
+		}
+	}
+	m.reportsMu.Unlock()
 	return nil
 }
 

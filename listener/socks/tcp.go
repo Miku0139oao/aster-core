@@ -132,12 +132,9 @@ func NewWithConfig(config LC.AuthServer, lc C.InboundListenConfig, tunnel C.Tunn
 	keepListener = true
 	go func() {
 		for {
-			c, err := l.Accept()
-			if err != nil {
-				if sl.closed.Load() {
-					break
-				}
-				continue
+			c, ok := N.AcceptWithBackoff(l, func() bool { return sl.closed.Load() })
+			if !ok {
+				break
 			}
 			store := config.AuthStore
 			if isDefault || store == authStore.Default { // only apply on default listener

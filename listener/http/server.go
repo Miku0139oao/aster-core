@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 
 	"github.com/Miku0139oao/aster-core/adapter/inbound"
+	N "github.com/Miku0139oao/aster-core/common/net"
 	"github.com/Miku0139oao/aster-core/component/ca"
 	"github.com/Miku0139oao/aster-core/component/ech"
 	C "github.com/Miku0139oao/aster-core/constant"
@@ -134,12 +135,9 @@ func NewWithConfig(config LC.AuthServer, lc C.InboundListenConfig, tunnel C.Tunn
 
 	go func() {
 		for {
-			conn, err := hl.listener.Accept()
-			if err != nil {
-				if hl.closed.Load() {
-					break
-				}
-				continue
+			conn, ok := N.AcceptWithBackoff(hl.listener, func() bool { return hl.closed.Load() })
+			if !ok {
+				break
 			}
 
 			store := config.AuthStore

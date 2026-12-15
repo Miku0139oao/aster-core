@@ -305,6 +305,86 @@ func TestConfigureReusesSameStoreAndPortal(t *testing.T) {
 	require.Equal(t, int64(1_000_000), manager.runtime.Load().policies[0].spec.UploadBPS)
 }
 
+func TestIdenticalConfigureSkipsStoreRewriteAndKeepsPendingTraffic(t *testing.T) {
+	manager := NewManager()
+	config := testManagerConfig(filepath.Join(t.TempDir(), "traffic.db"))
+	require.NoError(t, manager.Configure(config))
+	defer manager.Close()
+	require.NoError(t, manager.stopFlusher())
+
+	session := manager.Open(Flow{})
+	require.NotNil(t, session)
+	session.Record(Upload, 123)
+	session.Close()
+
+	manager.mu.Lock()
+	beforeSaves := manager.store.saveCount
+	manager.mu.Unlock()
+	_, beforeRevision := manager.Config()
+
+	require.NoError(t, manager.Configure(config.Clone()))
+	_, afterRevision := manager.Config()
+	require.Greater(t, afterRevision, beforeRevision)
+
+	manager.mu.Lock()
+	afterSaves := manager.store.saveCount
+	manager.mu.Unlock()
+	require.Equal(t, beforeSaves, afterSaves, "identical config must not rewrite the store")
+
+	// Pending traffic is still flushed on the next checkpoint.
+	require.NoError(t, manager.Flush())
+	manager.mu.Lock()
+	afterSaves = manager.store.saveCount
+	manager.mu.Unlock()
+	require.Equal(t, beforeSaves+1, afterSaves)
+	status := manager.Status()
+	require.Equal(t, int64(123), status.Policies[0].Counters.UploadBytes)
+}
+
+func TestStoreIncrementalSaveOnlyWritesDirtyAndDeletesRemoved(t *testing.T) {
+	store, err := OpenStore(filepath.Join(t.TempDir(), "traffic.db"), DefaultStoreLimit)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+
+	policyA := &policyState{ID: "a", Identity: "x", Generation: 1, Buckets: map[int64]Counters{1: {UploadBytes: 5}}, dirtySeq: 1}
+	report1 := &reportSeries{Key: "r1", Hourly: map[int64]Counters{1: {UploadBytes: 7}}, Daily: map[int64]Counters{}, Monthly: map[int64]Counters{}, Rolled: map[int64]bool{}, dirtySeq: 1}
+	states := map[string]*policyState{"a": policyA}
+	reports := map[string]*reportSeries{"r1": report1}
+	require.NoError(t, store.Save(states, reports, 1))
+	require.Zero(t, policyA.dirtySeq)
+	require.Zero(t, report1.dirtySeq)
+
+	loadedStates, loadedReports, checkpoint, err := store.Load()
+	require.NoError(t, err)
+	require.Equal(t, int64(1), checkpoint)
+	require.Equal(t, int64(5), loadedStates["a"].Buckets[1].UploadBytes)
+	require.Equal(t, int64(7), loadedReports["r1"].Hourly[1].UploadBytes)
+
+	// Mutations without bumping dirtySeq must not be re-encoded into the store.
+	policyA.Counters.UploadBytes = 99
+	require.NoError(t, store.Save(states, reports, 2))
+	loadedStates, _, checkpoint, err = store.Load()
+	require.NoError(t, err)
+	require.Equal(t, int64(2), checkpoint)
+	require.Zero(t, loadedStates["a"].Counters.UploadBytes)
+
+	// Dirty policy update, a new report series, and removal of r1.
+	policyA.mu.Lock()
+	policyA.Counters.UploadBytes = 42
+	policyA.dirtySeq++
+	policyA.mu.Unlock()
+	report2 := &reportSeries{Key: "r2", Hourly: map[int64]Counters{2: {DownloadBytes: 8}}, Daily: map[int64]Counters{}, Monthly: map[int64]Counters{}, Rolled: map[int64]bool{}, dirtySeq: 1}
+	reports = map[string]*reportSeries{"r2": report2}
+	require.NoError(t, store.Save(states, reports, 3))
+
+	loadedStates, loadedReports, _, err = store.Load()
+	require.NoError(t, err)
+	require.Equal(t, int64(42), loadedStates["a"].Counters.UploadBytes)
+	require.NotContains(t, loadedReports, "r1")
+	require.Contains(t, loadedReports, "r2")
+	require.Equal(t, int64(8), loadedReports["r2"].Hourly[2].DownloadBytes)
+}
+
 func TestActiveSessionRebindsAcrossPolicyGenerations(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "traffic.db")
 	manager := NewManager()
@@ -391,9 +471,83 @@ func TestReportKeysAndSeriesAreBounded(t *testing.T) {
 		key := fmt.Sprintf("existing:%d", i)
 		manager.reports[key] = &reportSeries{Key: key}
 	}
-	if series := manager.reportSeries("overflow"); series != nil {
-		t.Fatal("report series beyond the global limit was allocated")
+	if series := manager.reportSeries("overflow"); series == nil {
+		t.Fatal("overflow must evict the least recently updated series instead of refusing new keys")
 	}
+	if len(manager.reports) != maxReportSeries {
+		t.Fatalf("series count = %d, want %d", len(manager.reports), maxReportSeries)
+	}
+	if _, exists := manager.reports["existing:0"]; exists {
+		t.Fatal("oldest series was not evicted")
+	}
+	if manager.reports["overflow"] == nil {
+		t.Fatal("new series was not stored")
+	}
+}
+
+func TestOrphanReportSeriesArePrunedAfterRetention(t *testing.T) {
+	t0 := time.Date(2026, time.August, 6, 12, 0, 0, 0, time.UTC)
+	now := t0
+	manager := NewManager()
+	manager.now = func() time.Time { return now }
+	config := testManagerConfig(filepath.Join(t.TempDir(), "traffic.db"))
+	config.Reports.OrphanRetention = 24 * time.Hour
+	require.NoError(t, manager.Configure(config))
+	require.NoError(t, manager.stopFlusher())
+	defer manager.Close()
+
+	phone := manager.Open(Flow{SourceIP: netip.MustParseAddr("192.0.2.9")})
+	require.NotNil(t, phone)
+	phone.Record(Upload, 1024)
+	phone.Close()
+
+	globalSession := manager.Open(Flow{})
+	require.NotNil(t, globalSession)
+	globalSession.Record(Upload, 1)
+	globalSession.Close()
+
+	manager.reportsMu.RLock()
+	_, hadDeviceSeries := manager.reports["device:phone"]
+	manager.reportsMu.RUnlock()
+	require.True(t, hadDeviceSeries)
+
+	// Drop the device policy while its report series is still recent: the
+	// series must survive until the orphan retention window passes.
+	withoutDevice := config.Clone()
+	withoutDevice.Policies = withoutDevice.Policies[:1]
+	for i := range withoutDevice.Policies {
+		if withoutDevice.Policies[i].ID == "phone" {
+			withoutDevice.Policies = append(withoutDevice.Policies[:i], withoutDevice.Policies[i+1:]...)
+			break
+		}
+	}
+	now = now.Add(time.Hour)
+	require.NoError(t, manager.Configure(withoutDevice))
+	manager.reportsMu.RLock()
+	_, keptWhileFresh := manager.reports["device:phone"]
+	manager.reportsMu.RUnlock()
+	require.True(t, keptWhileFresh, "recent orphan series must not be dropped before retention")
+
+	now = now.Add(25 * time.Hour)
+	require.NoError(t, manager.Flush())
+	manager.reportsMu.RLock()
+	_, stillPresent := manager.reports["device:phone"]
+	_, globalPresent := manager.reports["global:global"]
+	manager.reportsMu.RUnlock()
+	require.False(t, stillPresent, "stale orphan report series must be pruned")
+	require.True(t, globalPresent, "configured policy series must be kept")
+}
+
+func TestConfiguredReportDimensionMatching(t *testing.T) {
+	dimensions := map[string]struct{}{
+		"device:phone":  {},
+		"global:global": {},
+	}
+	require.True(t, reportKeyConfigured("device:phone", dimensions))
+	require.True(t, reportKeyConfigured("device:phone|global:global", dimensions))
+	require.False(t, reportKeyConfigured("device:unknown", dimensions))
+	require.False(t, reportKeyConfigured("device:unknown|global:global", dimensions))
+	require.False(t, reportKeyConfigured("device:phone|global:global|target:x", dimensions))
 }
 
 func TestReportsValidateGranularityBeforeMissingKey(t *testing.T) {

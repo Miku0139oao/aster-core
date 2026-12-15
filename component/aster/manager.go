@@ -9,6 +9,7 @@ import (
 	"math"
 	"net/url"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -110,6 +111,12 @@ func (m *Manager) Configure(config *Config) error {
 			m.dirty.Store(true)
 			return fmt.Errorf("persist Aster traffic before reconfigure: %w", err)
 		}
+	}
+	if config != nil && m.config != nil && m.sameConfigurationLocked(config) {
+		// Executor calls Configure on every ApplyConfig. When the Aster section
+		// and every managed listener instance are unchanged there is nothing to
+		// reconcile or persist (pending traffic was just flushed above).
+		return nil
 	}
 	if config == nil {
 		return m.disableLocked()
@@ -275,6 +282,34 @@ type listenerChange struct {
 	after    []C.ManagedUser
 }
 
+func (m *Manager) sameConfigurationLocked(config *Config) bool {
+	if m.config == nil || config == nil {
+		return false
+	}
+	if m.config.Secret != config.Secret ||
+		m.config.PublicBaseURL != config.PublicBaseURL ||
+		m.config.StorePath != config.StorePath ||
+		!slices.Equal(m.config.ManagedListeners, config.ManagedListeners) ||
+		len(m.config.ManagedListeners) != len(m.instances) {
+		return false
+	}
+	for _, name := range config.ManagedListeners {
+		identity, ok := m.instances[name]
+		if !ok {
+			return false
+		}
+		matched := false
+		err := listener.WithManagedInboundListener(name, func(managed C.ManagedUserListener) error {
+			matched = listenerIdentity(managed) == identity
+			return nil
+		})
+		if err != nil || !matched {
+			return false
+		}
+	}
+	return true
+}
+
 func (m *Manager) prepareChangesLocked(config *Config, store *Store) ([]listenerChange, map[string]uintptr, error) {
 	newManaged := stringSet(config.ManagedListeners)
 	allManaged := stringSet(config.ManagedListeners)
@@ -321,7 +356,46 @@ func (m *Manager) prepareChangesLocked(config *Config, store *Store) ([]listener
 			return nil, nil, err
 		}
 	}
+	// Drop persisted state for listeners no longer managed so removed users
+	// and subscription tokens do not accumulate forever (and a later listener
+	// reusing the same name with another protocol can be configured cleanly).
+	// store was freshly loaded for this Configure, so a failure above leaves
+	// the active m.store untouched.
+	for name, state := range store.Listeners {
+		if _, keep := newManaged[name]; keep {
+			continue
+		}
+		if state != nil {
+			for _, user := range state.Users {
+				if user != nil {
+					delete(store.Subscriptions, user.ID)
+				}
+			}
+		}
+		delete(store.Listeners, name)
+	}
+	// Defensive: subscription tokens whose user no longer exists are dead
+	// weight in the runtime state and API.
+	for userID := range store.Subscriptions {
+		if !storeHasUser(store, userID) {
+			delete(store.Subscriptions, userID)
+		}
+	}
 	return changes, instances, nil
+}
+
+func storeHasUser(store *Store, userID string) bool {
+	for _, state := range store.Listeners {
+		if state == nil {
+			continue
+		}
+		for _, user := range state.Users {
+			if user != nil && user.ID == userID {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (m *Manager) FailClosed(names []string) error {
@@ -694,8 +768,13 @@ func buildRuntimeState(config *Config, storePath string, store *Store, previous 
 		runtime.managed[name] = struct{}{}
 	}
 	for inbound, state := range store.Listeners {
-		_, managed := runtime.managed[inbound]
+		if _, managed := runtime.managed[inbound]; !managed || state == nil {
+			continue
+		}
 		for _, user := range state.Users {
+			if user == nil {
+				continue
+			}
 			key := trafficKey{inbound: inbound, userID: user.ID}
 			var counter *trafficCounter
 			if previous.storePath == runtime.storePath {
@@ -707,18 +786,16 @@ func buildRuntimeState(config *Config, storePath string, store *Store, previous 
 				counter.download.Store(user.DownloadBytes)
 			}
 			runtime.traffic[key] = counter
-			if managed {
-				copied := *user
-				if counter.generation == copied.TrafficGeneration {
-					copied.UploadBytes = counter.upload.Load()
-					copied.DownloadBytes = counter.download.Load()
-				}
-				runtime.users[user.ID] = &runtimeUser{revision: state.Revision, user: copied}
+			copied := *user
+			if counter.generation == copied.TrafficGeneration {
+				copied.UploadBytes = counter.upload.Load()
+				copied.DownloadBytes = counter.download.Load()
 			}
+			runtime.users[user.ID] = &runtimeUser{revision: state.Revision, user: copied}
 		}
 	}
 	for userID, token := range store.Subscriptions {
-		if token != "" {
+		if token != "" && runtime.users[userID] != nil {
 			runtime.subscriptions[token] = userID
 		}
 	}

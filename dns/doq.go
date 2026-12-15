@@ -103,7 +103,8 @@ func (doq *dnsOverQUIC) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.M
 	hasConnection := doq.hasConnection()
 
 	// Make the first attempt to send the DNS query.
-	msg, err = doq.exchangeQUIC(ctx, m)
+	var observed *quic.Conn
+	msg, observed, err = doq.exchangeQUIC(ctx, m)
 
 	// Make up to 2 attempts to re-open the QUIC connection and send the request
 	// again.  There are several cases where this workaround is necessary to
@@ -114,16 +115,18 @@ func (doq *dnsOverQUIC) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.M
 		log.Debugln("re-creating the QUIC connection and retrying due to %v", err)
 
 		// Close the active connection to make sure we'll try to re-connect.
-		doq.closeConnWithError(err)
+		doq.closeConnWithError(observed, err)
 
 		// Retry sending the request.
-		msg, err = doq.exchangeQUIC(ctx, m)
+		msg, observed, err = doq.exchangeQUIC(ctx, m)
 	}
 
-	if err != nil {
-		// If we're unable to exchange messages, make sure the connection is
-		// closed and signal about an internal error.
-		doq.closeConnWithError(err)
+	if err != nil && ctx.Err() == nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+		// A real connection-level failure: close the connection that observed
+		// it (only if it is still the active one) so the next query reconnects.
+		// Caller cancellation/timeout only aborts this query's stream; closing
+		// the shared connection here would disrupt sibling queries.
+		doq.closeConnWithError(observed, err)
 	}
 
 	if msg != nil {
@@ -149,12 +152,19 @@ func (doq *dnsOverQUIC) Close() (err error) {
 }
 
 func (doq *dnsOverQUIC) ResetConnection() {
-	doq.closeConnWithError(nil)
+	doq.connMu.Lock()
+	conn := doq.conn
+	doq.connMu.Unlock()
+	if conn != nil {
+		doq.closeConnWithError(conn, nil)
+	}
 }
 
 // exchangeQUIC attempts to open a QUIC connection, send the DNS message
-// through it and return the response it got from the server.
-func (doq *dnsOverQUIC) exchangeQUIC(ctx context.Context, msg *D.Msg) (resp *D.Msg, err error) {
+// through it and return the response it got from the server. It also returns
+// the connection used for the exchange (when one was observed) so callers can
+// close it only if it is still the active connection.
+func (doq *dnsOverQUIC) exchangeQUIC(ctx context.Context, msg *D.Msg) (resp *D.Msg, observed *quic.Conn, err error) {
 	// All DNS messages (queries and responses) sent over DoQ connections MUST
 	// be encoded as a 2-octet length field followed by the message content as
 	// specified in [RFC1035].
@@ -163,26 +173,35 @@ func (doq *dnsOverQUIC) exchangeQUIC(ctx context.Context, msg *D.Msg) (resp *D.M
 	defer pool.Put(buf)
 	b, _, err := packDNSQueryID0(msg, buf[2:])
 	if err != nil {
-		return nil, fmt.Errorf("failed to pack DNS message for DoQ: %w", err)
+		return nil, nil, fmt.Errorf("failed to pack DNS message for DoQ: %w", err)
 	}
 	if len(b) > MaxMsgSize {
-		return nil, fmt.Errorf("DNS message is too large: %d > %d", len(b), MaxMsgSize)
+		return nil, nil, fmt.Errorf("DNS message is too large: %d > %d", len(b), MaxMsgSize)
 	}
 	if err = putLengthPrefixed(buf, b); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	var conn *quic.Conn
 	conn, err = doq.getConnection(ctx, true)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	var stream *quic.Stream
-	stream, err = doq.openStream(ctx, conn)
+	stream, conn, err = doq.openStream(ctx, conn)
 	if err != nil {
-		return nil, err
+		return nil, conn, err
 	}
+	observed = conn
+	defer func() {
+		if err != nil {
+			// Release this query's stream without touching sibling streams on
+			// the shared connection.
+			stream.CancelRead(0)
+			stream.CancelWrite(0)
+		}
+	}()
 
 	stop := contextutils.AfterFunc(ctx, func() {
 		_ = stream.SetDeadline(time.Now()) // cancel any read or write operation on this stream
@@ -191,7 +210,7 @@ func (doq *dnsOverQUIC) exchangeQUIC(ctx context.Context, msg *D.Msg) (resp *D.M
 
 	_, err = stream.Write(buf[:2+len(b)])
 	if err != nil {
-		return nil, fmt.Errorf("failed to write to a QUIC stream: %w", err)
+		return nil, observed, fmt.Errorf("failed to write to a QUIC stream: %w", err)
 	}
 
 	// The client MUST send the DNS query over the selected stream, and MUST
@@ -203,28 +222,28 @@ func (doq *dnsOverQUIC) exchangeQUIC(ctx context.Context, msg *D.Msg) (resp *D.M
 	// -- reading the response ---
 	_, err = io.ReadFull(stream, buf[:2])
 	if err != nil {
-		return nil, fmt.Errorf("reading response length from %s: %w", doq.Address(), err)
+		return nil, observed, fmt.Errorf("reading response length from %s: %w", doq.Address(), err)
 	}
 	respLen := binary.BigEndian.Uint16(buf[:2])
 	if respLen == 0 {
-		return nil, fmt.Errorf("received empty response from %s", doq.Address())
+		return nil, observed, fmt.Errorf("received empty response from %s", doq.Address())
 	}
 	if respLen > MaxMsgSize {
-		return nil, fmt.Errorf("received response that is too large: %d > %d", respLen, MaxMsgSize)
+		return nil, observed, fmt.Errorf("received response that is too large: %d > %d", respLen, MaxMsgSize)
 	}
 
 	_, err = io.ReadFull(stream, buf[:respLen])
 	if err != nil {
-		return nil, fmt.Errorf("reading response from %s: %w", doq.Address(), err)
+		return nil, observed, fmt.Errorf("reading response from %s: %w", doq.Address(), err)
 	}
 
 	resp = new(D.Msg)
 	err = resp.Unpack(buf[:respLen])
 	if err != nil {
-		return nil, fmt.Errorf("unpacking response from %s: %w", doq.Address(), err)
+		return nil, observed, fmt.Errorf("unpacking response from %s: %w", doq.Address(), err)
 	}
 
-	return resp, nil
+	return resp, observed, nil
 }
 
 // shouldRetry checks what error we received and decides whether it is required
@@ -314,11 +333,12 @@ func (doq *dnsOverQUIC) resetQUICConfig() {
 	doq.quicConfig.TokenStore = newQUICTokenStore()
 }
 
-// openStream opens a new QUIC stream for the specified connection.
-func (doq *dnsOverQUIC) openStream(ctx context.Context, conn *quic.Conn) (*quic.Stream, error) {
+// openStream opens a new QUIC stream for the specified connection, returning
+// the connection the stream actually belongs to.
+func (doq *dnsOverQUIC) openStream(ctx context.Context, conn *quic.Conn) (*quic.Stream, *quic.Conn, error) {
 	stream, err := conn.OpenStreamSync(ctx)
 	if err == nil {
-		return stream, nil
+		return stream, conn, nil
 	}
 
 	// We can get here if the old QUIC connection is not valid anymore.  We
@@ -327,10 +347,14 @@ func (doq *dnsOverQUIC) openStream(ctx context.Context, conn *quic.Conn) (*quic.
 	// winner instead of closing it.
 	newConn, err := doq.getConnectionObserved(ctx, false, conn)
 	if err != nil {
-		return nil, err
+		return nil, conn, err
 	}
 	// Open a new stream.
-	return newConn.OpenStreamSync(ctx)
+	stream, err = newConn.OpenStreamSync(ctx)
+	if err != nil {
+		return nil, newConn, err
+	}
+	return stream, newConn, nil
 }
 
 // openConnection opens a new QUIC connection.
@@ -399,13 +423,15 @@ func (doq *dnsOverQUIC) openConnection(ctx context.Context) (quicConn *quic.Conn
 
 // closeConnWithError closes the active connection with error to make sure that
 // new queries were processed in another connection.  We can do that in the case
-// of a fatal error.
-func (doq *dnsOverQUIC) closeConnWithError(err error) {
+// of a fatal error. The connection is closed only if observed is non-nil and
+// still the active one, so a delayed failure from a stale query cannot tear
+// down a newer healthy connection.
+func (doq *dnsOverQUIC) closeConnWithError(observed *quic.Conn, err error) {
 	doq.connMu.Lock()
 	defer doq.connMu.Unlock()
 
-	if doq.conn == nil {
-		// Do nothing, there's no active conn anyways.
+	if doq.conn == nil || observed == nil || doq.conn != observed {
+		// Do nothing, there's no matching active conn anyways.
 		return
 	}
 

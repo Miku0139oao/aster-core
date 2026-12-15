@@ -9,8 +9,10 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/Miku0139oao/aster-core/adapter/inbound"
+	N "github.com/Miku0139oao/aster-core/common/net"
 	"github.com/Miku0139oao/aster-core/common/sockopt"
 	C "github.com/Miku0139oao/aster-core/constant"
 	LC "github.com/Miku0139oao/aster-core/listener/config"
@@ -193,6 +195,7 @@ func New(config LC.ShadowsocksServer, lc C.InboundListenConfig, tunnel C.Tunnel,
 				}
 				// Bound socket address is immutable for this goroutine.
 				pktCtx := sing.WithInAddr(context.TODO(), ul.LocalAddr())
+				readBackoff := 5 * time.Millisecond
 				for {
 					var (
 						buff *buf.Buffer
@@ -210,12 +213,22 @@ func New(config LC.ShadowsocksServer, lc C.InboundListenConfig, tunnel C.Tunnel,
 						}
 					}
 					if err != nil {
-						buff.Release()
-						if sl.closed.Load() {
+						if buff != nil {
+							buff.Release()
+						}
+						if sl.closed.Load() || errors.Is(err, net.ErrClosed) {
 							break
+						}
+						time.Sleep(readBackoff)
+						if readBackoff < time.Second {
+							readBackoff *= 2
+							if readBackoff > time.Second {
+								readBackoff = time.Second
+							}
 						}
 						continue
 					}
+					readBackoff = 5 * time.Millisecond
 					_ = dispatchInboundPacket(pktCtx, sl.service, conn, buff, dest)
 				}
 			}()
@@ -237,12 +250,9 @@ func New(config LC.ShadowsocksServer, lc C.InboundListenConfig, tunnel C.Tunnel,
 
 		go func() {
 			for {
-				c, err := l.Accept()
-				if err != nil {
-					if sl.closed.Load() {
-						break
-					}
-					continue
+				c, ok := N.AcceptWithBackoff(l, func() bool { return sl.closed.Load() })
+				if !ok {
+					break
 				}
 
 				go sl.HandleConn(c, tunnel)

@@ -157,6 +157,95 @@ func TestControlConnCarriesTLSBytes(t *testing.T) {
 	}
 }
 
+func TestControlChannelRejectsForeignSessionAndEpoch(t *testing.T) {
+	packets := make(chan []byte, 8)
+	acks := make(chan []byte, 8)
+	io := &memoryPacketIO{in: packets, out: acks, closed: make(chan struct{})}
+	var clientID, serverID, otherID SessionID
+	copy(clientID[:], []byte("client01"))
+	copy(serverID[:], []byte("server01"))
+	copy(otherID[:], []byte("server02"))
+	server := NewControlChannel(io, nil, serverID)
+	server.SetRemoteSessionID(clientID)
+
+	encode := func(t *testing.T, p ControlPacket) []byte {
+		t.Helper()
+		raw, err := p.Encode(nil, 0, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	packets <- encode(t, ControlPacket{Opcode: PControlV1, LocalSession: otherID, MessageID: 5, Payload: []byte("foreign-session")})
+	packets <- encode(t, ControlPacket{Opcode: PControlV1, KeyID: 1, LocalSession: clientID, MessageID: 6, Payload: []byte("foreign-epoch")})
+	packets <- encode(t, ControlPacket{Opcode: PControlV1, LocalSession: clientID, MessageID: 0, Payload: []byte("good")})
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	packet, err := server.Read(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(packet.Payload) != "good" || packet.MessageID != 0 {
+		t.Fatalf("delivered foreign packet: id=%d payload=%q", packet.MessageID, packet.Payload)
+	}
+	server.mu.Lock()
+	pending := len(server.recvPending)
+	ackPending := append([]uint32(nil), server.ackPending...)
+	server.mu.Unlock()
+	if pending != 0 || len(ackPending) != 1 || ackPending[0] != 0 {
+		t.Fatalf("foreign packets changed reliable state: recvPending=%d ackPending=%v", pending, ackPending)
+	}
+}
+
+func TestControlChannelBoundsOutOfOrderReceiveWindow(t *testing.T) {
+	packets := make(chan []byte, 1200)
+	acks := make(chan []byte, 1200)
+	io := &memoryPacketIO{in: packets, out: acks, closed: make(chan struct{})}
+	var clientID, serverID SessionID
+	copy(clientID[:], []byte("client01"))
+	copy(serverID[:], []byte("server01"))
+	server := NewControlChannel(io, nil, serverID)
+	server.SetRemoteSessionID(clientID)
+
+	encode := func(t *testing.T, id uint32) []byte {
+		t.Helper()
+		raw, err := (ControlPacket{Opcode: PControlV1, LocalSession: clientID, MessageID: id}).Encode(nil, 0, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	for id := uint32(1); id <= 1000; id++ {
+		packets <- encode(t, id)
+	}
+	packets <- encode(t, 0)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	packet, err := server.Read(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if packet.MessageID != 0 {
+		t.Fatalf("MessageID = %d, want 0", packet.MessageID)
+	}
+	server.mu.Lock()
+	buffered := len(server.recvPending)
+	_, hasFar := server.recvPending[64]
+	_, hasNear := server.recvPending[1]
+	server.mu.Unlock()
+	if buffered > int(controlRecvWindow) {
+		t.Fatalf("recvPending = %d, want <= %d", buffered, controlRecvWindow)
+	}
+	if hasFar {
+		t.Fatal("MessageID 64 (outside window) was buffered")
+	}
+	if !hasNear {
+		t.Fatal("MessageID 1 (inside window) was not buffered")
+	}
+}
+
 func TestControlChannelReordersReliableMessages(t *testing.T) {
 	packets := make(chan []byte, 4)
 	acks := make(chan []byte, 4)

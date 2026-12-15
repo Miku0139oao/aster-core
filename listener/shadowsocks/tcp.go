@@ -136,12 +136,9 @@ func New(config LC.ShadowsocksServer, lc C.InboundListenConfig, tunnel C.Tunnel,
 
 		go func(owner *Listener, listener net.Listener) {
 			for {
-				c, err := listener.Accept()
-				if err != nil {
-					if owner.closed.Load() {
-						break
-					}
-					continue
+				c, ok := N.AcceptWithBackoff(listener, func() bool { return owner.closed.Load() })
+				if !ok {
+					break
 				}
 				go owner.HandleConn(c, tunnel, additions...)
 			}

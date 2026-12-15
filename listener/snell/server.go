@@ -127,12 +127,9 @@ func New(config LC.SnellServer, lc C.InboundListenConfig, tunnel C.Tunnel, addit
 		l.listeners = append(l.listeners, ln)
 		go func(ln net.Listener) {
 			for {
-				conn, err := ln.Accept()
-				if err != nil {
-					if l.closed.Load() {
-						return
-					}
-					continue
+				conn, ok := N.AcceptWithBackoff(ln, func() bool { return l.closed.Load() })
+				if !ok {
+					return
 				}
 				go l.HandleConn(conn, tunnel, additions...)
 			}

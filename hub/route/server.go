@@ -47,6 +47,13 @@ var (
 	serverMu   sync.Mutex
 	serverGen  uint64
 
+	// Connections hijacked for websocket streams are no longer owned by
+	// net/http.Server, so Server.Close on reload leaves their handlers (and
+	// log/traffic subscriptions) running forever. Track them so ReCreateServer
+	// can close them explicitly.
+	hijackedMu          sync.Mutex
+	hijackedConnections = make(map[net.Conn]struct{})
+
 	embedMode = false
 )
 
@@ -100,6 +107,30 @@ func (c Cors) Apply(r chi.Router) {
 	}).Handler)
 }
 
+func trackHijackedConn(conn net.Conn) func() {
+	hijackedMu.Lock()
+	hijackedConnections[conn] = struct{}{}
+	hijackedMu.Unlock()
+	return func() {
+		hijackedMu.Lock()
+		delete(hijackedConnections, conn)
+		hijackedMu.Unlock()
+	}
+}
+
+func closeHijackedConnections() {
+	hijackedMu.Lock()
+	conns := make([]net.Conn, 0, len(hijackedConnections))
+	for conn := range hijackedConnections {
+		conns = append(conns, conn)
+		delete(hijackedConnections, conn)
+	}
+	hijackedMu.Unlock()
+	for _, conn := range conns {
+		_ = conn.Close()
+	}
+}
+
 func ReCreateServer(cfg *Config) {
 	cloned := *cfg
 	cloned.Cors.AllowOrigins = append([]string(nil), cfg.Cors.AllowOrigins...)
@@ -107,6 +138,7 @@ func ReCreateServer(cfg *Config) {
 	serverGen++
 	generation := serverGen
 	serverMu.Unlock()
+	closeHijackedConnections()
 	go start(&cloned, generation)
 	go startTLS(&cloned, generation)
 	go startUnix(&cloned, generation)
@@ -528,6 +560,7 @@ func traffic(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		defer wsConn.Close()
+		defer trackHijackedConn(wsConn)()
 		wsDone = wsReadPump(wsConn)
 	}
 
@@ -586,6 +619,7 @@ func memory(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		defer wsConn.Close()
+		defer trackHijackedConn(wsConn)()
 		wsDone = wsReadPump(wsConn)
 	}
 
@@ -681,6 +715,7 @@ func getLogs(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		defer wsConn.Close()
+		defer trackHijackedConn(wsConn)()
 		wsDone = wsReadPump(wsConn)
 	}
 
@@ -690,7 +725,7 @@ func getLogs(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ch := make(chan log.Event, 1024)
-	sub := log.Subscribe()
+	sub := log.SubscribeLevel(level)
 	defer log.UnSubscribe(sub)
 	buf := &bytes.Buffer{}
 

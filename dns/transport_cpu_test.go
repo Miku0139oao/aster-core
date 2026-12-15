@@ -588,7 +588,7 @@ func TestDoTExchangeContextImmediateCancel(t *testing.T) {
 
 	dot := &dnsOverTLS{}
 	dot.connections.SetBaseCap(maxOldDotConns)
-	dot.connections.PushBack(clientConn)
+	dot.connections.PushBack(&dotConn{conn: clientConn, lastUsed: time.Now()})
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -609,7 +609,7 @@ func TestDoTExchangeContextCancelClosesConn(t *testing.T) {
 
 	dot := &dnsOverTLS{}
 	dot.connections.SetBaseCap(maxOldDotConns)
-	dot.connections.PushBack(clientConn)
+	dot.connections.PushBack(&dotConn{conn: clientConn, lastUsed: time.Now()})
 
 	ctx, cancel := context.WithCancel(context.Background())
 	errCh := make(chan error, 1)
@@ -655,9 +655,10 @@ func TestDoTReuseStaleRetry(t *testing.T) {
 
 	dot := &dnsOverTLS{}
 	dot.connections.SetBaseCap(maxOldDotConns)
-	// LIFO: stale is popped first, then the healthy conn on retry.
-	dot.connections.PushBack(goodClient)
-	dot.connections.PushBack(staleClient)
+	// The stale conn is popped first; the retry must dial fresh rather than
+	// pop another pooled connection.
+	dot.connections.PushBack(&dotConn{conn: staleClient, lastUsed: time.Now()})
+	dot.dialFunc = func(context.Context) (net.Conn, error) { return goodClient, nil }
 
 	errCh := make(chan error, 1)
 	go func() {
@@ -690,7 +691,7 @@ func TestDoTCloseBeforeLateSuccess(t *testing.T) {
 
 	dot := &dnsOverTLS{}
 	dot.connections.SetBaseCap(maxOldDotConns)
-	dot.connections.PushBack(clientConn)
+	dot.connections.PushBack(&dotConn{conn: clientConn, lastUsed: time.Now()})
 
 	type result struct {
 		msg *D.Msg

@@ -2,10 +2,52 @@ package net
 
 import (
 	"context"
+	"errors"
 	"net"
 	"reflect"
 	"sync"
+	"time"
 )
+
+const (
+	acceptBackoffMin = 5 * time.Millisecond
+	acceptBackoffMax = time.Second
+)
+
+func nextAcceptBackoff(delay time.Duration) time.Duration {
+	delay *= 2
+	if delay > acceptBackoffMax {
+		return acceptBackoffMax
+	}
+	return delay
+}
+
+// AcceptWithBackoff wraps l.Accept with exponential backoff on non-terminal
+// errors so a persistent failure (EMFILE/ENOBUFS, a wrapped listener that has
+// permanently failed) cannot spin an accept loop at 100% CPU. It returns
+// ok=false when the listener is closed or returns net.ErrClosed. The healthy
+// path adds only a closure check and Accept call.
+func AcceptWithBackoff(l net.Listener, isClosed func() bool) (net.Conn, bool) {
+	delay := acceptBackoffMin
+	for {
+		if isClosed != nil && isClosed() {
+			return nil, false
+		}
+		c, err := l.Accept()
+		if err == nil {
+			if isClosed != nil && isClosed() {
+				_ = c.Close()
+				return nil, false
+			}
+			return c, true
+		}
+		if errors.Is(err, net.ErrClosed) || (isClosed != nil && isClosed()) {
+			return nil, false
+		}
+		time.Sleep(delay)
+		delay = nextAcceptBackoff(delay)
+	}
+}
 
 type handleContextListener struct {
 	net.Listener
@@ -33,16 +75,29 @@ type handledConn struct {
 
 func (l *handleContextListener) init() {
 	go func() {
+		delay := acceptBackoffMin
 		for {
 			c, err := l.Listener.Accept()
 			if err != nil {
-				l.mu.Lock()
-				if l.err == nil {
-					l.err = err
+				closed := l.terminateOnAcceptError(err)
+				if closed {
+					break
 				}
-				l.mu.Unlock()
-				break
+				timer := time.NewTimer(delay)
+				select {
+				case <-timer.C:
+				case <-l.ctx.Done():
+					timer.Stop()
+					l.terminate()
+					break
+				}
+				if l.ctx.Err() != nil {
+					break
+				}
+				delay = nextAcceptBackoff(delay)
+				continue
 			}
+			delay = acceptBackoffMin
 			l.mu.Lock()
 			if l.closed {
 				l.mu.Unlock()
@@ -87,6 +142,56 @@ func (l *handleContextListener) init() {
 	}()
 }
 
+// terminateOnAcceptError records a terminal accept failure and tears down the
+// wrapper so Accept callers observe net.ErrClosed instead of spinning forever.
+// Transient errors are recorded for diagnostics and return false so init keeps
+// retrying with backoff.
+func (l *handleContextListener) terminateOnAcceptError(err error) bool {
+	l.mu.Lock()
+	if l.closed {
+		l.mu.Unlock()
+		return true
+	}
+	if !errors.Is(err, net.ErrClosed) {
+		l.err = err
+		l.mu.Unlock()
+		return false
+	}
+	l.closed = true
+	l.err = errors.Join(net.ErrClosed, err)
+	inFlight := make([]net.Conn, 0, len(l.inFlight))
+	for _, c := range l.inFlight {
+		inFlight = append(inFlight, c)
+	}
+	l.mu.Unlock()
+	l.cancel()
+	for _, c := range inFlight {
+		_ = c.Close()
+	}
+	return true
+}
+
+func (l *handleContextListener) terminate() {
+	l.mu.Lock()
+	if l.closed {
+		l.mu.Unlock()
+		return
+	}
+	l.closed = true
+	if l.err == nil {
+		l.err = net.ErrClosed
+	}
+	inFlight := make([]net.Conn, 0, len(l.inFlight))
+	for _, c := range l.inFlight {
+		inFlight = append(inFlight, c)
+	}
+	l.mu.Unlock()
+	l.cancel()
+	for _, c := range inFlight {
+		_ = c.Close()
+	}
+}
+
 func (l *handleContextListener) Accept() (net.Conn, error) {
 	l.startOnce.Do(l.init)
 	select {
@@ -112,7 +217,13 @@ func (l *handleContextListener) acceptError() error {
 	l.mu.Lock()
 	err := l.err
 	l.mu.Unlock()
-	return err
+	if err == nil {
+		return net.ErrClosed
+	}
+	if errors.Is(err, net.ErrClosed) {
+		return err
+	}
+	return errors.Join(net.ErrClosed, err)
 }
 
 func (l *handleContextListener) Close() error {

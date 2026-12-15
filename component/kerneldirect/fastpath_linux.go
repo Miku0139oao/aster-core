@@ -948,6 +948,14 @@ func (f *tcFastPath) replaceLocked(sets DecisionSets) error {
 	if err != nil {
 		return err
 	}
+	// A publish can carry only PROXY changes while steering is off, or an
+	// expiry can cancel out an earlier learning. Flipping the generation for
+	// identical LPM contents would throw away the whole 5-tuple flow cache, so
+	// leave generation and maps untouched unless a decision actually differs.
+	if lpmMapsEqual(f.entries4, next4) && lpmMapsEqual(f.entries6, next6) {
+		f.lastError = ""
+		return nil
+	}
 	odd := f.generationValue + 1
 	if odd&1 == 0 {
 		odd++
@@ -1076,6 +1084,19 @@ func normalizePrefixes(prefixes []netip.Prefix) []netip.Prefix {
 		return netipx.ComparePrefix(result[i], result[j]) < 0
 	})
 	return result
+}
+
+func lpmMapsEqual[K comparable](current, next map[K]uint32) bool {
+	if len(current) != len(next) {
+		return false
+	}
+	for key, value := range current {
+		nextValue, found := next[key]
+		if !found || nextValue != value {
+			return false
+		}
+	}
+	return true
 }
 
 type bpfMapWriter interface {

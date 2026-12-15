@@ -183,6 +183,89 @@ func TestManagerReconcileMutateAndTraffic(t *testing.T) {
 	}}, managed.users())
 }
 
+func TestManagerRemovedListenerStateIsPrunedAndSameConfigSkipsRewrite(t *testing.T) {
+	vless := newManagedVLESSTestListener()
+	anytls := &managedTestListener{
+		name:   "anytls-in",
+		schema: C.ManagedUserSchema{Protocol: "anytls", Credential: "password"},
+		configured: []C.ManagedUser{{
+			PrincipalID: "legacy-anytls", Name: "legacy-anytls", Password: "secret-password",
+		}},
+	}
+	anytls.current = append([]C.ManagedUser(nil), anytls.configured...)
+	listener.PatchInboundListeners(map[string]C.InboundListener{
+		vless.name:  vless,
+		anytls.name: anytls,
+	}, nil, true)
+	t.Cleanup(func() {
+		listener.PatchInboundListeners(map[string]C.InboundListener{}, nil, true)
+	})
+
+	manager := NewManager()
+	storePath := filepath.Join(t.TempDir(), "aster-state.json")
+	require.NoError(t, manager.Configure(managerTestConfig(storePath, vless.name, anytls.name)))
+	t.Cleanup(func() { _ = manager.Configure(nil) })
+
+	vlessRecords, err := manager.ListUserRecords(vless.name)
+	require.NoError(t, err)
+	anytlsRecords, err := manager.ListUserRecords(anytls.name)
+	require.NoError(t, err)
+	persisted, err := readValidatedStore(storePath)
+	require.NoError(t, err)
+	require.Contains(t, persisted.Listeners, vless.name)
+	require.Contains(t, persisted.Listeners, anytls.name)
+	require.Contains(t, persisted.Subscriptions, anytlsRecords[0].User.ID)
+
+	// Removing the anytls listener must drop its listener state and the
+	// subscription tokens of its users from memory and from disk.
+	require.NoError(t, manager.Configure(managerTestConfig(storePath, vless.name)))
+	require.NotContains(t, manager.store.Listeners, anytls.name)
+	require.Contains(t, manager.store.Subscriptions, vlessRecords[0].User.ID)
+	for userID := range manager.store.Subscriptions {
+		require.NotEqual(t, anytlsRecords[0].User.ID, userID)
+	}
+	persisted, err = readValidatedStore(storePath)
+	require.NoError(t, err)
+	require.NotContains(t, persisted.Listeners, anytls.name)
+	require.NotContains(t, persisted.Subscriptions, anytlsRecords[0].User.ID)
+
+	// The same name can be re-added with a different protocol because the
+	// stale listener state is gone.
+	replacement := &managedTestListener{
+		name:   "anytls-in",
+		schema: C.ManagedUserSchema{Protocol: "vless", Credential: "uuid"},
+		configured: []C.ManagedUser{{
+			PrincipalID: "legacy-vless", Name: "legacy-vless", UUID: "0f2c4b0a-84c0-4a7e-9d3a-6d4f0a8f1b2c",
+		}},
+	}
+	replacement.current = append([]C.ManagedUser(nil), replacement.configured...)
+	// managedTestListener.Config() only carries its name, so drop the old
+	// "anytls-in" instance explicitly; Config().Equal would otherwise reuse it.
+	listener.PatchInboundListeners(map[string]C.InboundListener{
+		vless.name: vless,
+	}, nil, true)
+	listener.PatchInboundListeners(map[string]C.InboundListener{
+		vless.name:       vless,
+		replacement.name: replacement,
+	}, nil, true)
+	config := managerTestConfig(storePath, vless.name, replacement.name)
+	require.NoError(t, manager.Configure(config))
+	persisted, err = readValidatedStore(storePath)
+	require.NoError(t, err)
+	require.Equal(t, "vless", persisted.Listeners[replacement.name].Protocol)
+
+	// A clean Configure with an equivalent config and unchanged listener
+	// instances must not touch the store.
+	require.False(t, manager.dirty.Load())
+	calls := 0
+	manager.persistStore = func(path string, store *Store) error {
+		calls++
+		return saveStoreLocked(path, store)
+	}
+	require.NoError(t, manager.Configure(cloneConfig(config)))
+	require.Zero(t, calls)
+}
+
 func TestGetUserOverlaysLiveCountersWithoutStoreSync(t *testing.T) {
 	managed := newManagedVLESSTestListener()
 	registerManagedTestListener(t, managed)

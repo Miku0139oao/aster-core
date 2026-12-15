@@ -31,6 +31,25 @@ func TestEnabled(t *testing.T) {
 	}
 }
 
+func TestSubscribeLevelDoesNotEnableMoreVerboseLogs(t *testing.T) {
+	oldLevel := Level()
+	SetLevel(SILENT)
+	t.Cleanup(func() { SetLevel(oldLevel) })
+
+	sub := SubscribeLevel(ERROR)
+	t.Cleanup(func() { UnSubscribe(sub) })
+	require.False(t, Enabled(DEBUG), "error-level subscriber must not enable debug logging")
+	require.False(t, Enabled(INFO), "error-level subscriber must not enable info logging")
+	require.False(t, Enabled(WARNING), "error-level subscriber must not enable warning logging")
+	require.True(t, Enabled(ERROR))
+
+	debugSub := SubscribeLevel(DEBUG)
+	require.True(t, Enabled(DEBUG))
+	UnSubscribe(debugSub)
+	require.False(t, Enabled(DEBUG))
+	UnSubscribe(sub)
+}
+
 func TestInfolnDoesNotBlockWithSlowSubscriber(t *testing.T) {
 	oldLevel := Level()
 	SetLevel(INFO)

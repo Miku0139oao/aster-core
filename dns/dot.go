@@ -23,6 +23,23 @@ import (
 
 const maxOldDotConns = 8
 
+var (
+	// dotConnExchangeTimeout bounds one query on a freshly dialed connection.
+	dotConnExchangeTimeout = 5 * time.Second
+	// dotReusedConnTimeout bounds a query on a pooled connection before it is
+	// treated as stale; a half-open connection after WAN idle/re-dial must not
+	// consume the caller's entire DNS deadline before a fresh dial is tried.
+	dotReusedConnTimeout = 2 * time.Second
+	// maxDotConnIdle drops pooled connections that sat unused this long so a
+	// router that was idle overnight never hands out a dead socket first.
+	maxDotConnIdle = 30 * time.Second
+)
+
+type dotConn struct {
+	conn     net.Conn
+	lastUsed time.Time
+}
+
 type dnsOverTLS struct {
 	port           string
 	host           string
@@ -30,10 +47,11 @@ type dnsOverTLS struct {
 	skipCertVerify bool
 	nameCertVerify string
 	disableReuse   bool
+	dialFunc       func(context.Context) (net.Conn, error) // test seam; nil uses dialContext
 
 	access      sync.Mutex
 	closed      bool
-	connections deque.Deque[net.Conn] // LIFO
+	connections deque.Deque[*dotConn] // LIFO
 }
 
 var _ dnsClient = (*dnsOverTLS)(nil)
@@ -44,6 +62,7 @@ func (t *dnsOverTLS) Address() string {
 }
 
 func (t *dnsOverTLS) ExchangeContext(ctx context.Context, m *D.Msg) (*D.Msg, error) {
+	forceFresh := false
 	for { // retry loop; only retry when reusing old conn
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -57,15 +76,28 @@ func (t *dnsOverTLS) ExchangeContext(ctx context.Context, m *D.Msg) (*D.Msg, err
 			t.access.Unlock()
 			return nil, net.ErrClosed
 		}
-		if !t.disableReuse && t.connections.Len() > 0 {
-			conn = t.connections.PopBack()
+		for !t.disableReuse && !forceFresh && t.connections.Len() > 0 {
+			pooled := t.connections.PopBack()
+			if pooled == nil || pooled.conn == nil {
+				continue
+			}
+			if time.Since(pooled.lastUsed) > maxDotConnIdle {
+				_ = pooled.conn.Close()
+				continue
+			}
+			conn = pooled.conn
 			isOldConn = true
+			break
 		}
 		t.access.Unlock()
 
 		if conn == nil {
+			dial := t.dialContext
+			if t.dialFunc != nil {
+				dial = t.dialFunc
+			}
 			var err error
-			conn, err = t.dialContext(ctx)
+			conn, err = dial(ctx)
 			if err != nil {
 				if ctx.Err() != nil {
 					return nil, ctx.Err()
@@ -87,7 +119,21 @@ func (t *dnsOverTLS) ExchangeContext(ctx context.Context, m *D.Msg) (*D.Msg, err
 			}
 		}
 
-		msg, err := exchangeLengthPrefixedConnContext(ctx, conn, m, 5*time.Second)
+		exchangeTimeout := dotConnExchangeTimeout
+		if isOldConn {
+			exchangeTimeout = dotReusedConnTimeout
+			// Leave at least half of a caller-imposed deadline for a fresh
+			// dial if the reused connection turns out to be half-open.
+			if deadline, ok := ctx.Deadline(); ok {
+				if remaining := time.Until(deadline); remaining > 0 && remaining/2 < exchangeTimeout {
+					exchangeTimeout = remaining / 2
+				}
+			}
+			if exchangeTimeout <= 0 {
+				exchangeTimeout = time.Millisecond
+			}
+		}
+		msg, err := exchangeLengthPrefixedConnContext(ctx, conn, m, exchangeTimeout)
 		if err != nil {
 			_ = conn.Close()
 			if ctx.Err() != nil {
@@ -99,7 +145,8 @@ func (t *dnsOverTLS) ExchangeContext(ctx context.Context, m *D.Msg) (*D.Msg, err
 			if closed {
 				return nil, net.ErrClosed
 			}
-			if isOldConn { // retry
+			if isOldConn { // stale pooled connection: dial fresh and retry once
+				forceFresh = true
 				continue
 			}
 			return nil, err
@@ -123,9 +170,11 @@ func (t *dnsOverTLS) ExchangeContext(ctx context.Context, m *D.Msg) (*D.Msg, err
 		}
 		if t.connections.Len() >= maxOldDotConns {
 			oldConn := t.connections.PopFront()
-			go oldConn.Close() // close in a new goroutine, not blocking the current task
+			if oldConn != nil && oldConn.conn != nil {
+				go oldConn.conn.Close() // close in a new goroutine, not blocking the current task
+			}
 		}
-		t.connections.PushBack(conn)
+		t.connections.PushBack(&dotConn{conn: conn, lastUsed: time.Now()})
 		t.access.Unlock()
 		return msg, nil
 	}
@@ -279,7 +328,9 @@ func (t *dnsOverTLS) drainConnsLocked() {
 	}
 	for t.connections.Len() > 0 {
 		oldConn := t.connections.PopFront()
-		go oldConn.Close() // close in a new goroutine, not blocking the current task
+		if oldConn != nil && oldConn.conn != nil {
+			go oldConn.conn.Close() // close in a new goroutine, not blocking the current task
+		}
 	}
 }
 

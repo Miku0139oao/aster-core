@@ -42,6 +42,34 @@ func setupKernelDirectTest(t *testing.T, testRules []C.Rule) {
 	SetMode(Rule)
 }
 
+type providerRefRule struct {
+	C.Rule
+	names []string
+}
+
+func (r providerRefRule) ProviderNames() []string { return r.names }
+
+func TestRuleProviderReferenced(t *testing.T) {
+	oldRules, oldSubRules, oldRuleProviders := rules, subRules, ruleProviders
+	t.Cleanup(func() {
+		UpdateRules(oldRules, oldSubRules, oldRuleProviders)
+	})
+	UpdateRules([]C.Rule{
+		providerRefRule{names: []string{"active-provider"}},
+	}, map[string][]C.Rule{
+		"sub": {providerRefRule{names: []string{"nested-provider"}}},
+	}, nil)
+	if !RuleProviderReferenced("active-provider") {
+		t.Fatal("top-level provider reference not detected")
+	}
+	if !RuleProviderReferenced("nested-provider") {
+		t.Fatal("sub-rule provider reference not detected")
+	}
+	if RuleProviderReferenced("unused-provider") {
+		t.Fatal("unreferenced provider reported as referenced")
+	}
+}
+
 func TestClassifyKernelDirectDestinationRules(t *testing.T) {
 	setupKernelDirectTest(t, []C.Rule{
 		RC.NewDomainSuffix("blocked.cn", "REJECT"),

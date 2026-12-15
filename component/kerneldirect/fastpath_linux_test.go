@@ -216,6 +216,16 @@ func (m *failingDecisionMap) Put(key, value any) error {
 	return nil
 }
 
+func TestLPMDecisionMapsEqual(t *testing.T) {
+	key := lpmKey4{PrefixLen: 32, Address: netip.MustParseAddr("8.8.8.8").As4()}
+	require.True(t, lpmMapsEqual(map[lpmKey4]uint32{}, map[lpmKey4]uint32{}))
+	require.True(t, lpmMapsEqual(map[lpmKey4]uint32{key: decisionDirect}, map[lpmKey4]uint32{key: decisionDirect}))
+	require.False(t, lpmMapsEqual(map[lpmKey4]uint32{key: decisionDirect}, map[lpmKey4]uint32{key: decisionProxy}))
+	require.False(t, lpmMapsEqual(map[lpmKey4]uint32{}, map[lpmKey4]uint32{key: decisionDirect}))
+	require.False(t, lpmMapsEqual(map[lpmKey4]uint32{key: decisionDirect}, map[lpmKey4]uint32{}))
+	require.True(t, lpmMapsEqual(map[lpmKey6]uint32{}, map[lpmKey6]uint32{}))
+}
+
 func TestReplaceDecisionMapTracksPartialWritesForSafeRetry(t *testing.T) {
 	first := lpmKey4{PrefixLen: 32, Address: netip.MustParseAddr("8.8.8.8").As4()}
 	second := lpmKey4{PrefixLen: 32, Address: netip.MustParseAddr("1.1.1.1").As4()}

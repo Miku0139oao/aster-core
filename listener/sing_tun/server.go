@@ -65,6 +65,8 @@ type Listener struct {
 	ruleUpdateCallbackCloser io.Closer
 	kernelDirectCloser       io.Closer
 	kernelDirectFastPath     kerneldirect.FastPath
+	kernelDirectDirectSet    *netipx.IPSet
+	kernelDirectUpdateTimer  *time.Timer
 	ruleUpdateMutex          sync.Mutex
 	routeAddressMap          map[string]*netipx.IPSet
 	routeExcludeAddressMap   map[string]*netipx.IPSet
@@ -88,6 +90,11 @@ type ListenerHandler struct {
 var emptyAddressSet = []*netipx.IPSet{{}}
 
 const kernelDirectRuleSetName = "__aster_kernel_direct__"
+
+// kernelDirectUpdateDebounce coalesces bursts of learned DIRECT addresses into
+// one nftables route-exclude set rewrite instead of blocking every DNS answer
+// on a full kernel set flush/re-add. Clearing the set stays synchronous.
+var kernelDirectUpdateDebounce = 200 * time.Millisecond
 
 type kernelDirectClassifier interface {
 	ClassifyKernelDirect(baseMetadata C.Metadata, host string, addr netip.Addr) bool
@@ -708,7 +715,18 @@ func (l *Listener) ruleUpdateCallback(ruleProvider P.RuleProvider) {
 		}
 	}
 	if l.options.KernelDirect {
-		kerneldirect.Flush()
+		// Only providers referenced by an active rule can change routing
+		// decisions. Flushing all learned state for unreferenced providers
+		// (e.g. background updates of unused providers) caused needless
+		// relearn storms and nftables rewrites. If the tunnel cannot tell us,
+		// keep the conservative unconditional flush.
+		referenced := true
+		if checker, ok := l.ruleProviderTunnel.(interface{ RuleProviderReferenced(string) bool }); ok {
+			referenced = checker.RuleProviderReferenced(ruleProvider.Name())
+		}
+		if referenced {
+			kerneldirect.Flush()
+		}
 	}
 	name := ruleProvider.Name()
 	if slices.Contains(l.options.RouteAddressSet, name) {
@@ -739,8 +757,76 @@ func (l *Listener) updateKernelDirectSet(sets kerneldirect.DecisionSets) {
 			l.kernelDirectFastPath = nil
 		}
 	}
-	l.routeExcludeAddressMap[kernelDirectRuleSetName] = sets.Direct
-	l.routeExcludeAddressSet = maps.Values(l.routeExcludeAddressMap)
+	// Non-eBPF kernel-direct publishes only the DIRECT set through sing-tun's
+	// nftables route-exclude set. Rebuilding and flushing that kernel set on
+	// every PROXY-only observation made DNS latency scale with the learned-set
+	// size under normal browsing, so only touch nftables when DIRECT changed.
+	// IPSet.Equal compares the canonical range lists in place, without the
+	// per-publish Prefixes allocation a slice diff would need.
+	direct := sets.Direct
+	if direct == nil {
+		direct = &netipx.IPSet{}
+	}
+	previous := l.kernelDirectDirectSet
+	if previous == nil {
+		previous = &netipx.IPSet{}
+	}
+	if !direct.Equal(previous) {
+		l.kernelDirectDirectSet = direct
+		l.routeExcludeAddressMap[kernelDirectRuleSetName] = direct
+		l.routeExcludeAddressSet = maps.Values(l.routeExcludeAddressMap)
+		if direct.Equal(&netipx.IPSet{}) {
+			// Flushes and routing changes must revoke stale bypasses immediately.
+			if l.kernelDirectUpdateTimer != nil {
+				l.kernelDirectUpdateTimer.Stop()
+				l.kernelDirectUpdateTimer = nil
+			}
+			l.autoRedirect.UpdateRouteAddressSet()
+		} else if kernelDirectRemovesAddresses(previous, direct) {
+			// Shrinking the DIRECT set (expiry, proxy-wins revocation, mixed
+			// add/remove) must take effect immediately: keeping a stale bypass
+			// in the kernel set for even the debounce window would route
+			// traffic around the proxy. Only pure additions are coalesced.
+			if l.kernelDirectUpdateTimer != nil {
+				l.kernelDirectUpdateTimer.Stop()
+				l.kernelDirectUpdateTimer = nil
+			}
+			l.autoRedirect.UpdateRouteAddressSet()
+		} else if l.kernelDirectUpdateTimer == nil {
+			l.kernelDirectUpdateTimer = time.AfterFunc(kernelDirectUpdateDebounce, l.applyKernelDirectSet)
+		}
+	}
+}
+
+// kernelDirectRemovesAddresses reports whether current drops any address that
+// was present in previous. Both sets expose canonical sorted ranges, so a
+// single merge walk answers it in O(ranges) without per-prefix lookups.
+func kernelDirectRemovesAddresses(previous, current *netipx.IPSet) bool {
+	prevRanges := previous.Ranges()
+	curRanges := current.Ranges()
+	j := 0
+	for _, prev := range prevRanges {
+		for j < len(curRanges) && curRanges[j].To().Less(prev.From()) {
+			j++
+		}
+		if j == len(curRanges) {
+			return true
+		}
+		cur := curRanges[j]
+		if prev.From().Less(cur.From()) || cur.To().Less(prev.To()) {
+			return true
+		}
+	}
+	return false
+}
+
+func (l *Listener) applyKernelDirectSet() {
+	l.ruleUpdateMutex.Lock()
+	defer l.ruleUpdateMutex.Unlock()
+	l.kernelDirectUpdateTimer = nil
+	if l.closed || l.autoRedirect == nil {
+		return
+	}
 	l.autoRedirect.UpdateRouteAddressSet()
 }
 
@@ -869,6 +955,10 @@ func parseRange[T constraints.Integer](uidRanges []ranges.Range[T], rangeList []
 func (l *Listener) Close() error {
 	l.ruleUpdateMutex.Lock()
 	l.closed = true
+	if l.kernelDirectUpdateTimer != nil {
+		l.kernelDirectUpdateTimer.Stop()
+		l.kernelDirectUpdateTimer = nil
+	}
 	l.ruleUpdateMutex.Unlock()
 	if l.cancel != nil {
 		l.cancel()
