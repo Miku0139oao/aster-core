@@ -8,7 +8,7 @@ import (
 
 func TestExpiryHeapOrdersByDeadline(t *testing.T) {
 	base := time.Unix(1000, 0)
-	var deadlines = []time.Time{
+	deadlines := []time.Time{
 		base.Add(50 * time.Second),
 		base.Add(10 * time.Second),
 		base.Add(70 * time.Second),
