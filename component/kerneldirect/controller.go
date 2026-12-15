@@ -297,6 +297,9 @@ func Statuses() []ControllerStatus {
 // ObserveFlow records one live DIRECT/PROXY destination, including dests that
 // never went through Aster DNS (pure-IP reconnects, lobby-issued battle IPs).
 func ObserveFlow(host string, addr netip.Addr, ttl time.Duration) {
+	if !HasConsumers() {
+		return
+	}
 	addr = addr.Unmap()
 	if isUnsafeAddress(addr) {
 		return
@@ -312,6 +315,9 @@ func ObserveFlow(host string, addr netip.Addr, ttl time.Duration) {
 
 // ObserveDNS sends one DNS response to all active kernel DIRECT consumers.
 func ObserveDNS(host string, answers []DNSAnswer) {
+	if !HasConsumers() {
+		return
+	}
 	host = strings.TrimSuffix(strings.ToLower(host), ".")
 	if host == "" || len(answers) == 0 {
 		return

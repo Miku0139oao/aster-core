@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/Miku0139oao/aster-core/adapter/inbound"
 	C "github.com/Miku0139oao/aster-core/constant"
@@ -29,8 +30,11 @@ import (
 )
 
 var (
-	allowLan    = false
-	bindAddress = "*"
+	// allowLan and bindAddress are read by every ReCreate* under its own
+	// per-listener mutex while configuration reloads and PATCH requests update
+	// them, so they are published atomically.
+	allowLan    atomic.Bool
+	bindAddress atomic.Pointer[string]
 
 	socksListener      *socks.Listener
 	socksUDPListener   *socks.UDPListener
@@ -97,26 +101,39 @@ func GetTunConf() LC.Tun {
 }
 
 func GetTuicConf() LC.TuicServer {
+	tuicMux.Lock()
+	defer tuicMux.Unlock()
 	if tuicListener == nil {
 		return LC.TuicServer{Enable: false}
 	}
 	return tuicListener.Config()
 }
 
+// GetLastTuicConf returns the last TUIC configuration passed to ReCreateTuic,
+// protected by tuicMux like its writer.
+func GetLastTuicConf() LC.TuicServer {
+	tuicMux.Lock()
+	defer tuicMux.Unlock()
+	return LastTuicConf
+}
+
 func AllowLan() bool {
-	return allowLan
+	return allowLan.Load()
 }
 
 func BindAddress() string {
-	return bindAddress
+	if host := bindAddress.Load(); host != nil {
+		return *host
+	}
+	return "*"
 }
 
 func SetAllowLan(al bool) {
-	allowLan = al
+	allowLan.Store(al)
 }
 
 func SetBindAddress(host string) {
-	bindAddress = host
+	bindAddress.Store(&host)
 }
 
 func ReCreateHTTP(port int, tunnel C.Tunnel) {
@@ -130,7 +147,7 @@ func ReCreateHTTP(port int, tunnel C.Tunnel) {
 		}
 	}()
 
-	addr := genAddr(bindAddress, port, allowLan)
+	addr := genAddr(BindAddress(), port, AllowLan())
 
 	if httpListener != nil {
 		if httpListener.RawAddress() == addr {
@@ -164,7 +181,7 @@ func ReCreateSocks(port int, tunnel C.Tunnel) {
 		}
 	}()
 
-	addr := genAddr(bindAddress, port, allowLan)
+	addr := genAddr(BindAddress(), port, AllowLan())
 
 	shouldTCPIgnore := false
 	shouldUDPIgnore := false
@@ -223,7 +240,7 @@ func ReCreateRedir(port int, tunnel C.Tunnel) {
 		}
 	}()
 
-	addr := genAddr(bindAddress, port, allowLan)
+	addr := genAddr(BindAddress(), port, AllowLan())
 
 	if redirListener != nil {
 		if redirListener.RawAddress() != addr {
@@ -422,7 +439,7 @@ func ReCreateTProxy(port int, tunnel C.Tunnel) {
 		}
 	}()
 
-	addr := genAddr(bindAddress, port, allowLan)
+	addr := genAddr(BindAddress(), port, AllowLan())
 
 	if tproxyListener != nil {
 		if tproxyListener.RawAddress() != addr {
@@ -470,7 +487,7 @@ func ReCreateMixed(port int, tunnel C.Tunnel) {
 		}
 	}()
 
-	addr := genAddr(bindAddress, port, allowLan)
+	addr := genAddr(BindAddress(), port, AllowLan())
 
 	shouldTCPIgnore := false
 	shouldUDPIgnore := false
@@ -857,45 +874,58 @@ func ClearManagedInboundListeners(names []string) error {
 func GetPorts() *Ports {
 	ports := &Ports{}
 
+	httpMux.Lock()
 	if httpListener != nil {
-		_, portStr, _ := net.SplitHostPort(httpListener.Address())
-		port, _ := strconv.Atoi(portStr)
-		ports.Port = port
+		ports.Port = addressPort(httpListener.Address())
 	}
+	httpMux.Unlock()
 
+	socksMux.Lock()
 	if socksListener != nil {
-		_, portStr, _ := net.SplitHostPort(socksListener.Address())
-		port, _ := strconv.Atoi(portStr)
-		ports.SocksPort = port
+		ports.SocksPort = addressPort(socksListener.Address())
 	}
+	socksMux.Unlock()
 
+	redirMux.Lock()
 	if redirListener != nil {
-		_, portStr, _ := net.SplitHostPort(redirListener.Address())
-		port, _ := strconv.Atoi(portStr)
-		ports.RedirPort = port
+		ports.RedirPort = addressPort(redirListener.Address())
 	}
+	redirMux.Unlock()
 
+	tproxyMux.Lock()
 	if tproxyListener != nil {
-		_, portStr, _ := net.SplitHostPort(tproxyListener.Address())
-		port, _ := strconv.Atoi(portStr)
-		ports.TProxyPort = port
+		ports.TProxyPort = addressPort(tproxyListener.Address())
 	}
+	tproxyMux.Unlock()
 
+	mixedMux.Lock()
 	if mixedListener != nil {
-		_, portStr, _ := net.SplitHostPort(mixedListener.Address())
-		port, _ := strconv.Atoi(portStr)
-		ports.MixedPort = port
+		ports.MixedPort = addressPort(mixedListener.Address())
 	}
+	mixedMux.Unlock()
 
+	ssMux.Lock()
 	if shadowSocksListener != nil {
 		ports.ShadowSocksConfig = shadowSocksListener.Config()
 	}
+	ssMux.Unlock()
 
+	vmessMux.Lock()
 	if vmessListener != nil {
 		ports.VmessConfig = vmessListener.Config()
 	}
+	vmessMux.Unlock()
 
 	return ports
+}
+
+func addressPort(address string) int {
+	_, portStr, err := net.SplitHostPort(address)
+	if err != nil {
+		return 0
+	}
+	port, _ := strconv.Atoi(portStr)
+	return port
 }
 
 func portIsZero(addr string) bool {
@@ -911,7 +941,7 @@ func genAddr(host string, port int, allowLan bool) string {
 		if host == "*" {
 			return fmt.Sprintf(":%d", port)
 		}
-		return fmt.Sprintf("%s:%d", host, port)
+		return net.JoinHostPort(host, strconv.Itoa(port))
 	}
 
 	return fmt.Sprintf("127.0.0.1:%d", port)

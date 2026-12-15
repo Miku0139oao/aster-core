@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"sync/atomic"
 	"time"
 
 	"github.com/Miku0139oao/aster-core/component/trie"
@@ -26,9 +27,13 @@ var (
 	// SystemResolver always using system dns, and was init in dns module
 	SystemResolver Resolver
 
-	// DisableIPv6 means don't resolve ipv6 host
+	// disableIPv6 means don't resolve ipv6 host
 	// default value is true
-	DisableIPv6 = true
+	disableIPv6 = func() *atomic.Bool {
+		b := &atomic.Bool{}
+		b.Store(true)
+		return b
+	}()
 
 	// DefaultHosts aim to resolve hosts
 	DefaultHosts = NewHosts(trie.New[HostValue]())
@@ -36,6 +41,12 @@ var (
 	// DefaultDNSTimeout defined the default dns request timeout
 	DefaultDNSTimeout = time.Second * 5
 )
+
+// DisableIPv6 reports whether IPv6 host resolution is disabled.
+func DisableIPv6() bool { return disableIPv6.Load() }
+
+// SetDisableIPv6 updates whether IPv6 host resolution is disabled.
+func SetDisableIPv6(disable bool) { disableIPv6.Store(disable) }
 
 var (
 	ErrIPNotFound   = errors.New("couldn't find ip")
@@ -145,7 +156,7 @@ func ResolveIPv4(ctx context.Context, host string) (netip.Addr, error) {
 
 // LookupIPv6WithResolver same as LookupIPv6, but with a resolver
 func LookupIPv6WithResolver(ctx context.Context, host string, r Resolver) ([]netip.Addr, error) {
-	if DisableIPv6 {
+	if DisableIPv6() {
 		return nil, ErrIPv6Disabled
 	}
 
@@ -197,11 +208,11 @@ func LookupIPWithResolver(ctx context.Context, host string, r Resolver) ([]netip
 	}
 
 	if r != nil && r.Invalid() {
-		if DisableIPv6 {
+		if DisableIPv6() {
 			return r.LookupIPv4(ctx, host)
 		}
 		return r.LookupIP(ctx, host)
-	} else if DisableIPv6 {
+	} else if DisableIPv6() {
 		return LookupIPv4WithResolver(ctx, host, r)
 	}
 

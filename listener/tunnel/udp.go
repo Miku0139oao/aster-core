@@ -4,8 +4,10 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"sync/atomic"
 
 	"github.com/Miku0139oao/aster-core/adapter/inbound"
+	PK "github.com/Miku0139oao/aster-core/common/net/packet"
 	"github.com/Miku0139oao/aster-core/common/pool"
 	C "github.com/Miku0139oao/aster-core/constant"
 	"github.com/Miku0139oao/aster-core/transport/socks5"
@@ -16,7 +18,7 @@ type PacketConn struct {
 	addr   string
 	target socks5.Addr
 	proxy  string
-	closed bool
+	closed atomic.Bool
 }
 
 // RawAddress implements C.Listener
@@ -31,7 +33,7 @@ func (l *PacketConn) Address() string {
 
 // Close implements C.Listener
 func (l *PacketConn) Close() error {
-	l.closed = true
+	l.closed.Store(true)
 	return l.conn.Close()
 }
 
@@ -63,11 +65,14 @@ func NewUDP(addr, target, proxy string, lc C.InboundListenConfig, tunnel C.Tunne
 			n, remoteAddr, err := l.ReadFrom(buf)
 			if err != nil {
 				pool.Put(buf)
-				if sl.closed {
+				if sl.closed.Load() {
 					break
 				}
 				continue
 			}
+			// The packet and its buffer outlive this loop while queued in the
+			// tunnel; release the full read slab for small datagrams first.
+			buf = PK.RightSizeBuf(buf, n)
 			sl.handleUDP(l, tunnel, buf[:n], remoteAddr, additions...)
 		}
 	}()

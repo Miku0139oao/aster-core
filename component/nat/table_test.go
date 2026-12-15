@@ -2,6 +2,7 @@ package nat
 
 import (
 	"errors"
+	"fmt"
 	"net"
 	"net/netip"
 	"sync"
@@ -119,6 +120,20 @@ func TestNatCacheSlotSpreadsSequentialPorts(t *testing.T) {
 			t.Fatalf("slot %d collided for sequential client ports", slot)
 		}
 		seen[slot] = struct{}{}
+	}
+}
+
+func TestNatCacheSlotSpreadsRawKeys(t *testing.T) {
+	// UUID-style raw keys share their first byte; slot selection must use the
+	// whole raw string, otherwise every flow collapses onto one slot.
+	const keyCount = 256
+	slots := make(map[uint]struct{}, keyCount)
+	for i := 0; i < keyCount; i++ {
+		key := C.UDPNatKey{Raw: fmt.Sprintf("00000000-0000-4000-8000-%012d", i)}
+		slots[natCacheSlot(key)] = struct{}{}
+	}
+	if len(slots) < keyCount/2 {
+		t.Fatalf("raw keys spread across %d slots, want at least %d", len(slots), keyCount/2)
 	}
 }
 

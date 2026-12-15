@@ -23,6 +23,10 @@ import (
 
 const h2DatagramCapsuleType uint64 = 0
 
+// maxDatagramCapsulePayload is the largest IP packet that can be carried in a
+// DATAGRAM capsule; the IPv4/IPv6 length fields cannot express anything larger.
+const maxDatagramCapsulePayload = 65535
+
 const (
 	ipv4HeaderLen = 20
 	ipv6HeaderLen = 40
@@ -290,13 +294,19 @@ func (s *h2DatagramStream) ReceiveDatagram(_ context.Context) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
+		if capsuleType != h2DatagramCapsuleType {
+			if _, err = io.CopyN(io.Discard, reader, int64(payloadLen)); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		if payloadLen > maxDatagramCapsulePayload {
+			return nil, fmt.Errorf("connect-ip: datagram capsule payload too large: %d", payloadLen)
+		}
 		payload := make([]byte, payloadLen)
 		_, err = io.ReadFull(reader, payload)
 		if err != nil {
 			return nil, err
-		}
-		if capsuleType != h2DatagramCapsuleType {
-			continue
 		}
 		return payload, nil
 	}

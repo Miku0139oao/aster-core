@@ -198,8 +198,9 @@ func (c *LruCache[K, V]) CloneTo(n *LruCache[K, V]) {
 	n.cache = make(map[K]*list.Element[*entry[K, V]])
 
 	for e := c.lru.Front(); e != nil; e = e.Next() {
-		elm := e.Value
-		n.cache[elm.key] = n.lru.PushBack(elm)
+		src := e.Value
+		dst := &entry[K, V]{key: src.key, value: src.value, expires: src.expires}
+		n.cache[dst.key] = n.lru.PushBack(dst)
 	}
 }
 
@@ -209,7 +210,7 @@ func (c *LruCache[K, V]) get(key K) *entry[K, V] {
 		return nil
 	}
 
-	if !c.staleReturn && c.maxAge > 0 && le.Value.expires <= time.Now().Unix() {
+	if c.expired(le.Value, time.Now().Unix()) {
 		c.deleteElement(le)
 		c.maybeDeleteOldest()
 
@@ -239,12 +240,27 @@ func (c *LruCache[K, V]) delete(key K) {
 }
 
 func (c *LruCache[K, V]) maybeDeleteOldest() {
-	if !c.staleReturn && c.maxAge > 0 {
-		now := time.Now().Unix()
-		for le := c.lru.Front(); le != nil && le.Value.expires <= now; le = c.lru.Front() {
-			c.deleteElement(le)
-		}
+	if c.staleReturn {
+		return
 	}
+	now := time.Now().Unix()
+	for le := c.lru.Front(); le != nil && c.expired(le.Value, now); le = c.lru.Front() {
+		c.deleteElement(le)
+	}
+}
+
+// expired reports whether an entry has passed its stored expiry. A per-entry
+// expiry is honored even when the cache was created without WithAge; entries
+// stored with expires==0 (Set on a cache without WithAge) never expire. Caches
+// created WithAge keep treating expires==0 as already expired.
+func (c *LruCache[K, V]) expired(e *entry[K, V], now int64) bool {
+	if c.staleReturn {
+		return false
+	}
+	if c.maxAge > 0 {
+		return e.expires <= now
+	}
+	return e.expires > 0 && e.expires <= now
 }
 
 func (c *LruCache[K, V]) deleteElement(le *list.Element[*entry[K, V]]) {

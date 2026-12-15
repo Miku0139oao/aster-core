@@ -83,7 +83,7 @@ func TestParseAddrIPv4MappedUnmaps(t *testing.T) {
 }
 
 func TestParseAddrIPv6DisabledRejectsIPv6Literal(t *testing.T) {
-	if !resolver.DisableIPv6 {
+	if !resolver.DisableIPv6() {
 		t.Skip("IPv6 enabled")
 	}
 	_, _, err := parseAddr(context.Background(), "tcp", "[2001:db8::1]:443", nil)
@@ -96,7 +96,7 @@ func TestParseAddrIPv6DisabledRejectsIPv6Literal(t *testing.T) {
 }
 
 func TestParseAddrTCP6Disabled(t *testing.T) {
-	if !resolver.DisableIPv6 {
+	if !resolver.DisableIPv6() {
 		t.Skip("IPv6 enabled")
 	}
 	_, _, err := parseAddr(context.Background(), "tcp6", "[2001:db8::1]:443", nil)

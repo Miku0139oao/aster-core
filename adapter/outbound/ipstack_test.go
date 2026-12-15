@@ -3,9 +3,12 @@ package outbound
 import (
 	"context"
 	"errors"
+	"net"
 	"net/netip"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/Miku0139oao/aster-core/common/structure"
 	"github.com/Miku0139oao/aster-core/dns"
@@ -161,10 +164,9 @@ func TestNewWireGuardLazyInitDoesNotBuildStack(t *testing.T) {
 	}
 }
 
-// TestNewWireGuardLazyInitBuildsOnFirstDial asserts lazy init does not change
-// the healthy path: a valid option still constructs the outbound, and init0
-// builds the stack exactly once and reuses it afterwards.
-func TestNewWireGuardLazyInitBuildsOnFirstDial(t *testing.T) {
+// TestNewWireGuardLazyInitCancelledContextDoesNotBuildStack asserts that an
+// init0 that aborts on a cancelled context returns before creating the stack.
+func TestNewWireGuardLazyInitCancelledContextDoesNotBuildStack(t *testing.T) {
 	built := 0
 	original := ipStackFactory
 	ipStackFactory = func(option IPStackOption, localPrefixes []netip.Prefix, mtu uint32) (ipStack, error) {
@@ -174,6 +176,7 @@ func TestNewWireGuardLazyInitBuildsOnFirstDial(t *testing.T) {
 	defer func() { ipStackFactory = original }()
 
 	option := validWireGuardOption()
+	option.IPStack = IPStackOption{Mode: ipStackMips}
 	proxy, err := NewWireGuard(option)
 	if err != nil {
 		t.Fatalf("NewWireGuard failed: %v", err)
@@ -197,6 +200,95 @@ func TestNewWireGuardLazyInitBuildsOnFirstDial(t *testing.T) {
 	}
 	if built != 0 {
 		t.Fatalf("stack was built %d times for a cancelled init, want 0", built)
+	}
+	if proxy.initOk.Load() {
+		t.Fatal("initOk is true after a cancelled init")
+	}
+}
+
+// TestNewWireGuardLazyInitBuildsOnFirstDial asserts lazy init does not change
+// the healthy path: a valid option still constructs the outbound, the first
+// init0 builds the stack and device exactly once, a second init0 reuses them,
+// and Close tears the stack down.
+func TestNewWireGuardLazyInitBuildsOnFirstDial(t *testing.T) {
+	built := 0
+	var recording *recordingIPStack
+	original := ipStackFactory
+	ipStackFactory = func(option IPStackOption, localPrefixes []netip.Prefix, mtu uint32) (ipStack, error) {
+		built++
+		inner, err := original(option, localPrefixes, mtu)
+		if err != nil {
+			return nil, err
+		}
+		recording = &recordingIPStack{ipStack: inner, closed: make(chan struct{})}
+		return recording, nil
+	}
+	defer func() { ipStackFactory = original }()
+
+	// Use a loopback endpoint so device startup never depends on the network.
+	peer, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("listen udp: %v", err)
+	}
+	option := validWireGuardOption()
+	option.Server = "127.0.0.1"
+	option.Port = peer.LocalAddr().(*net.UDPAddr).Port
+	option.IPStack = IPStackOption{Mode: ipStackMips}
+
+	proxy, err := NewWireGuard(option)
+	if err != nil {
+		_ = peer.Close()
+		t.Fatalf("NewWireGuard failed: %v", err)
+	}
+	defer func() {
+		_ = proxy.Close()
+		_ = peer.Close()
+	}()
+
+	if built != 0 {
+		t.Fatalf("stack was built %d times during construction, want 0 (lazy)", built)
+	}
+	if wgDevice, _ := proxy.devices(); wgDevice != nil {
+		t.Fatal("device was created during construction, want lazy init")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := proxy.init0(ctx); err != nil {
+		t.Fatalf("first init0 failed: %v", err)
+	}
+	if built != 1 {
+		t.Fatalf("stack built %d times after first init0, want 1", built)
+	}
+	if !proxy.initOk.Load() {
+		t.Fatal("initOk is false after a successful init0")
+	}
+	wgDevice, tunDevice := proxy.devices()
+	if wgDevice == nil || tunDevice == nil {
+		t.Fatalf("devices() = (%v, %v), want both non-nil", wgDevice, tunDevice)
+	}
+	if recording == nil {
+		t.Fatal("ipStackFactory did not return the recording stack")
+	}
+
+	if err := proxy.init0(ctx); err != nil {
+		t.Fatalf("second init0 failed: %v", err)
+	}
+	if built != 1 {
+		t.Fatalf("stack built %d times after second init0, want 1 (reuse)", built)
+	}
+	wgDeviceAgain, tunDeviceAgain := proxy.devices()
+	if wgDeviceAgain != wgDevice || tunDeviceAgain != tunDevice {
+		t.Fatal("second init0 replaced the initialized devices")
+	}
+
+	if err := proxy.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+	select {
+	case <-recording.closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close did not close the IP stack")
 	}
 }
 
@@ -449,4 +541,17 @@ func (s *closeCountingStack) Close() error {
 	// Start, and this test fails before that point. Counting the call is what
 	// the regression is about.
 	return nil
+}
+
+// recordingIPStack wraps a real stack and signals when Close reaches it, so the
+// lazy WireGuard init test can assert that proxy.Close tears the stack down.
+type recordingIPStack struct {
+	ipStack
+	closeOnce sync.Once
+	closed    chan struct{}
+}
+
+func (s *recordingIPStack) Close() error {
+	s.closeOnce.Do(func() { close(s.closed) })
+	return s.ipStack.Close()
 }

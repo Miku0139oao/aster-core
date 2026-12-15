@@ -219,6 +219,9 @@ func New(options LC.Tun, tunnel C.Tunnel, additions ...inbound.Addition) (l *Lis
 		if disabled, parseErr := strconv.ParseBool(os.Getenv("DISABLE_NFTABLES")); parseErr == nil && disabled {
 			return nil, E.New("kernel-direct requires nftables")
 		}
+		if err := kernelDirectBackendError(runtime.GOOS, options, kerneldirect.NFTablesAvailable); err != nil {
+			return nil, err
+		}
 		maxEntries, normalizeErr := kerneldirect.NormalizeMaxEntries(options.KernelDirectMaxEntries)
 		if normalizeErr != nil {
 			return nil, normalizeErr

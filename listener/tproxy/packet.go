@@ -6,6 +6,7 @@ import (
 	"net/netip"
 
 	"github.com/Miku0139oao/aster-core/adapter/inbound"
+	PK "github.com/Miku0139oao/aster-core/common/net/packet"
 	"github.com/Miku0139oao/aster-core/common/pool"
 	C "github.com/Miku0139oao/aster-core/constant"
 	"github.com/Miku0139oao/aster-core/log"
@@ -68,11 +69,11 @@ func (c *packet) InAddr() net.Addr {
 // lAddr is the ip/port client opened
 func createOrGetLocalConn(flow C.UDPNatKey, rAddr, lAddr netip.AddrPort, tunnel C.Tunnel, additions ...inbound.Addition) (*net.UDPConn, error) {
 	remote := rAddr.String()
-	local := lAddr.String()
 	return tunnel.NatTable().GetOrCreateLocalConn(flow, remote, func() (*net.UDPConn, error) {
 		conn, err := listenLocalConn(rAddr, lAddr, tunnel, additions...)
 		if err != nil {
-			log.Errorln("listenLocalConn failed with error: %s, packet loss (rAddr[%T]=%s lAddr[%T]=%s)", err.Error(), rAddr, remote, lAddr, local)
+			// lAddr formats identically to lAddr.String(); only pay for it on error.
+			log.Errorln("listenLocalConn failed with error: %s, packet loss (rAddr[%T]=%s lAddr[%T]=%s)", err.Error(), rAddr, remote, lAddr, lAddr)
 		}
 		return conn, err
 	})
@@ -100,6 +101,7 @@ func listenLocalConn(rAddr, lAddr netip.AddrPort, tunnel C.Tunnel, additions ...
 			}
 			// since following localPackets are pass through this socket which listen rAddr
 			// I choose current listener as packet's packet conn
+			buf = PK.RightSizeBuf(buf, br)
 			handlePacketConn(lc, tunnel, buf[:br], lAddr, rAddr, additions...)
 		}
 	}()

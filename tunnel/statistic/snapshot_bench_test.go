@@ -64,6 +64,29 @@ func BenchmarkSnapshotEncodeJSON(b *testing.B) {
 	}
 }
 
+var snapshotSink *Snapshot
+
+// BenchmarkSnapshotOnly measures building the snapshot slice without encoding,
+// isolating the pre-sizing of Connections from JSON work.
+func BenchmarkSnapshotOnly(b *testing.B) {
+	for _, n := range []int{1000, 10000} {
+		m := benchManager(n)
+		b.Run(strconv.Itoa(n), func(b *testing.B) {
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				snapshotSink = m.Snapshot()
+			}
+		})
+	}
+}
+
+func TestSnapshotEmptyConnectionsStaysNil(t *testing.T) {
+	if snapshot := (&Manager{}).Snapshot(); snapshot.Connections != nil {
+		t.Fatalf("empty Snapshot Connections = %v, want nil", snapshot.Connections)
+	}
+}
+
 // TestSnapshotJSONShape pins the wire format of a /connections tick. These
 // fields feed the dashboard; the allocation work above must not change a byte.
 func TestSnapshotJSONShape(t *testing.T) {

@@ -8,6 +8,7 @@ import (
 	"github.com/Miku0139oao/aster-core/adapter/inbound"
 	N "github.com/Miku0139oao/aster-core/common/net"
 	"github.com/Miku0139oao/aster-core/common/sockopt"
+	"github.com/Miku0139oao/aster-core/component/auth"
 	C "github.com/Miku0139oao/aster-core/constant"
 	LC "github.com/Miku0139oao/aster-core/listener/config"
 	"github.com/Miku0139oao/aster-core/log"
@@ -40,6 +41,21 @@ func NewUDP(addr string, tunnel C.Tunnel, additions ...inbound.Addition) (*UDPLi
 	return NewUDPWithConfig(defaultConfig(addr), inbound.NewListenConfig(), tunnel, additions...)
 }
 
+// socksUDPRequiresAuthentication reports whether the auth store configured for
+// a SOCKS/mixed UDP relay carries an authenticator.
+func socksUDPRequiresAuthentication(store auth.AuthStore) bool {
+	return store != nil && store.Authenticator() != nil
+}
+
+// NewUDPWithConfig starts a SOCKS5 UDP relay listener.
+//
+// A stateless SOCKS5 UDP datagram cannot be authenticated in place: it has no
+// handshake, and the existing TCP UDP-ASSOCIATE path does not track client
+// associations. To fail closed, when the configured AuthStore has an
+// authenticator every datagram is dropped (the socket is still bound so the
+// TCP and UDP listener lifecycles stay aligned) and a warning is logged.
+// Configure SOCKS/mixed UDP without `users`/global authentication, or use an
+// authenticated UDP transport such as TUN or Sudoku.
 func NewUDPWithConfig(config LC.AuthServer, lc C.InboundListenConfig, tunnel C.Tunnel, additions ...inbound.Addition) (*UDPListener, error) {
 	if len(additions) == 0 {
 		additions = []inbound.Addition{
@@ -56,6 +72,11 @@ func NewUDPWithConfig(config LC.AuthServer, lc C.InboundListenConfig, tunnel C.T
 		log.Warnln("Failed to Reuse UDP Address: %s", err)
 	}
 
+	dropAuthenticatedUDP := socksUDPRequiresAuthentication(config.AuthStore)
+	if dropAuthenticatedUDP {
+		log.Warnln("SOCKS5 UDP[%s] relay disabled: authentication is configured, so unauthenticated SOCKS5 UDP datagrams are dropped", config.Listen)
+	}
+
 	sl := &UDPListener{
 		packetConn: l,
 		addr:       config.Listen,
@@ -70,6 +91,12 @@ func NewUDPWithConfig(config LC.AuthServer, lc C.InboundListenConfig, tunnel C.T
 				}
 				if sl.closed.Load() {
 					break
+				}
+				continue
+			}
+			if dropAuthenticatedUDP {
+				if put != nil {
+					put()
 				}
 				continue
 			}

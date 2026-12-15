@@ -430,6 +430,26 @@ func patchConfigs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// PATCH mutates the same live globals and listeners that a full reload
+	// replaces, so it runs under the executor's configuration lock. Taking the
+	// lock here rather than around ApplyConfig avoids a self-deadlock.
+	if err := executor.PatchConfig(func() error {
+		return applyConfigPatch(general)
+	}); err != nil {
+		var validationErr *tunPatchValidationError
+		if errors.As(err, &validationErr) {
+			render.Status(r, http.StatusBadRequest)
+		} else {
+			render.Status(r, http.StatusInternalServerError)
+		}
+		render.JSON(w, r, newError(err.Error()))
+		return
+	}
+
+	render.NoContent(w, r)
+}
+
+func applyConfigPatch(general *configSchema) error {
 	previousInterface := dialer.DefaultInterface.Load()
 	if general.InterfaceName != nil {
 		dialer.DefaultInterface.Store(*general.InterfaceName)
@@ -455,14 +475,7 @@ func patchConfigs(w http.ResponseWriter, r *http.Request) {
 		if general.InterfaceName != nil {
 			dialer.DefaultInterface.Store(previousInterface)
 		}
-		var validationErr *tunPatchValidationError
-		if errors.As(err, &validationErr) {
-			render.Status(r, http.StatusBadRequest)
-		} else {
-			render.Status(r, http.StatusInternalServerError)
-		}
-		render.JSON(w, r, newError(err.Error()))
-		return
+		return err
 	}
 
 	if general.AllowLan != nil {
@@ -502,7 +515,7 @@ func patchConfigs(w http.ResponseWriter, r *http.Request) {
 	listener.ReCreateMixed(pointerOrDefault(general.MixedPort, ports.MixedPort), tunnel.Tunnel)
 	listener.ReCreateShadowSocks(pointerOrDefault(general.ShadowSocksConfig, ports.ShadowSocksConfig), tunnel.Tunnel)
 	listener.ReCreateVmess(pointerOrDefault(general.VmessConfig, ports.VmessConfig), tunnel.Tunnel)
-	listener.ReCreateTuic(pointerOrDefaultTuicServer(general.TuicServer, listener.LastTuicConf), tunnel.Tunnel)
+	listener.ReCreateTuic(pointerOrDefaultTuicServer(general.TuicServer, listener.GetLastTuicConf()), tunnel.Tunnel)
 
 	if general.Mode != nil {
 		tunnel.SetMode(*general.Mode)
@@ -517,10 +530,9 @@ func patchConfigs(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if general.IPv6 != nil {
-		resolver.DisableIPv6 = !*general.IPv6
+		resolver.SetDisableIPv6(!*general.IPv6)
 	}
-
-	render.NoContent(w, r)
+	return nil
 }
 
 func updateConfigs(w http.ResponseWriter, r *http.Request) {
@@ -535,16 +547,10 @@ func updateConfigs(w http.ResponseWriter, r *http.Request) {
 	}
 
 	force := r.URL.Query().Get("force") == "true"
-	var cfg *config.Config
 	var err error
 
 	if req.Payload != "" {
-		cfg, err = executor.ParseWithBytes([]byte(req.Payload))
-		if err != nil {
-			render.Status(r, http.StatusBadRequest)
-			render.JSON(w, r, newError(err.Error()))
-			return
-		}
+		err = executor.ApplyFromBytes([]byte(req.Payload), force)
 	} else {
 		if req.Path == "" { // default path unneeded any safe check
 			req.Path = C.Path.Config()
@@ -562,15 +568,16 @@ func updateConfigs(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
-		cfg, err = executor.ParseWithPath(req.Path)
-		if err != nil {
+		err = executor.ApplyFromPath(req.Path, force)
+	}
+
+	if err != nil {
+		var parseErr *executor.ParseError
+		if errors.As(err, &parseErr) {
 			render.Status(r, http.StatusBadRequest)
 			render.JSON(w, r, newError(err.Error()))
 			return
 		}
-	}
-
-	if err := executor.ApplyConfig(cfg, force); err != nil {
 		log.Errorln("Apply configuration failed: %v", err)
 		render.Status(r, http.StatusInternalServerError)
 		render.JSON(w, r, newError(err.Error()))

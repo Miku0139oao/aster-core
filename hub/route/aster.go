@@ -211,7 +211,7 @@ func listAsterUsers(writer http.ResponseWriter, request *http.Request) {
 		views = append(views, makeAsterUserView(record.User, record.Revision, connections[statistic.Principal{Inbound: record.User.Inbound, UserID: record.User.ID}], false))
 		views[len(views)-1].AppliedRevision = record.AppliedRevision
 	}
-	render.JSON(writer, request, render.M{"users": views, "inbounds": makeAsterInboundSummaries(snapshot.Listeners)})
+	render.JSON(writer, request, render.M{"users": views, "inbounds": makeAsterSummaryInbounds(snapshot.Listeners)})
 }
 
 func getAsterUser(writer http.ResponseWriter, request *http.Request) {

@@ -18,7 +18,10 @@ import (
 
 var Default = NewManager()
 
-var ErrRevisionConflict = errors.New("traffic-control revision conflict")
+var (
+	ErrRevisionConflict = errors.New("traffic-control revision conflict")
+	ErrPolicyNotFound   = errors.New("traffic-control policy not found")
+)
 
 type Direction string
 
@@ -216,9 +219,23 @@ func limitStagedReports(reports map[string]*reportSeries) {
 	}
 }
 
-func cleanupStagedOrphans(states map[string]*policyState, retention time.Duration, now int64) {
+// configuredPolicyIDs returns the policy IDs the active configuration owns.
+// Orphan cleanup must skip them: a configured-but-idle policy keeps its
+// counters, generation and rolling quota buckets regardless of LastSeen.
+func configuredPolicyIDs(policies []*runtimePolicy) map[string]struct{} {
+	ids := make(map[string]struct{}, len(policies))
+	for _, policy := range policies {
+		ids[policy.spec.ID] = struct{}{}
+	}
+	return ids
+}
+
+func cleanupStagedOrphans(states map[string]*policyState, retention time.Duration, now int64, keep map[string]struct{}) {
 	cutoff := now - int64(retention.Seconds())
 	for id, state := range states {
+		if _, configured := keep[id]; configured {
+			continue
+		}
 		state.mu.Lock()
 		lastSeen := state.LastSeen
 		active := state.Active.Load()
@@ -291,7 +308,7 @@ func (m *Manager) prepareConfiguration(config *Config) (*stagedConfiguration, er
 		stage.touched = append(stage.touched, state)
 		stage.runtime.policies = append(stage.runtime.policies, newRuntimePolicy(spec, state))
 	}
-	cleanupStagedOrphans(stage.states, config.Reports.OrphanRetention, now)
+	cleanupStagedOrphans(stage.states, config.Reports.OrphanRetention, now, configuredPolicyIDs(stage.runtime.policies))
 
 	currentPortal := m.portal.Load()
 	if currentPortal != nil && strings.TrimSpace(currentPortal.requestedListen()) == strings.TrimSpace(config.Portal.Listen) {
@@ -461,6 +478,10 @@ type Session struct {
 	binding atomic.Pointer[sessionBinding]
 	bindMu  sync.Mutex
 	closed  atomic.Bool
+	// countedReportKeys holds the report keys already recounted as a connection
+	// for this session, guarded by bindMu. A config reload rebinds every live
+	// session to a fresh runtime; only keys not seen before are new connections.
+	countedReportKeys map[string]struct{}
 }
 
 func cloneFlow(flow Flow) Flow {
@@ -546,8 +567,30 @@ func (m *Manager) Open(flow Flow) *Session {
 	}
 	session := &Session{manager: m, flow: cloneFlow(flow)}
 	session.binding.Store(binding)
+	session.noteCountedReportKeys(binding.reportKeys)
 	m.recordReportConnections(binding.reportKeys, 1)
 	return session
+}
+
+// noteCountedReportKeys marks keys as counted for this session and returns the
+// ones that were not counted before, in order. Callers serialize access: Open
+// runs before the session is shared and currentBinding holds bindMu.
+func (s *Session) noteCountedReportKeys(keys []string) []string {
+	if len(keys) == 0 {
+		return nil
+	}
+	var added []string
+	for _, key := range keys {
+		if _, ok := s.countedReportKeys[key]; ok {
+			continue
+		}
+		if s.countedReportKeys == nil {
+			s.countedReportKeys = make(map[string]struct{}, len(keys))
+		}
+		s.countedReportKeys[key] = struct{}{}
+		added = append(added, key)
+	}
+	return added
 }
 
 func (s *Session) currentBinding() *sessionBinding {
@@ -571,7 +614,9 @@ func (s *Session) currentBinding() *sessionBinding {
 	next := s.manager.bindSession(runtime, s.flow)
 	s.binding.Store(next)
 	releaseSessionBinding(previous)
-	s.manager.recordReportConnections(next.reportKeys, 1)
+	if added := s.noteCountedReportKeys(next.reportKeys); len(added) > 0 {
+		s.manager.recordReportConnections(added, 1)
+	}
 	return next
 }
 
@@ -870,7 +915,7 @@ func (m *Manager) Reset(policyID string) error {
 		m.dirty.Store(true)
 		return m.Flush()
 	}
-	return errors.New("traffic-control policy not found")
+	return ErrPolicyNotFound
 }
 
 func policyIdentity(policy Policy) string {
@@ -1025,9 +1070,12 @@ func (m *Manager) dropOldestReportSeries() bool {
 	return true
 }
 
-func (m *Manager) cleanupOrphansLocked(retention time.Duration, now int64) {
+func (m *Manager) cleanupOrphansLocked(retention time.Duration, now int64, keep map[string]struct{}) {
 	cutoff := now - int64(retention.Seconds())
 	for id, state := range m.states {
+		if _, configured := keep[id]; configured {
+			continue
+		}
 		state.mu.Lock()
 		lastSeen := state.LastSeen
 		active := state.Active.Load()
@@ -1194,7 +1242,7 @@ func (m *Manager) rollupAndPruneLocked(now time.Time) error {
 		return nil
 	}
 	reports := runtime.config.Reports
-	m.cleanupOrphansLocked(reports.OrphanRetention, now.Unix())
+	m.cleanupOrphansLocked(reports.OrphanRetention, now.Unix(), configuredPolicyIDs(runtime.policies))
 	m.reportsMu.Lock()
 	defer m.reportsMu.Unlock()
 	for key, series := range m.reports {

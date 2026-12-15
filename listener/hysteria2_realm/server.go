@@ -97,6 +97,9 @@ func New(config LC.Hysteria2RealmServer, lc C.InboundListenConfig, tunnel C.Tunn
 		}
 		tlsConfig.ClientCAs = pool
 	}
+	if len(config.ALPN) > 0 {
+		tlsConfig.NextProtos = append([]string(nil), config.ALPN...)
+	}
 
 	sl = &Listener{config: config, server: s}
 	created := sl

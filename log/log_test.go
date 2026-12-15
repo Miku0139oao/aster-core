@@ -31,6 +31,70 @@ func TestEnabled(t *testing.T) {
 	}
 }
 
+func TestInfolnDoesNotBlockWithSlowSubscriber(t *testing.T) {
+	oldLevel := Level()
+	SetLevel(INFO)
+	oldOut := logrus.StandardLogger().Out
+	logrus.SetOutput(io.Discard)
+
+	sub := Subscribe()
+	unsubscribe := func() {
+		done := make(chan struct{})
+		go func() {
+			UnSubscribe(sub)
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Error("UnSubscribe did not return with a full subscriber buffer")
+		}
+	}
+	t.Cleanup(func() {
+		unsubscribe()
+		SetLevel(oldLevel)
+		logrus.SetOutput(oldOut)
+	})
+
+	const (
+		events                = 1000
+		subscriberBufferLimit = 200 // common/observable subscriber buffer capacity
+		timeout               = 5 * time.Second
+	)
+	before := Dropped()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < events; i++ {
+			Infoln("slow subscriber event %d", i)
+		}
+	}()
+	select {
+	case <-done:
+	case <-time.After(timeout):
+		t.Fatal("Infoln blocked with a slow subscriber")
+	}
+	wantDrops := uint64(events - subscriberBufferLimit)
+	require.Eventually(t, func() bool {
+		return Dropped()-before == wantDrops
+	}, timeout, time.Millisecond, "dropped count did not converge")
+	if got := Dropped() - before; got != wantDrops {
+		t.Fatalf("Dropped() delta = %d, want %d", got, wantDrops)
+	}
+	unsubscribe()
+
+	fresh := Subscribe()
+	t.Cleanup(func() { UnSubscribe(fresh) })
+	Infoln("fresh event %d", 42)
+	select {
+	case event := <-fresh:
+		require.Equal(t, INFO, event.LogLevel)
+		require.Equal(t, "fresh event 42", event.Payload)
+	case <-time.After(timeout):
+		t.Fatal("timed out waiting for event on fresh subscriber")
+	}
+}
+
 func BenchmarkDisabledDebugLog(b *testing.B) {
 	oldLevel := Level()
 	SetLevel(INFO)

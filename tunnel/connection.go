@@ -176,7 +176,7 @@ var udpDeadlineEpoch = time.Now()
 
 func (s *packetSender) RefreshReadDeadline(pc C.PacketConn) {
 	now := time.Now()
-	elapsed := time.Since(udpDeadlineEpoch).Nanoseconds()
+	elapsed := now.Sub(udpDeadlineEpoch).Nanoseconds()
 	nextRefresh := s.nextDeadlineRefresh.Load()
 	if elapsed < nextRefresh || !s.nextDeadlineRefresh.CompareAndSwap(nextRefresh, elapsed+udpDeadlineRefreshInterval.Nanoseconds()) {
 		return

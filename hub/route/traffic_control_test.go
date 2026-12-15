@@ -118,41 +118,54 @@ func TestKernelDirectStatusUsesNftFallbackWithoutActiveFastPath(t *testing.T) {
 	controller := kerneldirect.Register(func(string, netip.Addr) bool { return true }, func(kerneldirect.DecisionSets) {}, kerneldirect.ControllerOptions{MaxEntries: 123})
 	t.Cleanup(func() { require.NoError(t, controller.Close()) })
 
-	handler := router(false, "", "", Cors{}, asterRoutePolicy{})
-	request := httptest.NewRequest("GET", "http://controller/api/aster/kernel-direct/status", nil)
-	response := httptest.NewRecorder()
-	handler.ServeHTTP(response, request)
-	require.Equal(t, 200, response.Code)
+	originalProbe := kernelDirectNFTablesAvailable
+	t.Cleanup(func() { kernelDirectNFTablesAvailable = originalProbe })
 
-	var status kernelDirectStatusResponse
-	require.NoError(t, json.NewDecoder(response.Body).Decode(&status))
-	require.Equal(t, "nftables", status.Backend)
-	require.NotNil(t, status.FastPaths, "fast_paths must be a JSON array")
-	require.Empty(t, status.FastPaths)
-	require.NotNil(t, status.LearnedSets, "learned_sets must be a JSON array")
-	require.Len(t, status.LearnedSets, 1)
+	for _, tc := range []struct {
+		name    string
+		probe   bool
+		backend string
+	}{
+		{name: "nftables available", probe: true, backend: "nftables"},
+		{name: "nftables unavailable", probe: false, backend: "unavailable"},
+	} {
+		kernelDirectNFTablesAvailable = func() bool { return tc.probe }
+		handler := router(false, "", "", Cors{}, asterRoutePolicy{})
+		request := httptest.NewRequest("GET", "http://controller/api/aster/kernel-direct/status", nil)
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, request)
+		require.Equal(t, 200, response.Code, tc.name)
 
-	learned := status.LearnedSets[0]
-	require.NotNil(t, learned.MaxEntries, "learned_sets item is missing max_entries")
-	require.NotNil(t, learned.MaxRecords, "learned_sets item is missing max_records; update component/kerneldirect/controller.go")
-	require.NotNil(t, learned.LearnedAddresses, "learned_sets item is missing learned_addresses")
-	require.NotNil(t, learned.DirectAddresses, "learned_sets item is missing direct_addresses")
-	require.NotNil(t, learned.ProxyAddresses, "learned_sets item is missing proxy_addresses")
-	require.NotNil(t, learned.LearnedDomains, "learned_sets item is missing learned_domains")
-	require.NotNil(t, learned.Evictions, "learned_sets item is missing evictions")
-	require.Equal(t, uint32(123), *learned.MaxEntries)
-	require.Equal(t, uint64(492), *learned.MaxRecords)
-	require.Zero(t, *learned.LearnedAddresses)
-	require.Zero(t, *learned.DirectAddresses)
-	require.Zero(t, *learned.ProxyAddresses)
-	require.Zero(t, *learned.LearnedDomains)
-	require.Zero(t, *learned.Evictions)
+		var status kernelDirectStatusResponse
+		require.NoError(t, json.NewDecoder(response.Body).Decode(&status), tc.name)
+		require.Equal(t, tc.backend, status.Backend, tc.name)
+		require.NotNil(t, status.FastPaths, "fast_paths must be a JSON array")
+		require.Empty(t, status.FastPaths)
+		require.NotNil(t, status.LearnedSets, "learned_sets must be a JSON array")
+		require.Len(t, status.LearnedSets, 1)
 
-	require.NotNil(t, status.Process.PID, "process.pid must be present")
-	require.Positive(t, *status.Process.PID)
-	require.NotNil(t, status.Aster, "aster_traffic must be an object")
-	require.NotNil(t, status.Proxy, "proxy_traffic must be an object")
-	require.Equal(t, status.Aster, status.Proxy, "aster_traffic and proxy_traffic must be identical")
+		learned := status.LearnedSets[0]
+		require.NotNil(t, learned.MaxEntries, "learned_sets item is missing max_entries")
+		require.NotNil(t, learned.MaxRecords, "learned_sets item is missing max_records; update component/kerneldirect/controller.go")
+		require.NotNil(t, learned.LearnedAddresses, "learned_sets item is missing learned_addresses")
+		require.NotNil(t, learned.DirectAddresses, "learned_sets item is missing direct_addresses")
+		require.NotNil(t, learned.ProxyAddresses, "learned_sets item is missing proxy_addresses")
+		require.NotNil(t, learned.LearnedDomains, "learned_sets item is missing learned_domains")
+		require.NotNil(t, learned.Evictions, "learned_sets item is missing evictions")
+		require.Equal(t, uint32(123), *learned.MaxEntries)
+		require.Equal(t, uint64(492), *learned.MaxRecords)
+		require.Zero(t, *learned.LearnedAddresses)
+		require.Zero(t, *learned.DirectAddresses)
+		require.Zero(t, *learned.ProxyAddresses)
+		require.Zero(t, *learned.LearnedDomains)
+		require.Zero(t, *learned.Evictions)
+
+		require.NotNil(t, status.Process.PID, "process.pid must be present")
+		require.Positive(t, *status.Process.PID)
+		require.NotNil(t, status.Aster, "aster_traffic must be an object")
+		require.NotNil(t, status.Proxy, "proxy_traffic must be an object")
+		require.Equal(t, status.Aster, status.Proxy, "aster_traffic and proxy_traffic must be identical")
+	}
 }
 
 func TestTrafficControlKernelDirectPatchMaxEntriesContract(t *testing.T) {

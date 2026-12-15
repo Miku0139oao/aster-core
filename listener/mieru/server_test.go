@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Miku0139oao/aster-core/adapter/inbound"
 	C "github.com/Miku0139oao/aster-core/constant"
 
 	mieruconstant "github.com/enfein/mieru/v3/apis/constant"
@@ -184,4 +185,120 @@ func readFullDeadline(conn net.Conn, buf []byte, timeout time.Duration) error {
 	_ = conn.SetReadDeadline(time.Now().Add(timeout))
 	_, err := io.ReadFull(conn, buf)
 	return err
+}
+
+type associateRead struct {
+	data  []byte
+	err   error
+	onPut func()
+}
+
+// fakeAssociateConn is an EnhancePacketConn that yields a scripted sequence of
+// UDP datagrams and counts how many read buffers are released through put.
+type fakeAssociateConn struct {
+	reads []associateRead
+
+	mu     sync.Mutex
+	puts   int
+	closed bool
+}
+
+var _ net.PacketConn = (*fakeAssociateConn)(nil)
+
+func (c *fakeAssociateConn) WaitReadFrom() ([]byte, func(), net.Addr, error) {
+	c.mu.Lock()
+	if len(c.reads) == 0 {
+		c.mu.Unlock()
+		return nil, nil, nil, io.EOF
+	}
+	next := c.reads[0]
+	c.reads = c.reads[1:]
+	c.mu.Unlock()
+	if next.err != nil {
+		return nil, nil, nil, next.err
+	}
+	put := func() {
+		c.mu.Lock()
+		c.puts++
+		c.mu.Unlock()
+		if next.onPut != nil {
+			next.onPut()
+		}
+	}
+	return next.data, put, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 12345}, nil
+}
+
+func (c *fakeAssociateConn) ReadFrom([]byte) (int, net.Addr, error) { return 0, nil, io.EOF }
+func (c *fakeAssociateConn) WriteTo(b []byte, _ net.Addr) (int, error) {
+	return len(b), nil
+}
+
+func (c *fakeAssociateConn) Close() error {
+	c.mu.Lock()
+	c.closed = true
+	c.mu.Unlock()
+	return nil
+}
+func (c *fakeAssociateConn) LocalAddr() net.Addr              { return &net.UDPAddr{} }
+func (c *fakeAssociateConn) SetDeadline(time.Time) error      { return nil }
+func (c *fakeAssociateConn) SetReadDeadline(time.Time) error  { return nil }
+func (c *fakeAssociateConn) SetWriteDeadline(time.Time) error { return nil }
+
+func (c *fakeAssociateConn) putCount() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.puts
+}
+
+func (c *fakeAssociateConn) isClosed() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.closed
+}
+
+func TestHandleUDPAssociateDropsMalformedPacketAndReleasesBuffer(t *testing.T) {
+	malformedReleased := make(chan struct{})
+	fake := &fakeAssociateConn{reads: []associateRead{
+		// Truncated IPv4 address: socks5.DecodeUDPPacket must reject it.
+		{data: []byte{0, 0, 0, 1, 2}, onPut: func() { close(malformedReleased) }},
+		{data: bytes.Join([][]byte{
+			{0, 0, 0, 1, 1, 2, 3, 4, 0, 53},
+			[]byte("payload"),
+		}, nil)},
+		{err: io.EOF},
+	}}
+	tunnel := newRecordingTunnel()
+
+	done := make(chan struct{})
+	go func() {
+		handleUDPAssociate(fake, tunnel, inbound.WithInUser("alice"))
+		close(done)
+	}()
+
+	select {
+	case metadata := <-tunnel.udpMetadata:
+		if metadata.InUser != "alice" {
+			t.Fatalf("metadata.InUser = %q, want %q", metadata.InUser, "alice")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("malformed UDP datagram ended the session; following datagram never reached the tunnel")
+	}
+
+	select {
+	case <-malformedReleased:
+	default:
+		t.Fatal("malformed UDP datagram buffer was not released")
+	}
+
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("handleUDPAssociate did not return after EOF")
+	}
+	if got := fake.putCount(); got != 2 {
+		t.Fatalf("put calls = %d, want 2 (malformed + dropped valid datagram)", got)
+	}
+	if !fake.isClosed() {
+		t.Fatal("UDP endpoint was not closed on session exit")
+	}
 }

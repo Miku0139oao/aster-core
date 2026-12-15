@@ -130,6 +130,13 @@ func (n *Node[T]) Data() T {
 	return n.data
 }
 
+// DataPtr returns a pointer to the node's stored value without copying it.
+// The returned pointer aliases the node's storage and must be treated as
+// immutable by callers.
+func (n *Node[T]) DataPtr() *T {
+	return &n.data
+}
+
 func newNode[T any]() *Node[T] {
 	return &Node[T]{}
 }

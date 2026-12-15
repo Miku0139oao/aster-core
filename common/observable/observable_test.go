@@ -8,6 +8,7 @@ import (
 	"github.com/Miku0139oao/aster-core/common/atomic"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func iterator[T any](item []T) chan T {
@@ -120,6 +121,269 @@ func TestObservable_SubscribeGoroutineLeak(t *testing.T) {
 
 	_, more := <-list[0]
 	assert.False(t, more)
+}
+
+const (
+	observableTestTimeout = 5 * time.Second
+	observablePollTick    = time.Millisecond
+)
+
+func waitSignal(t *testing.T, ch <-chan struct{}, what string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(observableTestTimeout):
+		t.Fatalf("timed out waiting for %s", what)
+	}
+}
+
+func subscriberBufferCap() int {
+	return cap(newSubscriber[int]().Out())
+}
+
+func TestSubscriberEmitNonBlocking(t *testing.T) {
+	sub := newSubscriber[int]()
+	bufCap := cap(sub.Out())
+	for i := 0; i < bufCap; i++ {
+		sub.Emit(i)
+	}
+	if got := sub.Dropped(); got != 0 {
+		t.Fatalf("Dropped() before overflow = %d, want 0", got)
+	}
+	const overflow = 5
+	for i := 0; i < overflow; i++ {
+		sub.Emit(bufCap + i)
+	}
+	if got := sub.Dropped(); got != overflow {
+		t.Fatalf("Dropped() after overflow = %d, want %d", got, overflow)
+	}
+	if got := len(sub.Out()); got != bufCap {
+		t.Fatalf("buffered items = %d, want %d", got, bufCap)
+	}
+	ch := sub.Out()
+	for i := 0; i < bufCap; i++ {
+		if got := <-ch; got != i {
+			t.Fatalf("buffered item %d = %d, want %d", i, got, i)
+		}
+	}
+	sub.Emit(42)
+	if got := <-ch; got != 42 {
+		t.Fatalf("item after drain = %d, want 42", got)
+	}
+	if got := sub.Dropped(); got != overflow {
+		t.Fatalf("Dropped() after drain = %d, want %d", got, overflow)
+	}
+	sub.Close()
+	if _, ok := <-ch; ok {
+		t.Fatal("channel still open after Close")
+	}
+}
+
+func TestObservable_SlowSubscriberDoesNotBlock(t *testing.T) {
+	const items = 1000
+	iter := make(chan int)
+	src := NewObservable[int](iter)
+	sub, err := src.Subscribe()
+	require.NoError(t, err)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < items; i++ {
+			iter <- i
+		}
+	}()
+	waitSignal(t, done, "producer with a non-reading subscriber")
+
+	bufCap := subscriberBufferCap()
+	require.Eventually(t, func() bool {
+		return src.Dropped() == uint64(items-bufCap)
+	}, observableTestTimeout, observablePollTick, "dropped count did not converge")
+	if got, want := src.Dropped(), uint64(items-bufCap); got != want {
+		t.Fatalf("Dropped() = %d, want %d", got, want)
+	}
+	if !src.HasSubscribers() {
+		t.Fatal("HasSubscribers() = false, want true")
+	}
+	if got := len(sub); got != bufCap {
+		t.Fatalf("slow subscriber buffered %d items, want %d", got, bufCap)
+	}
+
+	close(iter)
+	waitSignal(t, src.stopCh, "observable stop")
+	if got, want := src.Dropped(), uint64(items-bufCap); got != want {
+		t.Fatalf("Dropped() after stop = %d, want %d", got, want)
+	}
+}
+
+func TestObservable_UnSubscribeWhileBufferFull(t *testing.T) {
+	iter := make(chan int)
+	src := NewObservable[int](iter)
+	sub, err := src.Subscribe()
+	require.NoError(t, err)
+	bufCap := subscriberBufferCap()
+
+	for i := 0; i < bufCap; i++ {
+		iter <- i
+	}
+	require.Eventually(t, func() bool {
+		return len(sub) == bufCap
+	}, observableTestTimeout, observablePollTick, "subscriber buffer did not fill")
+
+	// An emit into a full buffer must be counted as a drop, not block.
+	iter <- bufCap
+	require.Eventually(t, func() bool {
+		return src.Dropped() == 1
+	}, observableTestTimeout, observablePollTick, "drop was not counted")
+
+	unsubDone := make(chan struct{})
+	go func() {
+		src.UnSubscribe(sub)
+		close(unsubDone)
+	}()
+	waitSignal(t, unsubDone, "UnSubscribe with a full subscriber buffer")
+
+	// Emits after UnSubscribe must not be counted against the removed subscriber.
+	for i := 0; i < 10; i++ {
+		iter <- 1000 + i
+	}
+	close(iter)
+	waitSignal(t, src.stopCh, "observable stop")
+
+	if got := src.Dropped(); got != 1 {
+		t.Fatalf("Dropped() after UnSubscribe = %d, want 1", got)
+	}
+	if src.HasSubscribers() {
+		t.Fatal("HasSubscribers() = true after UnSubscribe")
+	}
+	for i := 0; i < bufCap; i++ {
+		if got, ok := <-sub; !ok || got != i {
+			t.Fatalf("queued item %d = (%d,%t), want (%d,true)", i, got, ok, i)
+		}
+	}
+	if _, ok := <-sub; ok {
+		t.Fatal("subscription channel still open after source close")
+	}
+}
+
+func TestObservable_MultiSubscriberSlowFast(t *testing.T) {
+	const items = 1000
+	iter := make(chan int)
+	src := NewObservable[int](iter)
+	slow, err := src.Subscribe()
+	require.NoError(t, err)
+	fast, err := src.Subscribe()
+	require.NoError(t, err)
+
+	// Ack every item the fast subscriber reads before the producer sends the
+	// next one, so the fast buffer never holds more than one item and cannot
+	// overflow regardless of scheduling.
+	ack := make(chan int)
+	fastGot := make([]int, 0, items)
+	fastDone := make(chan struct{})
+	go func() {
+		defer close(fastDone)
+		for v := range fast {
+			fastGot = append(fastGot, v)
+			ack <- v
+		}
+	}()
+
+	produceDone := make(chan struct{})
+	go func() {
+		defer close(produceDone)
+		for i := 0; i < items; i++ {
+			iter <- i
+			<-ack
+		}
+	}()
+	waitSignal(t, produceDone, "producer with slow and fast subscribers")
+	close(iter)
+	waitSignal(t, src.stopCh, "observable stop")
+	waitSignal(t, fastDone, "fast subscriber drain")
+
+	if len(fastGot) != items {
+		t.Fatalf("fast subscriber received %d items, want %d", len(fastGot), items)
+	}
+	for i, v := range fastGot {
+		if v != i {
+			t.Fatalf("fast subscriber item %d = %d, want %d", i, v, i)
+		}
+	}
+	bufCap := subscriberBufferCap()
+	if got, want := src.Dropped(), uint64(items-bufCap); got != want {
+		t.Fatalf("Dropped() = %d, want %d", got, want)
+	}
+	if got := len(slow); got != bufCap {
+		t.Fatalf("slow subscriber buffered %d items, want %d", got, bufCap)
+	}
+}
+
+func TestObservable_CloseWithFullSubscriber(t *testing.T) {
+	iter := make(chan int)
+	src := NewObservable[int](iter)
+	sub, err := src.Subscribe()
+	require.NoError(t, err)
+	bufCap := subscriberBufferCap()
+
+	for i := 0; i < bufCap; i++ {
+		iter <- i
+	}
+	require.Eventually(t, func() bool {
+		return len(sub) == bufCap
+	}, observableTestTimeout, observablePollTick, "subscriber buffer did not fill")
+
+	close(iter)
+	waitSignal(t, src.stopCh, "observable stop")
+
+	if src.HasSubscribers() {
+		t.Fatal("HasSubscribers() = true after source close")
+	}
+	if got := src.Dropped(); got != 0 {
+		t.Fatalf("Dropped() = %d, want 0", got)
+	}
+	for i := 0; i < bufCap; i++ {
+		select {
+		case got, ok := <-sub:
+			if !ok || got != i {
+				t.Fatalf("queued item %d = (%d,%t), want (%d,true)", i, got, ok, i)
+			}
+		case <-time.After(observableTestTimeout):
+			t.Fatalf("timed out reading queued item %d", i)
+		}
+	}
+	if _, ok := <-sub; ok {
+		t.Fatal("subscription channel still open after close")
+	}
+}
+
+func TestObservable_DroppedCounterSurvivesUnsubscribe(t *testing.T) {
+	iter := make(chan int)
+	src := NewObservable[int](iter)
+	sub, err := src.Subscribe()
+	require.NoError(t, err)
+	bufCap := subscriberBufferCap()
+
+	const extra = 50
+	for i := 0; i < bufCap+extra; i++ {
+		iter <- i
+	}
+	require.Eventually(t, func() bool {
+		return src.Dropped() == extra
+	}, observableTestTimeout, observablePollTick, "drops were not counted")
+	src.UnSubscribe(sub)
+	if got := src.Dropped(); got != extra {
+		t.Fatalf("Dropped() after UnSubscribe = %d, want %d", got, extra)
+	}
+	if src.HasSubscribers() {
+		t.Fatal("HasSubscribers() = true after UnSubscribe")
+	}
+
+	close(iter)
+	waitSignal(t, src.stopCh, "observable stop")
+	if got := src.Dropped(); got != extra {
+		t.Fatalf("Dropped() after source close = %d, want %d", got, extra)
+	}
 }
 
 func Benchmark_Observable_1000(b *testing.B) {

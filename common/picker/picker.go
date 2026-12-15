@@ -45,10 +45,7 @@ func WithTimeout[T any](ctx context.Context, timeout time.Duration) (*Picker[T],
 // then returns the first nil error result (if any) from them.
 func (p *Picker[T]) Wait() T {
 	p.wg.Wait()
-	if p.cancel != nil {
-		p.cancel()
-		p.cancel = nil
-	}
+	p.cancel()
 	return p.result
 }
 
@@ -68,10 +65,7 @@ func (p *Picker[T]) Go(f func() (T, error)) {
 		if ret, err := f(); err == nil {
 			p.once.Do(func() {
 				p.result = ret
-				if p.cancel != nil {
-					p.cancel()
-					p.cancel = nil
-				}
+				p.cancel()
 			})
 		} else {
 			p.errOnce.Do(func() {
@@ -84,9 +78,6 @@ func (p *Picker[T]) Go(f func() (T, error)) {
 // Close cancels the picker context and releases resources associated with it.
 // If Wait has been called, then there is no need to call Close.
 func (p *Picker[T]) Close() error {
-	if p.cancel != nil {
-		p.cancel()
-		p.cancel = nil
-	}
+	p.cancel()
 	return nil
 }

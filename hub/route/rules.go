@@ -3,6 +3,7 @@ package route
 import (
 	"time"
 
+	"github.com/Miku0139oao/aster-core/component/kerneldirect"
 	"github.com/Miku0139oao/aster-core/constant"
 	"github.com/Miku0139oao/aster-core/tunnel"
 
@@ -93,6 +94,9 @@ func disableRules(w http.ResponseWriter, r *http.Request) {
 				ruleWrapper.SetDisabled(disabled)
 			}
 		}
+		// Disabling a rule changes classification; drop DIRECT/PROXY entries
+		// learned under the previous rule set, like UpdateRules does.
+		kerneldirect.Flush()
 	}
 
 	render.NoContent(w, r)

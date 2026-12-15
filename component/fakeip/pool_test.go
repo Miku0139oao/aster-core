@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -375,4 +376,173 @@ func TestPool_FlushMemoryCache(t *testing.T) {
 	assert.Equal(t, bar, baz)
 	assert.NotEqual(t, bar, next)
 	assert.Equal(t, baz, nero)
+}
+
+// openPersistentPoolAt creates a cachefile-backed pool over dbPath and runs the
+// same restore path as New with Persistence enabled.
+func openPersistentPoolAt(t *testing.T, dbPath, prefix string) (*Pool, *cachefile.CacheFile) {
+	t.Helper()
+	ipnet := netip.MustParsePrefix(prefix)
+	db, err := bbolt.Open(dbPath, 0o666, &bbolt.Options{Timeout: time.Second, NoStatistics: true})
+	if err != nil {
+		t.Fatalf("open cache db: %v", err)
+	}
+	cache := &cachefile.CacheFile{DB: db}
+	pool, err := New(Options{IPNet: ipnet, Size: 10})
+	if err != nil {
+		_ = db.Close()
+		t.Fatalf("new pool: %v", err)
+	}
+	pool.store = newCachefileStore(cache, ipnet)
+	pool.restoreState()
+	return pool, cache
+}
+
+func closeCacheDB(t *testing.T, cache *cachefile.CacheFile) {
+	t.Helper()
+	if err := cache.DB.Close(); err != nil {
+		t.Fatalf("close cache db: %v", err)
+	}
+}
+
+func mustLookBack(t *testing.T, pool *Pool, ip netip.Addr) string {
+	t.Helper()
+	host, ok := pool.LookBack(ip)
+	if !ok {
+		t.Fatalf("LookBack(%s) missing", ip)
+	}
+	return host
+}
+
+// TestPool_LookupRejectsOutOfRangeCachedIP covers persistent residue in both
+// store implementations: a cached address outside the allocation window is
+// dropped and reallocated instead of being returned.
+func TestPool_LookupRejectsOutOfRangeCachedIP(t *testing.T) {
+	memPool, err := New(Options{IPNet: netip.MustParsePrefix("198.18.0.0/16"), Size: 10})
+	assert.Nil(t, err)
+	dbPath := filepath.Join(t.TempDir(), "cache.db")
+	filePool, cache := openPersistentPoolAt(t, dbPath, "198.18.0.0/16")
+	t.Cleanup(func() { _ = cache.DB.Close() })
+
+	for name, pool := range map[string]*Pool{"memory": memPool, "cachefile": filePool} {
+		t.Run(name, func(t *testing.T) {
+			stale := netip.MustParseAddr("10.99.0.4")
+			pool.store.PutByHost("stale.example.com", stale)
+			pool.store.PutByIP(stale, "stale.example.com")
+
+			got := pool.Lookup("stale.example.com")
+			assert.True(t, pool.IPNet().Contains(got), "allocation %s escaped %s", got, pool.IPNet())
+			assert.NotEqual(t, stale, got)
+			_, staleExist := pool.LookBack(stale)
+			assert.False(t, staleExist, "stale reverse mapping must be deleted")
+			assert.Equal(t, "stale.example.com", mustLookBack(t, pool, got))
+
+			// The allocation window excludes the broadcast address too.
+			broadcast := pool.Broadcast()
+			pool.store.PutByHost("broadcast.example.com", broadcast)
+			pool.store.PutByIP(broadcast, "broadcast.example.com")
+
+			gotBroadcast := pool.Lookup("broadcast.example.com")
+			assert.True(t, pool.IPNet().Contains(gotBroadcast), "allocation %s escaped %s", gotBroadcast, pool.IPNet())
+			assert.NotEqual(t, broadcast, gotBroadcast)
+			_, broadcastExist := pool.LookBack(broadcast)
+			assert.False(t, broadcastExist, "broadcast reverse mapping must be deleted")
+		})
+	}
+}
+
+// TestPool_CloneChangedRangeWithNilCachefile covers an unopenable cache.db:
+// with store-fake-ip enabled the cachefile store has a nil DB, and a range
+// change must not panic while flushing it.
+func TestPool_CloneChangedRangeWithNilCachefile(t *testing.T) {
+	oldPool, err := New(Options{IPNet: netip.MustParsePrefix("10.99.0.0/24"), Size: 10})
+	assert.Nil(t, err)
+	newPool, err := New(Options{IPNet: netip.MustParsePrefix("198.18.0.0/16"), Size: 10})
+	assert.Nil(t, err)
+
+	oldPool.store = newCachefileStore(&cachefile.CacheFile{}, oldPool.IPNet())
+	newPool.store = newCachefileStore(&cachefile.CacheFile{}, newPool.IPNet())
+
+	assert.NotPanics(t, func() { newPool.restoreState() })
+	assert.NotPanics(t, func() { newPool.CloneFrom(oldPool) })
+
+	ip := newPool.Lookup("new.example.com")
+	assert.True(t, newPool.IPNet().Contains(ip), "allocation %s escaped %s", ip, newPool.IPNet())
+}
+
+// TestPool_PersistentRestoreDropsStaleRange simulates an unclean exit (no
+// StoreState) followed by a restart with a different fake-ip range.
+func TestPool_PersistentRestoreDropsStaleRange(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "cache.db")
+
+	poolA, cacheA := openPersistentPoolAt(t, dbPath, "10.99.0.0/24")
+	oldIP := poolA.Lookup("example.com")
+	assert.True(t, poolA.IPNet().Contains(oldIP))
+	// No StoreState: simulate an unclean shutdown.
+	closeCacheDB(t, cacheA)
+
+	poolB, cacheB := openPersistentPoolAt(t, dbPath, "198.18.0.0/16")
+	newIP := poolB.Lookup("example.com")
+	assert.True(t, poolB.IPNet().Contains(newIP), "allocation %s escaped %s", newIP, poolB.IPNet())
+	assert.NotEqual(t, oldIP, newIP)
+	_, oldExist := poolB.LookBack(oldIP)
+	assert.False(t, oldExist, "stale binding from the old range survived restore")
+	assert.Equal(t, "example.com", mustLookBack(t, poolB, newIP))
+	poolB.StoreState()
+	closeCacheDB(t, cacheB)
+
+	poolC, cacheC := openPersistentPoolAt(t, dbPath, "198.18.0.0/16")
+	defer closeCacheDB(t, cacheC)
+	assert.Equal(t, newIP, poolC.Lookup("example.com"))
+	assert.Equal(t, "example.com", mustLookBack(t, poolC, newIP))
+}
+
+// TestPool_PersistentRestoreNarrowedRangeKeepsInRangeEntries covers a clean
+// restart with a narrowed prefix: out-of-window pairs are purged, in-window
+// entries and the offset/cycle sentinel keys are preserved.
+func TestPool_PersistentRestoreNarrowedRangeKeepsInRangeEntries(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "cache.db")
+
+	poolOld, cacheOld := openPersistentPoolAt(t, dbPath, "10.99.0.0/16")
+	inIP := netip.MustParseAddr("10.99.0.4")
+	outIP := netip.MustParseAddr("10.99.1.4")
+	gatewayIP := netip.MustParseAddr("10.99.0.1")
+	poolOld.store.PutByHost("in.example.com", inIP)
+	poolOld.store.PutByIP(inIP, "in.example.com")
+	poolOld.store.PutByHost("out.example.com", outIP)
+	poolOld.store.PutByIP(outIP, "out.example.com")
+	poolOld.store.PutByHost("gateway.example.com", gatewayIP)
+	poolOld.store.PutByIP(gatewayIP, "gateway.example.com")
+
+	// Persist allocation state (offset and cycle) inside the narrowed prefix.
+	poolOld.offset = netip.MustParseAddr("10.99.0.5")
+	poolOld.cycle = true
+	poolOld.StoreState()
+	closeCacheDB(t, cacheOld)
+
+	poolNew, cacheNew := openPersistentPoolAt(t, dbPath, "10.99.0.0/24")
+	defer closeCacheDB(t, cacheNew)
+
+	assert.Equal(t, "in.example.com", mustLookBack(t, poolNew, inIP))
+	_, outExist := poolNew.LookBack(outIP)
+	assert.False(t, outExist, "out-of-prefix entry must be purged")
+	_, gatewayExist := poolNew.LookBack(gatewayIP)
+	assert.False(t, gatewayExist, "entry outside the allocation window must be purged")
+
+	store := poolNew.store.(*cachefileStore)
+	offset, exist := store.GetByHost(offsetKey)
+	assert.True(t, exist)
+	assert.Equal(t, netip.MustParseAddr("10.99.0.5"), offset)
+	cycle, exist := store.GetByHost(cycleKey)
+	assert.True(t, exist)
+	assert.Equal(t, netip.MustParseAddr("10.99.0.5"), cycle)
+	assert.Equal(t, netip.MustParseAddr("10.99.0.5"), poolNew.offset)
+	assert.True(t, poolNew.cycle)
+
+	// The restored state must be respected: the next allocation continues after
+	// the persisted offset and the kept in-range entry stays resolvable.
+	next := poolNew.Lookup("next.example.com")
+	assert.Equal(t, netip.MustParseAddr("10.99.0.6"), next)
+	assert.Equal(t, inIP, poolNew.Lookup("in.example.com"))
+	assert.Equal(t, "in.example.com", mustLookBack(t, poolNew, inIP))
 }

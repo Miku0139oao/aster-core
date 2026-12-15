@@ -1,6 +1,7 @@
 package nat
 
 import (
+	"fmt"
 	"net"
 	"net/netip"
 	"strconv"
@@ -133,6 +134,39 @@ func BenchmarkTableExistingFlowK(b *testing.B) {
 				// alias the low bits that select a slot.
 				keys[i] = C.UDPNatKey{AddrPort: netip.AddrPortFrom(
 					netip.AddrFrom4([4]byte{192, 0, 2, 1}), uint16(32768+(i*7919)%28232))}
+				if _, loaded, admitted := table.GetOrCreate(keys[i], maker); loaded || !admitted {
+					b.Fatal("failed to create NAT flow")
+				}
+			}
+			for i := range keys {
+				if _, loaded, admitted := table.GetOrCreate(keys[i], maker); !loaded || !admitted {
+					b.Fatal("failed to prime NAT last-hit cache")
+				}
+			}
+
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				got, loaded, admitted := table.GetOrCreate(keys[i%flows], maker)
+				if !loaded || !admitted || got != sender {
+					b.Fatal("existing NAT flow was not found")
+				}
+			}
+		})
+	}
+}
+
+// BenchmarkTableExistingFlowRawK mirrors BenchmarkTableExistingFlowK for
+// inbounds whose NAT keys carry a raw custom address instead of an AddrPort.
+func BenchmarkTableExistingFlowRawK(b *testing.B) {
+	for _, flows := range []int{32, 256, 1024} {
+		b.Run(strconv.Itoa(flows), func(b *testing.B) {
+			table := New()
+			sender := &benchmarkPacketSender{}
+			maker := func() C.PacketSender { return sender }
+			keys := make([]C.UDPNatKey, flows)
+			for i := range keys {
+				keys[i] = C.UDPNatKey{Raw: fmt.Sprintf("00000000-0000-4000-8000-%012d", i)}
 				if _, loaded, admitted := table.GetOrCreate(keys[i], maker); loaded || !admitted {
 					b.Fatal("failed to create NAT flow")
 				}

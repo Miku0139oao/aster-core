@@ -24,6 +24,12 @@ type DomainTrie[T any] struct {
 }
 
 func ValidAndSplitDomain(domain string) ([]string, bool) {
+	return splitDomainTo(domain, make([]string, 0, strings.Count(domain, domainStep)+1))
+}
+
+// splitDomainTo validates domain like ValidAndSplitDomain and appends its
+// labels to dst, so hot paths can supply stack-backed storage.
+func splitDomainTo(domain string, dst []string) ([]string, bool) {
 	if domain != "" && domain[len(domain)-1] == '.' {
 		return nil, false
 	}
@@ -36,7 +42,15 @@ func ValidAndSplitDomain(domain string) ([]string, bool) {
 		}
 	}
 	domain = strings.ToLower(domain)
-	parts := strings.Split(domain, domainStep)
+	start := 0
+	for i := 0; i < len(domain); i++ {
+		if domain[i] == '.' {
+			dst = append(dst, domain[start:i])
+			start = i + 1
+		}
+	}
+	dst = append(dst, domain[start:])
+	parts := dst
 	if len(parts) == 1 {
 		if parts[0] == "" {
 			return nil, false
@@ -73,7 +87,8 @@ func ValidAndSplitDomain(domain string) ([]string, bool) {
 // 4. .example.com
 // 5. +.example.com
 func (t *DomainTrie[T]) Insert(domain string, data T) error {
-	parts, valid := ValidAndSplitDomain(domain)
+	var stack [8]string
+	parts, valid := splitDomainTo(domain, stack[:0])
 	if !valid {
 		return ErrInvalidDomain
 	}
@@ -106,7 +121,8 @@ func (t *DomainTrie[T]) insert(parts []string, data T) {
 // 2. wildcard domain
 // 2. dot wildcard domain
 func (t *DomainTrie[T]) Search(domain string) *Node[T] {
-	parts, valid := ValidAndSplitDomain(domain)
+	var stack [8]string
+	parts, valid := splitDomainTo(domain, stack[:0])
 	if !valid || parts[0] == "" {
 		return nil
 	}

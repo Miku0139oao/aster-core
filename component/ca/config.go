@@ -8,6 +8,7 @@ import (
 	"os"
 	"strconv"
 	"sync"
+	"sync/atomic"
 
 	"github.com/Miku0139oao/aster-core/common/once"
 	"github.com/Miku0139oao/aster-core/ntp"
@@ -16,9 +17,15 @@ import (
 )
 
 var (
-	globalCertPool *x509.CertPool
-	mutex          sync.RWMutex
-	errNotMatch    = errors.New("certificate fingerprints do not match")
+	// globalCertPool is published only after it is fully built, and a published
+	// pool is never mutated again: readers verify against it without holding
+	// mutex, so certificate reloads must build a new pool and swap it in.
+	globalCertPool atomic.Pointer[x509.CertPool]
+	// extraCertPool holds the custom certificates currently applied on top of
+	// the base roots. Guarded by mutex.
+	extraCertPool []string
+	mutex         sync.Mutex
+	errNotMatch   = errors.New("certificate fingerprints do not match")
 )
 
 //go:embed ca-certificates.crt
@@ -29,56 +36,115 @@ var (
 	DisableSystemCa, _ = strconv.ParseBool(os.Getenv("DISABLE_SYSTEM_CA"))
 )
 
-func AddCertificate(certificate string) error {
-	mutex.Lock()
-	defer mutex.Unlock()
+// appendCertificate adds a PEM or DER encoded certificate to pool and reports
+// whether it could be parsed.
+func appendCertificate(pool *x509.CertPool, certificate string) bool {
+	if pool.AppendCertsFromPEM([]byte(certificate)) {
+		return true
+	} else if cert, err := x509.ParseCertificate([]byte(certificate)); err == nil {
+		pool.AddCert(cert)
+		return true
+	}
+	return false
+}
 
+// newBaseCertPool builds a pool with the system and embedded roots only.
+func newBaseCertPool() *x509.CertPool {
+	var pool *x509.CertPool
+	var err error
+	if DisableSystemCa {
+		pool = x509.NewCertPool()
+	} else {
+		pool, err = x509.SystemCertPool()
+		if err != nil {
+			pool = x509.NewCertPool()
+		}
+	}
+	if !DisableEmbedCa {
+		pool.AppendCertsFromPEM(_CaCertificates)
+	}
+	return pool
+}
+
+// buildCertPool builds a fresh pool from the base roots plus the given custom
+// certificates. Callers must publish the result without mutating it later.
+func buildCertPool(certificates []string) *x509.CertPool {
+	pool := newBaseCertPool()
+	for _, certificate := range certificates {
+		appendCertificate(pool, certificate)
+	}
+	return pool
+}
+
+// AddCertificate publishes a new pool that contains the custom certificates
+// added so far plus certificate. The previously published pool is left intact
+// so in-flight verifications can keep using it safely.
+func AddCertificate(certificate string) error {
 	if certificate == "" {
 		return fmt.Errorf("certificate is empty")
 	}
 
-	if globalCertPool == nil {
-		initializeCertPool()
-	}
+	mutex.Lock()
+	defer mutex.Unlock()
 
-	if globalCertPool.AppendCertsFromPEM([]byte(certificate)) {
-		return nil
-	} else if cert, err := x509.ParseCertificate([]byte(certificate)); err == nil {
-		globalCertPool.AddCert(cert)
-		return nil
-	} else {
+	pool := newBaseCertPool()
+	for _, extra := range extraCertPool {
+		appendCertificate(pool, extra)
+	}
+	if !appendCertificate(pool, certificate) {
 		return fmt.Errorf("add certificate failed")
 	}
+	extraCertPool = append(extraCertPool, certificate)
+	globalCertPool.Store(pool)
+	return nil
 }
 
-func initializeCertPool() {
-	var err error
-	if DisableSystemCa {
-		globalCertPool = x509.NewCertPool()
-	} else {
-		globalCertPool, err = x509.SystemCertPool()
-		if err != nil {
-			globalCertPool = x509.NewCertPool()
+// SetTrustCertificates replaces every previously added custom certificate with
+// certificates and publishes a freshly built pool in a single step, so readers
+// never observe a pool that is still being populated.
+func SetTrustCertificates(certificates []string) error {
+	mutex.Lock()
+	defer mutex.Unlock()
+
+	pool := newBaseCertPool()
+	extra := make([]string, 0, len(certificates))
+	for _, certificate := range certificates {
+		if certificate == "" {
+			return fmt.Errorf("certificate is empty")
 		}
+		if !appendCertificate(pool, certificate) {
+			return fmt.Errorf("add certificate failed")
+		}
+		extra = append(extra, certificate)
 	}
-	if !DisableEmbedCa {
-		globalCertPool.AppendCertsFromPEM(_CaCertificates)
-	}
+	extraCertPool = extra
+	globalCertPool.Store(pool)
+	return nil
 }
 
+// ResetCertificate clears every custom certificate and publishes a pool built
+// only from the system and embedded roots.
 func ResetCertificate() {
 	mutex.Lock()
 	defer mutex.Unlock()
-	initializeCertPool()
+	extraCertPool = nil
+	globalCertPool.Store(newBaseCertPool())
 }
 
+// GetCertPool returns the current root certificate pool. The returned pool is
+// never mutated after publication, so callers may use it without locking.
 func GetCertPool() *x509.CertPool {
+	if pool := globalCertPool.Load(); pool != nil {
+		return pool
+	}
 	mutex.Lock()
 	defer mutex.Unlock()
-	if globalCertPool == nil {
-		initializeCertPool()
+	if pool := globalCertPool.Load(); pool != nil {
+		return pool
 	}
-	return globalCertPool
+	pool := buildCertPool(extraCertPool)
+	globalCertPool.Store(pool)
+	return pool
 }
 
 type Option struct {

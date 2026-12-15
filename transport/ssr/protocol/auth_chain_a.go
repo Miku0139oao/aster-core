@@ -143,7 +143,14 @@ func (a *authChainA) Decode(dst, src *bytes.Buffer) error {
 		wantedData := src.Bytes()[pos : pos+dataLength]
 		a.decrypter.XORKeyStream(wantedData, wantedData)
 		if a.recvID == 1 {
-			dst.Write(wantedData[2:])
+			if len(wantedData) < 2 {
+				a.rawTrans = true
+				src.Reset()
+				return errAuthChainLengthError
+			}
+			if len(wantedData) > 2 {
+				dst.Write(wantedData[2:])
+			}
 		} else {
 			dst.Write(wantedData)
 		}
@@ -186,7 +193,11 @@ func (a *authChainA) DecodePacket(b []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	wantedData := b[:len(b)-8-randDataLength]
+	bodyLen := len(b) - 8 - randDataLength
+	if bodyLen < 0 {
+		return nil, errAuthChainLengthError
+	}
+	wantedData := b[:bodyLen]
 	rc4Cipher.XORKeyStream(wantedData, wantedData)
 	return wantedData, nil
 }

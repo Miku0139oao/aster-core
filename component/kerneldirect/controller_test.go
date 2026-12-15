@@ -1192,6 +1192,32 @@ func TestHasConsumersTracksControllerLifecycle(t *testing.T) {
 	}
 }
 
+func TestObservationWithoutConsumersIsNoOp(t *testing.T) {
+	if HasConsumers() {
+		t.Fatal("observation test requires no active kernel-direct controllers")
+	}
+	addr := netip.MustParseAddr("36.155.199.151")
+	allocs := testing.AllocsPerRun(100, func() {
+		ObserveFlow("", addr, time.Minute)
+		ObserveDNS("Example.COM.", []DNSAnswer{{Addr: addr, TTL: time.Minute}})
+	})
+	if allocs != 0 {
+		t.Fatalf("no-consumer observation allocated %v times per run", allocs)
+	}
+}
+
+func BenchmarkObserveFlowNoConsumers(b *testing.B) {
+	if HasConsumers() {
+		b.Skip("active kernel-direct controllers registered")
+	}
+	addr := netip.MustParseAddr("36.155.199.151")
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		ObserveFlow("bench.example", addr, time.Minute)
+	}
+}
+
 func TestWaitAppliedSharesBarrierPerGeneration(t *testing.T) {
 	c := &controller{generation: 1, stop: make(chan struct{})}
 	const waiters = 64

@@ -566,11 +566,12 @@ func TestReCreateRedirRetriesUDPWithoutReplacingTCP(t *testing.T) {
 	port := ln.Addr().(*net.TCPAddr).Port
 	require.NoError(t, ln.Close())
 
-	prevAllow, prevBind := allowLan, bindAddress
+	prevAllow, prevBind := AllowLan(), BindAddress()
 	SetAllowLan(false)
 	SetBindAddress("*")
 	t.Cleanup(func() {
-		allowLan, bindAddress = prevAllow, prevBind
+		SetAllowLan(prevAllow)
+		SetBindAddress(prevBind)
 	})
 
 	ReCreateRedir(port, recreateStubTunnel{})
@@ -605,11 +606,12 @@ func TestReCreateTProxyRetriesUDPIndependently(t *testing.T) {
 	port := ln.Addr().(*net.TCPAddr).Port
 	require.NoError(t, ln.Close())
 
-	prevAllow, prevBind := allowLan, bindAddress
+	prevAllow, prevBind := AllowLan(), BindAddress()
 	SetAllowLan(false)
 	SetBindAddress("*")
 	t.Cleanup(func() {
-		allowLan, bindAddress = prevAllow, prevBind
+		SetAllowLan(prevAllow)
+		SetBindAddress(prevBind)
 	})
 
 	ReCreateTProxy(port, recreateStubTunnel{})
@@ -618,4 +620,111 @@ func TestReCreateTProxyRetriesUDPIndependently(t *testing.T) {
 	if firstTCP != nil {
 		require.Same(t, firstTCP, tproxyListener)
 	}
+}
+
+func TestGenAddrHandlesIPv6Hosts(t *testing.T) {
+	tests := []struct {
+		name     string
+		host     string
+		port     int
+		allowLan bool
+		want     string
+	}{
+		{name: "ipv6 loopback", host: "::1", port: 7890, allowLan: true, want: "[::1]:7890"},
+		{name: "ipv6 wildcard", host: "::", port: 7890, allowLan: true, want: "[::]:7890"},
+		{name: "wildcard", host: "*", port: 7890, allowLan: true, want: ":7890"},
+		{name: "ipv4", host: "1.2.3.4", port: 7890, allowLan: true, want: "1.2.3.4:7890"},
+		{name: "hostname", host: "localhost", port: 7890, allowLan: true, want: "localhost:7890"},
+		{name: "lan disabled", host: "::1", port: 7890, allowLan: false, want: "127.0.0.1:7890"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			require.Equal(t, test.want, genAddr(test.host, test.port, test.allowLan))
+		})
+	}
+}
+
+func TestReCreateMixedAcceptsIPv6BindAddress(t *testing.T) {
+	probe, err := net.Listen("tcp", "[::1]:0")
+	if err != nil {
+		t.Skipf("IPv6 loopback unavailable: %v", err)
+	}
+	port := probe.Addr().(*net.TCPAddr).Port
+	require.NoError(t, probe.Close())
+
+	mixedMux.Lock()
+	oldTCP, oldUDP := mixedListener, mixedUDPLister
+	mixedListener, mixedUDPLister = nil, nil
+	mixedMux.Unlock()
+	t.Cleanup(func() {
+		mixedMux.Lock()
+		if mixedListener != nil {
+			_ = mixedListener.Close()
+		}
+		if mixedUDPLister != nil {
+			_ = mixedUDPLister.Close()
+		}
+		mixedListener, mixedUDPLister = oldTCP, oldUDP
+		mixedMux.Unlock()
+	})
+
+	prevAllow, prevBind := AllowLan(), BindAddress()
+	SetAllowLan(true)
+	SetBindAddress("::1")
+	t.Cleanup(func() {
+		SetAllowLan(prevAllow)
+		SetBindAddress(prevBind)
+	})
+
+	ReCreateMixed(port, recreateStubTunnel{})
+
+	require.NotNil(t, mixedListener, "an IPv6 bind address must not be silently treated as port zero")
+	require.Equal(t, fmt.Sprintf("[::1]:%d", port), mixedListener.RawAddress())
+	require.Equal(t, port, GetPorts().MixedPort)
+}
+
+func TestGetPortsAndTuicConfConcurrentWithRecreate(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	port := ln.Addr().(*net.TCPAddr).Port
+	require.NoError(t, ln.Close())
+
+	prevAllow, prevBind := AllowLan(), BindAddress()
+	SetAllowLan(false)
+	SetBindAddress("*")
+	t.Cleanup(func() {
+		ReCreateHTTP(0, recreateStubTunnel{})
+		SetAllowLan(prevAllow)
+		SetBindAddress(prevBind)
+	})
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			_ = GetPorts()
+			_ = GetTuicConf()
+			_ = GetLastTuicConf()
+			_ = AllowLan()
+			_ = BindAddress()
+			_ = GetTunConf()
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		defer close(stop)
+		for i := 0; i < 10; i++ {
+			ReCreateHTTP(port, recreateStubTunnel{})
+			ReCreateTuic(LC.TuicServer{Enable: false, Listen: "127.0.0.1:8443"}, recreateStubTunnel{})
+		}
+	}()
+	wg.Wait()
+	require.Equal(t, port, GetPorts().Port)
 }

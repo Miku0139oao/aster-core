@@ -14,6 +14,11 @@ type kernelDirectSafeRule interface {
 // is always safe: the flow simply follows the normal Aster userspace path.
 func (t tunnel) ClassifyKernelDirect(baseMetadata C.Metadata, host string, addr netip.Addr) bool {
 	state := routingState.Load()
+	// Mirror resolveMetadata: a listener-configured SpecialProxy overrides the
+	// tunnel mode as well as the rules.
+	if baseMetadata.SpecialProxy != "" {
+		return kernelDirectAdapterIsDirect(state, baseMetadata.SpecialProxy)
+	}
 	switch state.mode {
 	case Direct:
 		return true
@@ -26,11 +31,11 @@ func (t tunnel) ClassifyKernelDirect(baseMetadata C.Metadata, host string, addr 
 	metadata.DstIP = addr.Unmap()
 	metadata.NetWork = C.TCP
 	metadata.Type = C.TUN
-	if metadata.SpecialProxy != "" {
-		return kernelDirectAdapterIsDirect(state, metadata.SpecialProxy)
-	}
 	unsafeProxyRuleBefore := false
 	for _, wrappedRule := range getRules(metadata, state) {
+		if wrapper, ok := wrappedRule.(C.RuleWrapper); ok && wrapper.IsDisabled() {
+			continue
+		}
 		rule := unwrapKernelDirectRule(wrappedRule)
 		if !kernelDirectRuleSafe(rule) {
 			if !kernelDirectAdapterIsDirect(state, rule.Adapter()) {

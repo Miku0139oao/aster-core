@@ -12,6 +12,7 @@ import (
 	"github.com/Miku0139oao/aster-core/component/kerneldirect"
 	C "github.com/Miku0139oao/aster-core/constant"
 	RC "github.com/Miku0139oao/aster-core/rules/common"
+	RW "github.com/Miku0139oao/aster-core/rules/wrapper"
 )
 
 type kernelDirectRejectAdapter struct{ benchmarkAdapter }
@@ -73,6 +74,34 @@ func TestClassifyKernelDirectRejectsContextDependentPrecedence(t *testing.T) {
 
 	if Tunnel.ClassifyKernelDirect(C.Metadata{}, "example.cn", netip.MustParseAddr("203.0.113.11")) {
 		t.Fatal("process-dependent proxy precedence cannot be bypassed by an address-only set")
+	}
+}
+
+func TestClassifyKernelDirectSkipsDisabledRule(t *testing.T) {
+	wrapped := RW.NewRuleWrapper(RC.NewDomainSuffix("corp.example", "DIRECT"))
+	setupKernelDirectTest(t, []C.Rule{wrapped, RC.NewMatch("REJECT")})
+	ip := netip.MustParseAddr("203.0.113.15")
+
+	if !Tunnel.ClassifyKernelDirect(C.Metadata{}, "corp.example", ip) {
+		t.Fatal("enabled DIRECT rule should use kernel path")
+	}
+	wrapped.SetDisabled(true)
+	if Tunnel.ClassifyKernelDirect(C.Metadata{}, "corp.example", ip) {
+		t.Fatal("disabled DIRECT rule must not bypass later proxy rule")
+	}
+}
+
+func TestClassifyKernelDirectSpecialProxyBeforeMode(t *testing.T) {
+	setupKernelDirectTest(t, []C.Rule{RC.NewMatch("REJECT")})
+	ip := netip.MustParseAddr("203.0.113.16")
+
+	SetMode(Direct)
+	if Tunnel.ClassifyKernelDirect(C.Metadata{SpecialProxy: "REJECT"}, "example.com", ip) {
+		t.Fatal("special proxy REJECT must win over direct mode")
+	}
+	SetMode(Global)
+	if !Tunnel.ClassifyKernelDirect(C.Metadata{SpecialProxy: "DIRECT"}, "example.com", ip) {
+		t.Fatal("special proxy DIRECT should use kernel path in global mode")
 	}
 }
 
@@ -364,6 +393,40 @@ func TestHandleUDPConnObservesDirectDest(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatal("UDP DIRECT dest must be learned by ObserveFlow")
+}
+
+// kernelDirectUnwrapProbe is a non-DIRECT adapter that records how many times
+// the classifier walked its Unwrap chain.
+type kernelDirectUnwrapProbe struct {
+	benchmarkAdapter
+	unwraps atomic.Int32
+}
+
+func (*kernelDirectUnwrapProbe) Type() C.AdapterType { return C.Vmess }
+
+func (a *kernelDirectUnwrapProbe) Unwrap(*C.Metadata, bool) C.Proxy {
+	a.unwraps.Add(1)
+	return nil
+}
+
+func TestObserveKernelDirectFlowSkipsWithoutConsumers(t *testing.T) {
+	if kerneldirect.HasConsumers() {
+		t.Fatal("observation test requires no active kernel-direct controllers")
+	}
+	proxy := &kernelDirectUnwrapProbe{}
+	metadata := &C.Metadata{Host: "example.com", DstIP: netip.MustParseAddr("203.0.113.20")}
+
+	observeKernelDirectFlow(metadata, proxy)
+	if got := proxy.unwraps.Load(); got != 0 {
+		t.Fatalf("observeKernelDirectFlow walked the proxy chain %d times without consumers", got)
+	}
+
+	closer := kerneldirect.Register(func(string, netip.Addr) bool { return true }, func(kerneldirect.DecisionSets) {})
+	t.Cleanup(func() { _ = closer.Close() })
+	observeKernelDirectFlow(metadata, proxy)
+	if got := proxy.unwraps.Load(); got == 0 {
+		t.Fatal("observeKernelDirectFlow did not classify with an active consumer")
+	}
 }
 
 func TestKernelDirectObservesAfterDialWhenDstIPMissing(t *testing.T) {

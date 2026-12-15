@@ -11,12 +11,22 @@ func TestRegexTLDExtraction(t *testing.T) {
 		{`(^|\.)13mei[5-7]\.buzz$`, "buzz", true},
 		{`(^|\.)18jmttios[0-9]{2}\.com$`, "com", true},
 		{`(^|\.)783([a-z][a-z]?)?\.tv$`, "tv", true},
-		{`(^|\.)example\.org`, "org", true},
-		{`.*\.googlevideo\.com`, "com", true},
 		{`(^|\.)a\.b\.example\.co-uk$`, "co-uk", true},
+		{`foo\|bar\.com$`, "com", true},
+		// No trailing end anchor: the regexp matcher is unanchored, so the
+		// final label is not a necessary condition on the host.
+		{`(^|\.)example\.org`, "", false},
+		{`.*\.googlevideo\.com`, "", false},
+		{`^https?://.*\.example\.com/`, "", false},
+		// Top-level alternation: only the last branch ends with the label.
+		{`a\.com$|b\.net$`, "", false},
+		// A plain '.' is a regexp wildcard, not a literal dot.
+		{`(^|\.)91cg([1-9]|[0-9][1-9])?.com$`, "", false},
+		{`(^|\.)foo\\.com$`, "", false},
+		// Escaped '$' is not an end anchor.
+		{`(^|\.)example\.com\$`, "", false},
 		{`(^|\.)example\.[a-z]+$`, "", false},
 		{`.*`, "", false},
-		{`^https?://.*\.example\.com/`, "", false},
 		{`(^|\.)foo\.(com|net)$`, "", false},
 	}
 	for _, c := range cases {

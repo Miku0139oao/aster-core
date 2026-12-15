@@ -7,6 +7,10 @@
 PR #4 已補 Windows／Linux 驗證與七輪 WSL2 A/B，見[效能報告](/reference/performance)。4,096 筆 DNS cache 的 RSS 中位數 −2.5%，但前後範圍重疊；1,000 條 TCP 未省 RAM。大型 pool Get/Put 與完整 DNS 訊息快取命中當時有明確時間回退（252 B／5 allocs → 516 B／10 allocs）；後續獨立修正已拿掉 compact hit 的第二次 clone，並把大型 slab 改回有上限的 `sync.Pool`。自然 GC 下的 TCP heap profile 尚不足以完成 P0-1 歸因，以下工作不可把整程序 RSS 標成已驗收。
 :::
 
+::: info 2026-12-16 後續實作進度
+本輪已實作：P0-2（UDP 讀取右尺寸化，≤2 KiB 封包複製後歸還 16 KiB slab，套用於 `common/net/packet`、tproxy、tunnel listener）、P1-3 部分（`with_low_memory` 下 TUIC／ShadowQUIC 與 Hysteria v1 接收視窗 2 MiB／8 MiB；Hysteria2 仍沿用 sing-quic 預設，未改動）、P1-4 部分（connections snapshot 依 `xsync.Map.Size()` 預配置；`TrackerInfo` 精簡序列化未做）、P2-7（tracker 不再保留 raw 位址）、P3-8（`Emit` 非阻塞並計 dropped）。P2-5 經評估未採用（intrusive redesign 只對 payload 省 >30%，對實際 live bytes 約 12–15%，且破壞 `CloneTo` 語意）。P0-1 的整程序 heap 歸因、P2-6 與 P3-9 尚未重跑量測。
+:::
+
 ## 0. 現況與已完成事項
 
 | 項目 | 狀態 | 位置 |

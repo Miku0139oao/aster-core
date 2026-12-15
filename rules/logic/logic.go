@@ -96,6 +96,43 @@ func (r Range) containRange(preStart, preEnd int) bool {
 	return preStart < r.start && preEnd > r.end
 }
 
+// regexPayloadRuleTypes are the rule types whose payload is passed through
+// verbatim as a regular expression (ParseRulePayload joins all commas for
+// them). Parentheses in those payloads are regexp syntax or literals, not
+// boolean grouping.
+var regexPayloadRuleTypes = map[string]struct{}{
+	"DOMAIN-REGEX":       {},
+	"PROCESS-NAME-REGEX": {},
+	"PROCESS-PATH-REGEX": {},
+}
+
+// startsRegexSubRule reports whether the '(' at payload[start] opens a subrule
+// with a regex payload. The rule type is the text between '(' and the first ','.
+func startsRegexSubRule(payload string, start int) bool {
+	for i := start + 1; i < len(payload); i++ {
+		switch payload[i] {
+		case ',':
+			tp := strings.ToUpper(strings.TrimSpace(payload[start+1 : i]))
+			_, ok := regexPayloadRuleTypes[tp]
+			return ok
+		case '(', ')':
+			return false
+		}
+	}
+	return false
+}
+
+type formatFrame struct {
+	start int
+	// regex marks a subrule whose payload is a regular expression; while such
+	// a frame is on top of the stack, escaped bytes and [...] classes are
+	// skipped and parentheses balance as regexp groups.
+	regex      bool
+	groupDepth int
+	inClass    bool
+	classFirst bool
+}
+
 func (logic *Logic) payloadToRule(subPayload string, parseRule common.ParseRuleFunc) (C.Rule, error) {
 	tp, payload, target, param := common.ParseRulePayload(subPayload, false)
 	switch tp {
@@ -108,22 +145,66 @@ func (logic *Logic) payloadToRule(subPayload string, parseRule common.ParseRuleF
 }
 
 func (logic *Logic) format(payload string) ([]Range, error) {
-	stack := make([]int, 0)
+	stack := make([]formatFrame, 0)
 	subRanges := make([]Range, 0)
-	for i, c := range payload {
-		if c == '(' {
-			stack = append(stack, i) // push
-		} else if c == ')' {
+	for i := 0; i < len(payload); i++ {
+		c := payload[i]
+		if n := len(stack); n > 0 && stack[n-1].regex {
+			top := &stack[n-1]
+			if c == '\\' {
+				i++ // skip the escaped byte
+				if top.inClass {
+					top.classFirst = false
+				}
+				continue
+			}
+			if top.inClass {
+				switch {
+				case c == ']' && !top.classFirst:
+					top.inClass = false
+				case c == '^' && top.classFirst:
+					// leading '^' negates the class; a ']' right after it is literal
+				default:
+					top.classFirst = false
+				}
+				continue
+			}
+			switch c {
+			case '[':
+				top.inClass = true
+				top.classFirst = true
+				continue
+			case '(':
+				top.groupDepth++
+				continue
+			case ')':
+				if top.groupDepth > 0 {
+					top.groupDepth--
+					continue
+				}
+				// groupDepth is 0: this ')' closes the subrule frame.
+			default:
+				continue
+			}
+		}
+		if c == ')' {
 			if len(stack) == 0 {
 				return nil, fmt.Errorf("missing '('")
 			}
 
 			back := len(stack) - 1
-			start := stack[back] // back
-			stack = stack[:back] // pop
+			start := stack[back].start // back
+			stack = stack[:back]       // pop
 			subRanges = append(subRanges, Range{
 				start: start,
 				end:   i,
+			})
+			continue
+		}
+		if c == '(' {
+			stack = append(stack, formatFrame{
+				start: i,
+				regex: startsRegexSubRule(payload, i),
 			})
 		}
 	}

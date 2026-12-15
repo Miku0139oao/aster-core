@@ -103,7 +103,7 @@ func (l *Listener) handleConn(conn net.Conn, tunnel C.Tunnel, additions ...inbou
 			if fallbackAddr != "" {
 				fb, err := inner.HandleTcp(tunnel, fallbackAddr, "")
 				if err == nil {
-					relayToFallback(susp.Conn, conn, fb)
+					relayToFallback(susp.Conn, handshakeConn, fb)
 					return
 				}
 			}
@@ -214,7 +214,10 @@ func (p *uotPacket) LocalAddr() net.Addr {
 	return p.rAddr
 }
 
-func relayToFallback(wrapper net.Conn, rawConn net.Conn, fallback net.Conn) {
+// relayToFallback writes the bytes already consumed from relayConn to fallback
+// and then relays the remaining stream from relayConn (not the raw socket, which
+// is positioned past bytes still buffered in a wrapper conn such as preBufferedConn).
+func relayToFallback(wrapper net.Conn, relayConn net.Conn, fallback net.Conn) {
 	if wrapper != nil {
 		if recorder, ok := wrapper.(interface{ GetBufferedAndRecorded() []byte }); ok {
 			badData := recorder.GetBufferedAndRecorded()
@@ -222,14 +225,14 @@ func relayToFallback(wrapper net.Conn, rawConn net.Conn, fallback net.Conn) {
 				_ = fallback.SetWriteDeadline(time.Now().Add(3 * time.Second))
 				if _, err := io.Copy(fallback, bytes.NewReader(badData)); err != nil {
 					_ = fallback.Close()
-					_ = rawConn.Close()
+					_ = relayConn.Close()
 					return
 				}
 				_ = fallback.SetWriteDeadline(time.Time{})
 			}
 		}
 	}
-	N.Relay(rawConn, fallback)
+	N.Relay(relayConn, fallback)
 }
 
 func New(config LC.SudokuServer, lc C.InboundListenConfig, tunnel C.Tunnel, additions ...inbound.Addition) (*Listener, error) {

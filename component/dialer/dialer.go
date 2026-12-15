@@ -407,14 +407,14 @@ func parseAddr(ctx context.Context, network, address string, preferResolver reso
 				return nil, "-1", fmt.Errorf("dns resolve failed: %w", resolver.ErrIPVersion)
 			}
 		case "tcp6", "udp6":
-			if resolver.DisableIPv6 {
+			if resolver.DisableIPv6() {
 				return nil, "-1", fmt.Errorf("dns resolve failed: %w", resolver.ErrIPv6Disabled)
 			}
 			if !ip.Is6() {
 				return nil, "-1", fmt.Errorf("dns resolve failed: %w", resolver.ErrIPVersion)
 			}
 		default:
-			if resolver.DisableIPv6 && !ip.Is4() {
+			if resolver.DisableIPv6() && !ip.Is4() {
 				return nil, "-1", fmt.Errorf("dns resolve failed: %w", resolver.ErrIPVersion)
 			}
 		}

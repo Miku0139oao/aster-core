@@ -28,6 +28,9 @@ func Map[T any, N any](arr []T, block func(it T) N) []N {
 }
 
 func ToStringSlice(value any) ([]string, error) {
+	if value == nil {
+		return nil, errors.New("value format error, must be string or array")
+	}
 	strArr := make([]string, 0)
 	switch reflect.TypeOf(value).Kind() {
 	case reflect.Slice, reflect.Array:

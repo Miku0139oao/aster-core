@@ -2,7 +2,11 @@ package trie_test
 
 import (
 	"net/netip"
+	"reflect"
+	"strings"
 	"testing"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/Miku0139oao/aster-core/component/trie"
 
@@ -186,4 +190,109 @@ func TestTrie_Space(t *testing.T) {
 	assert.False(t, validDomain(" google.com"))
 	assert.False(t, validDomain(" google.com "))
 	assert.True(t, validDomain("Mijia Cloud"))
+}
+
+// validAndSplitDomainReference is the previous strings.Split-based
+// implementation kept as the behavioural oracle for the zero-allocation scan.
+func validAndSplitDomainReference(domain string) ([]string, bool) {
+	if domain != "" && domain[len(domain)-1] == '.' {
+		return nil, false
+	}
+	if domain != "" {
+		if r, _ := utf8.DecodeRuneInString(domain); unicode.IsSpace(r) {
+			return nil, false
+		}
+		if r, _ := utf8.DecodeLastRuneInString(domain); unicode.IsSpace(r) {
+			return nil, false
+		}
+	}
+	domain = strings.ToLower(domain)
+	parts := strings.Split(domain, ".")
+	if len(parts) == 1 {
+		if parts[0] == "" {
+			return nil, false
+		}
+	} else {
+		for _, part := range parts[1:] {
+			if part == "" {
+				return nil, false
+			}
+		}
+	}
+	for i, part := range parts {
+		if strings.Contains(part, "+") &&
+			(part != "+" || i != 0 || len(parts) == 1) {
+			return nil, false
+		}
+		if strings.Contains(part, "*") && part != "*" {
+			return nil, false
+		}
+	}
+	return parts, true
+}
+
+func domainDifferentialCorpus() []string {
+	alphabet := []string{"a", ".", "*", "+", "A", " ", "é", "中", "-"}
+	corpus := []string{""}
+	level := []string{""}
+	for n := 1; n <= 4; n++ {
+		next := make([]string, 0, len(level)*len(alphabet))
+		for _, prefix := range level {
+			for _, r := range alphabet {
+				next = append(next, prefix+r)
+			}
+		}
+		corpus = append(corpus, next...)
+		level = next
+	}
+	return append(corpus,
+		".", "..", "a.", ".a", "a..b", "*.example.com", "+.example.com",
+		"+", "*", "a.*", "*.a", "+.*", "a.*.b", "stun.+", "a.+", "+.+",
+		"a*b.com", "a+b.com", "Mijia Cloud", " google.com", "google.com ",
+		"\tgoogle.com", "google.com\n", "GOOGLE.COM", "Example.Com",
+		"é.example", "中.国", "EXAMPLE.中", "*.", "+.", "sub.*.example.com",
+	)
+}
+
+func TestValidAndSplitDomainMatchesReference(t *testing.T) {
+	for _, domain := range domainDifferentialCorpus() {
+		wantParts, wantOK := validAndSplitDomainReference(domain)
+		gotParts, gotOK := trie.ValidAndSplitDomain(domain)
+		if gotOK != wantOK || !reflect.DeepEqual(gotParts, wantParts) {
+			t.Fatalf("ValidAndSplitDomain(%q) = %#v,%v; want %#v,%v", domain, gotParts, gotOK, wantParts, wantOK)
+		}
+		if gotOK && cap(gotParts) != cap(wantParts) {
+			t.Fatalf("ValidAndSplitDomain(%q) cap = %d, want %d", domain, cap(gotParts), cap(wantParts))
+		}
+	}
+}
+
+var (
+	benchmarkParts []string
+	benchmarkValid bool
+	benchmarkNode  *trie.Node[netip.Addr]
+)
+
+func BenchmarkValidAndSplitDomain(b *testing.B) {
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		benchmarkParts, benchmarkValid = trie.ValidAndSplitDomain("www.example.com")
+	}
+}
+
+func BenchmarkTrieSearch(b *testing.B) {
+	tree := trie.New[netip.Addr]()
+	rules := []string{"*.example.com", "+.foo.com", "www.google.com", "*.dev", "sub.*.example.com", ".org"}
+	for _, rule := range rules {
+		if err := tree.Insert(rule, localIP); err != nil {
+			b.Fatal(err)
+		}
+	}
+	tree.Optimize()
+	queries := []string{"www.example.com", "sub.foo.com", "www.google.com", "www.unknown.dev"}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		benchmarkNode = tree.Search(queries[i%len(queries)])
+	}
 }

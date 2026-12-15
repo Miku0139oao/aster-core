@@ -11,6 +11,7 @@ type Observable[T any] struct {
 	listener    map[Subscription[T]]*Subscriber[T]
 	mux         sync.Mutex
 	subscribers atomic.Int64
+	dropped     atomic.Uint64
 	done        bool
 	stopCh      chan struct{}
 }
@@ -19,11 +20,20 @@ func (o *Observable[T]) process() {
 	for item := range o.iterable {
 		o.mux.Lock()
 		for _, sub := range o.listener {
-			sub.Emit(item)
+			if !sub.emit(item) {
+				o.dropped.Add(1)
+			}
 		}
 		o.mux.Unlock()
 	}
 	o.close()
+}
+
+// Dropped returns the total number of items dropped because a subscriber's
+// buffer was full. Drops for subscribers that have since been unsubscribed are
+// retained in the total.
+func (o *Observable[T]) Dropped() uint64 {
+	return o.dropped.Load()
 }
 
 func (o *Observable[T]) close() {

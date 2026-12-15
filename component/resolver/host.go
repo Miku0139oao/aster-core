@@ -34,12 +34,12 @@ const hostAliasHopLimit = 16
 // Return the search result and whether to match the parameter `isDomain`
 func (h *Hosts) Search(domain string, isDomain bool) (*HostValue, bool) {
 	if value := h.DomainTrie.Search(domain); value != nil {
-		hostValue := value.Data()
+		hostValue := value.DataPtr()
 		if !hostValue.IsDomain {
-			return &hostValue, !isDomain
+			return hostValue, !isDomain
 		}
 		if isDomain {
-			return &hostValue, true
+			return hostValue, true
 		}
 		var seen [hostAliasHopLimit]string
 		seen[0] = domain
@@ -66,9 +66,9 @@ func (h *Hosts) Search(domain string, isDomain bool) (*HostValue, bool) {
 			if node == nil {
 				break
 			}
-			hostValue = node.Data()
+			hostValue = node.DataPtr()
 		}
-		return &hostValue, isDomain == hostValue.IsDomain
+		return hostValue, isDomain == hostValue.IsDomain
 	}
 
 	if !isDomain && !DisableSystemHosts && UseSystemHosts {

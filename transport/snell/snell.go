@@ -50,6 +50,12 @@ type packetFrameWriter interface {
 	WritePacketFrame([]byte) (int, error)
 }
 
+// packetFrameReader is implemented by record-layer connections (Snell v6)
+// where one record always carries exactly one UDP packet frame.
+type packetFrameReader interface {
+	ReadPacketFrame() ([]byte, error)
+}
+
 type Snell struct {
 	net.Conn
 	buffer [1]byte
@@ -214,6 +220,48 @@ func (s *Snell) WritePacketFrame(b []byte) (int, error) {
 		return fw.WritePacketFrame(b)
 	}
 	return s.Conn.Write(b)
+}
+
+// ReadPacketFrame returns the next complete Snell UDP packet frame, including
+// its address header. On v6 record connections the frame is read as one whole
+// record so frames larger than the legacy 0x3fff packet buffer are never
+// split; other versions fall back to a single Read of the legacy packet size.
+func (s *Snell) ReadPacketFrame() ([]byte, error) {
+	if err := s.ReadReply(); err != nil {
+		return nil, err
+	}
+	return s.readPacketFrame()
+}
+
+// ReadPacketFrameInto is ReadPacketFrame for callers that already own a
+// receive buffer. Record-layer connections (v6) still return a complete
+// record slice and ignore buf; older versions read into buf without copying,
+// matching a plain Read.
+func (s *Snell) ReadPacketFrameInto(buf []byte) ([]byte, error) {
+	if err := s.ReadReply(); err != nil {
+		return nil, err
+	}
+	if r, ok := s.Conn.(packetFrameReader); ok {
+		return r.ReadPacketFrame()
+	}
+	n, err := s.Conn.Read(buf)
+	if err != nil {
+		return nil, err
+	}
+	return buf[:n], nil
+}
+
+func (s *Snell) readPacketFrame() ([]byte, error) {
+	if r, ok := s.Conn.(packetFrameReader); ok {
+		return r.ReadPacketFrame()
+	}
+	buf := pool.Get(maxLength)
+	defer pool.Put(buf)
+	n, err := s.Conn.Read(buf)
+	if err != nil {
+		return nil, err
+	}
+	return append([]byte(nil), buf[:n]...), nil
 }
 
 func writePacket(w io.Writer, socks5Addr, payload []byte) (int, error) {
@@ -388,39 +436,41 @@ func ReadPacket(r io.Reader, payload []byte) (net.Addr, int, error) {
 	defer pool.Put(buf)
 
 	n, err := r.Read(buf)
-	headLen := 1
 	if err != nil {
 		return nil, 0, err
 	}
+	return parsePacketFrame(buf[:n], payload)
+}
+
+// parsePacketFrame parses a complete Snell UDP response frame
+// ([0x04|0x06][addr][port][payload]) and copies the payload into payload.
+func parsePacketFrame(frame, payload []byte) (net.Addr, int, error) {
+	n := len(frame)
+	headLen := 1
 	if n < headLen {
 		return nil, 0, errors.New("insufficient UDP length")
 	}
 
-	// parse snell UDP response address format
-	switch buf[0] {
+	var addrBuf [1 + net.IPv6len + 2]byte
+	switch frame[0] {
 	case 0x04:
 		headLen += net.IPv4len + 2
 		if n < headLen {
-			err = errors.New("insufficient UDP length")
-			break
+			return nil, 0, errors.New("insufficient UDP length")
 		}
-		buf[0] = socks5.AtypIPv4
+		addrBuf[0] = socks5.AtypIPv4
 	case 0x06:
 		headLen += net.IPv6len + 2
 		if n < headLen {
-			err = errors.New("insufficient UDP length")
-			break
+			return nil, 0, errors.New("insufficient UDP length")
 		}
-		buf[0] = socks5.AtypIPv6
+		addrBuf[0] = socks5.AtypIPv6
 	default:
-		err = errors.New("ip version invalid")
+		return nil, 0, errors.New("ip version invalid")
 	}
+	copy(addrBuf[1:headLen], frame[1:headLen])
 
-	if err != nil {
-		return nil, 0, err
-	}
-
-	addr := socks5.SplitAddr(buf[0:])
+	addr := socks5.SplitAddr(addrBuf[:headLen])
 	if addr == nil {
 		return nil, 0, errors.New("remote address invalid")
 	}
@@ -433,7 +483,7 @@ func ReadPacket(r io.Reader, payload []byte) (net.Addr, int, error) {
 	if n-headLen < length {
 		length = n - headLen
 	}
-	copy(payload[:], buf[headLen:headLen+length])
+	copy(payload[:], frame[headLen:headLen+length])
 
 	return uAddr, length, nil
 }
@@ -464,10 +514,32 @@ func (pc *packetConn) ReadFrom(b []byte) (int, net.Addr, error) {
 	pc.rMux.Lock()
 	defer pc.rMux.Unlock()
 
-	addr, n, err := ReadPacket(pc.Conn, b)
+	addr, n, err := readPacket(pc.Conn, b)
 	if err != nil {
 		return 0, nil, err
 	}
 
 	return n, addr, nil
+}
+
+// readPacket reads one Snell UDP response frame. Record-layer connections
+// (v6) return the whole next record so frames larger than pool.UDPBufferSize
+// are not split; older versions keep the single-Read buffer path.
+func readPacket(conn net.Conn, payload []byte) (net.Addr, int, error) {
+	if s, ok := conn.(*Snell); ok {
+		if _, ok := s.Conn.(packetFrameReader); ok {
+			frame, err := s.ReadPacketFrame()
+			if err != nil {
+				return nil, 0, err
+			}
+			return parsePacketFrame(frame, payload)
+		}
+	} else if r, ok := conn.(packetFrameReader); ok {
+		frame, err := r.ReadPacketFrame()
+		if err != nil {
+			return nil, 0, err
+		}
+		return parsePacketFrame(frame, payload)
+	}
+	return ReadPacket(conn, payload)
 }

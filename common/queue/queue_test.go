@@ -189,6 +189,106 @@ func TestQueueConcurrency(t *testing.T) {
 	assert.Equal(t, totalItems, consumedCount+remaining, "Total items should equal consumed items plus remaining items")
 }
 
+// TestQueueConcurrentAccess exercises Pop/Last/Put/Len/Copy concurrently on
+// short queues so the race detector can catch unlocked slice access.
+func TestQueueConcurrentAccess(t *testing.T) {
+	for _, seed := range []int{0, 1, 2} {
+		q := New[int](2)
+		for i := 1; i <= seed; i++ {
+			q.Put(i)
+		}
+
+		const goroutines = 8
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for i := 0; i < goroutines; i++ {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				<-start
+				for j := 0; j < 200; j++ {
+					q.Pop()
+					q.Last()
+					q.Len()
+					q.Copy()
+					q.Put(id*200 + j)
+				}
+			}(i)
+		}
+		close(start)
+		wg.Wait()
+	}
+}
+
+// TestQueueConcurrentPopRemovesOnce asserts that two Pop callers racing on a
+// single-item queue yield the item to exactly one caller and the zero value to
+// the other.
+func TestQueueConcurrentPopRemovesOnce(t *testing.T) {
+	for iter := 0; iter < 500; iter++ {
+		q := New[int](1)
+		q.Put(42)
+
+		start := make(chan struct{})
+		results := make([]int, 2)
+		var wg sync.WaitGroup
+		for i := 0; i < 2; i++ {
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				<-start
+				results[i] = q.Pop()
+			}(i)
+		}
+		close(start)
+		wg.Wait()
+
+		if !((results[0] == 42 && results[1] == 0) || (results[0] == 0 && results[1] == 42)) {
+			t.Fatalf("iteration %d: Pop results = %v, want exactly one 42 and one 0", iter, results)
+		}
+		if got := q.Len(); got != 0 {
+			t.Fatalf("iteration %d: Len() = %d, want 0", iter, got)
+		}
+		if got := q.Pop(); got != 0 {
+			t.Fatalf("iteration %d: Pop on drained queue = %d, want 0", iter, got)
+		}
+		if got := q.Last(); got != 0 {
+			t.Fatalf("iteration %d: Last on drained queue = %d, want 0", iter, got)
+		}
+	}
+}
+
+// TestQueueConcurrentLastPop races Last against Pop draining the only item.
+func TestQueueConcurrentLastPop(t *testing.T) {
+	for iter := 0; iter < 500; iter++ {
+		q := New[int](1)
+		q.Put(7)
+
+		start := make(chan struct{})
+		var last int
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			q.Pop()
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			last = q.Last()
+		}()
+		close(start)
+		wg.Wait()
+
+		if last != 0 && last != 7 {
+			t.Fatalf("iteration %d: Last() = %d, want 0 or 7", iter, last)
+		}
+		if got := q.Len(); got != 0 {
+			t.Fatalf("iteration %d: Len() = %d, want 0", iter, got)
+		}
+	}
+}
+
 // TestQueueWithDifferentTypes tests the Queue with different types
 func TestQueueWithDifferentTypes(t *testing.T) {
 	// Test with string type

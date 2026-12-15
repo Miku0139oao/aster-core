@@ -23,6 +23,10 @@ const trafficControlBodyLimit = 1 << 20
 
 var kernelDirectMetricsStartedAt = time.Now()
 
+// kernelDirectNFTablesAvailable is a variable so tests can exercise both
+// backend-selection branches without netlink privileges.
+var kernelDirectNFTablesAvailable = kerneldirect.NFTablesAvailable
+
 func trafficControlRouter() http.Handler {
 	router := chi.NewRouter()
 	router.Get("/capabilities", getTrafficControlCapabilities)
@@ -54,9 +58,11 @@ func getTrafficControlCapabilities(writer http.ResponseWriter, request *http.Req
 
 func getKernelDirectStatus(writer http.ResponseWriter, request *http.Request) {
 	paths := kerneldirect.FastPathStatuses()
-	backend := "nftables"
+	backend := "unavailable"
 	if len(paths) > 0 {
 		backend = paths[0].Backend
+	} else if kernelDirectNFTablesAvailable() {
+		backend = "nftables"
 	}
 	uploadRate, downloadRate := statistic.DefaultManager.Now()
 	uploadTotal, downloadTotal := statistic.DefaultManager.Total()
@@ -152,7 +158,13 @@ func getTrafficControlRules(writer http.ResponseWriter, request *http.Request) {
 
 func resetTrafficControlPolicy(writer http.ResponseWriter, request *http.Request) {
 	if err := trafficControl.Default.Reset(getEscapeParam(request, "id")); err != nil {
-		writeTrafficControlError(writer, request, http.StatusNotFound, err)
+		// Reset mutates in-memory state before persisting, so persistence errors
+		// (store I/O, limits) are server failures, not a missing policy.
+		status := http.StatusInternalServerError
+		if errors.Is(err, trafficControl.ErrPolicyNotFound) {
+			status = http.StatusNotFound
+		}
+		writeTrafficControlError(writer, request, status, err)
 		return
 	}
 	render.JSON(writer, request, trafficControl.Default.Status())

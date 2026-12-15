@@ -35,7 +35,7 @@ type UserRecord struct {
 }
 
 type ManagementSnapshot struct {
-	Listeners []ListenerState
+	Listeners []ListenerSummary
 	Users     []UserRecord
 }
 
@@ -115,7 +115,7 @@ func (m *Manager) ManagementSnapshot(inbound string) (ManagementSnapshot, error)
 	}
 
 	snapshot := ManagementSnapshot{
-		Listeners: make([]ListenerState, 0, len(m.config.ManagedListeners)),
+		Listeners: make([]ListenerSummary, 0, len(m.config.ManagedListeners)),
 		Users:     make([]UserRecord, 0, userCount),
 	}
 	for _, listenerName := range m.config.ManagedListeners {
@@ -123,7 +123,16 @@ func (m *Manager) ManagementSnapshot(inbound string) (ManagementSnapshot, error)
 		if state == nil {
 			continue
 		}
-		snapshot.Listeners = append(snapshot.Listeners, cloneListenerState(state))
+		listener := ListenerSummary{
+			Name: state.Name, Protocol: state.Protocol, UserCount: len(state.Users),
+			Revision: state.Revision, AppliedRevision: state.AppliedRevision,
+		}
+		for _, user := range state.Users {
+			if user.Enabled {
+				listener.EnabledUserCount++
+			}
+		}
+		snapshot.Listeners = append(snapshot.Listeners, listener)
 		if inbound != "" && listenerName != inbound {
 			continue
 		}

@@ -65,6 +65,12 @@ func UnSubscribe(sub observable.Subscription[Event]) {
 	source.UnSubscribe(sub)
 }
 
+// Dropped returns the number of log events dropped because a subscriber's
+// buffer was full. A slow subscriber never blocks logging.
+func Dropped() uint64 {
+	return source.Dropped()
+}
+
 func Level() LogLevel {
 	return LogLevel(level.Load())
 }

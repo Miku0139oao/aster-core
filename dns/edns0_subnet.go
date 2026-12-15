@@ -13,17 +13,21 @@ func setEdns0Subnet(message *dns.Msg, clientSubnet netip.Prefix, override bool) 
 	)
 findExists:
 	for _, record := range message.Extra {
-		var isOPTRecord bool
-		if optRecord, isOPTRecord = record.(*dns.OPT); isOPTRecord {
-			for _, option := range optRecord.Option {
-				var isEDNS0Subnet bool
-				if subnetOption, isEDNS0Subnet = option.(*dns.EDNS0_SUBNET); isEDNS0Subnet {
-					if !override {
-						return false
-					}
-					break findExists
-				}
+		opt, isOPTRecord := record.(*dns.OPT)
+		if !isOPTRecord {
+			continue
+		}
+		optRecord = opt
+		for _, option := range opt.Option {
+			subnet, isEDNS0Subnet := option.(*dns.EDNS0_SUBNET)
+			if !isEDNS0Subnet {
+				continue
 			}
+			if !override {
+				return false
+			}
+			subnetOption = subnet
+			break findExists
 		}
 	}
 	if optRecord == nil {
