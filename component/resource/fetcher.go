@@ -39,6 +39,7 @@ type Fetcher[V any] struct {
 	loadBufMutex sync.Mutex
 	backoff      slowdown.Backoff
 	closed       atomic.Bool
+	started      atomic.Bool
 	closeOnce    sync.Once
 }
 
@@ -242,6 +243,13 @@ func (f *Fetcher[V]) pullLoop(forceUpdate bool) {
 	}
 }
 
+// Started reports whether initial setup started the file watcher or pull
+// loop; from then on the fetcher owns refreshing the parsed value. Reused
+// providers use this to skip another full read through Initial.
+func (f *Fetcher[V]) Started() bool {
+	return f.started.Load()
+}
+
 func (f *Fetcher[V]) startPullLoop(forceUpdate bool) (err error) {
 	f.loadBufMutex.Lock()
 	defer f.loadBufMutex.Unlock()
@@ -264,6 +272,7 @@ func (f *Fetcher[V]) startPullLoop(forceUpdate bool) (err error) {
 	} else if f.interval > 0 {
 		go f.pullLoop(forceUpdate)
 	}
+	f.started.Store(true)
 	return
 }
 

@@ -335,11 +335,19 @@ func putMsgToCache(c dnsCache, q D.Question, msg *D.Msg) {
 		return
 	}
 
+	key := cacheKey(q)
+	if !compactibleMessage(key.name, &tmp) && cacheEntryOverhead+len(key.name)+tmp.Len() > maxCacheEntryBytes {
+		if log.Enabled(log.DEBUG) {
+			log.Debugln("[DNS] skip caching large response for %s (%d bytes)", q.Name, tmp.Len())
+		}
+		return
+	}
+
 	stored := cloneMsg(&tmp) // never modify the original msg
 	// OPT RRs MUST NOT be cached, forwarded, or stored in or loaded from master files.
 	stored.Extra = dropOPT(stored.Extra)
 
-	c.SetWithExpire(cacheKey(q), stored, time.Now().Add(time.Duration(ttl)*time.Second))
+	c.SetWithExpire(key, stored, time.Now().Add(time.Duration(ttl)*time.Second))
 }
 
 func setMsgTTL(msg *D.Msg, ttl uint32) {

@@ -159,11 +159,10 @@ func applyConfigLocked(cfg *config.Config, force bool) error {
 	updateExperimental(cfg.Experimental)
 	updateUsers(cfg.Users)
 	updateProxies(cfg.Proxies, cfg.Providers)
-	updateRules(cfg.Rules, cfg.SubRules, cfg.RuleProviders)
 	// Traffic-control Configure is transactional internally, so a failure keeps
-	// its old runtime. It must not abort the rest of the apply: updateProxies
-	// and updateRules already published the new maps, and skipping the rest
-	// would leave providers uninitialized and listeners/TUN/DNS on the old config.
+	// its old runtime. It must not abort the rest of the apply: skipping the
+	// rest would leave providers uninitialized and listeners/TUN/DNS on the old
+	// config.
 	var trafficControlErr error
 	if err := trafficControl.Default.Configure(cfg.TrafficControl); err != nil {
 		trafficControlErr = fmt.Errorf("apply traffic-control configuration: %w", err)
@@ -188,6 +187,12 @@ func applyConfigLocked(cfg *config.Config, force bool) error {
 	loadProvider(cfg.Providers)
 	updateProfile(cfg)
 	loadProvider(cfg.RuleProviders)
+	// Publish the new rules snapshot only after its rule providers have been
+	// initialized (and after the inner tunnel used to fetch them is ready).
+	// Publishing earlier exposed empty RULE-SET strategies while providers
+	// were still loading; the previous rule snapshot stays consistent until
+	// the atomic swap here.
+	updateRules(cfg.Rules, cfg.SubRules, cfg.RuleProviders)
 	runtime.GC()
 	tunnel.OnRunning()
 	resumed = true

@@ -8,6 +8,16 @@ import (
 	D "github.com/miekg/dns"
 )
 
+const (
+	// maxCacheEntryBytes bounds a single cached DNS message (estimated). The
+	// resolver cache is count-bounded and stale entries never expire by age, so
+	// without a per-entry size limit a few thousand large TXT/HTTPS responses
+	// could pin hundreds of MiB. Larger responses are simply not cached.
+	maxCacheEntryBytes = 4 << 10
+	cacheEntryOverhead = 256
+	compactAddrBytes   = 24
+)
+
 // cacheEntry is what the resolver retains. Successful A/AAAA answers with no
 // authority/additional data are stored as IP addresses so the cache does not
 // keep a cloned DNS message tree (Msg + RR headers + net.IP slices) per name.
@@ -16,6 +26,7 @@ type cacheEntry struct {
 	ips      []netip.Addr
 	hdr      D.MsgHdr
 	compress bool
+	size     int
 }
 
 func (e *cacheEntry) isCompact() bool {
@@ -57,7 +68,11 @@ func (c *msgCache) getForCaller(key dnsCacheKey) (*D.Msg, time.Time, bool) {
 }
 
 func (c *msgCache) SetWithExpire(key dnsCacheKey, value *D.Msg, expire time.Time) {
-	c.inner.SetWithExpire(key, encodeCacheEntry(key, value), expire)
+	entry := encodeCacheEntry(key, value)
+	if entry.size > maxCacheEntryBytes {
+		return
+	}
+	c.inner.SetWithExpire(key, entry, expire)
 }
 
 func (c *msgCache) Clear() {
@@ -82,12 +97,39 @@ func (c *msgCache) peekIPs(key dnsCacheKey) ([]netip.Addr, time.Time, bool) {
 
 func encodeCacheEntry(key dnsCacheKey, msg *D.Msg) *cacheEntry {
 	if msg == nil {
-		return &cacheEntry{}
+		return &cacheEntry{size: cacheEntryOverhead + len(key.name)}
 	}
 	if compact := compactIPs(key, msg); compact != nil {
+		compact.size = cacheEntryOverhead + len(key.name) + len(compact.ips)*compactAddrBytes
 		return compact
 	}
-	return &cacheEntry{msg: msg}
+	return &cacheEntry{
+		msg:  msg,
+		size: cacheEntryOverhead + len(key.name) + msg.Len(),
+	}
+}
+
+// compactibleMessage reports whether compactIPs can encode msg without
+// retaining a full message tree, without allocating the address slice.
+func compactibleMessage(keyName string, msg *D.Msg) bool {
+	if len(msg.Ns) > 0 || len(msg.Extra) > 0 || len(msg.Answer) == 0 {
+		return false
+	}
+	for _, rr := range msg.Answer {
+		switch rec := rr.(type) {
+		case *D.A:
+			if rec == nil || rec.Hdr.Name != keyName {
+				return false
+			}
+		case *D.AAAA:
+			if rec == nil || rec.Hdr.Name != keyName {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // compactIPs keeps only pure A/AAAA answers whose owner name matches the
@@ -122,7 +164,7 @@ func compactIPs(key dnsCacheKey, msg *D.Msg) *cacheEntry {
 			return nil
 		}
 	}
-	return &cacheEntry{ips: ips, hdr: msg.MsgHdr, compress: msg.Compress}
+	return &cacheEntry{ips: ips, hdr: msg.MsgHdr, compress: msg.Compress, size: cacheEntryOverhead + len(key.name) + len(ips)*compactAddrBytes}
 }
 
 // compactAnswerTTL is large so ExchangeContext's updateMsgTTL can subtract

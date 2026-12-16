@@ -34,19 +34,29 @@ type Pool struct {
 	last    netip.Addr
 	offset  netip.Addr
 	cycle   bool
-	mux     sync.Mutex
+	mux     sync.RWMutex
 	ipnet   netip.Prefix
 	store   store
 }
 
 // Lookup return a fake ip with host
 func (p *Pool) Lookup(host string) netip.Addr {
-	p.mux.Lock()
-	defer p.mux.Unlock()
-
 	// RFC4343: DNS Case Insensitive, we SHOULD return result with all cases.
 	host = strings.ToLower(host)
-	if ip, exist := p.store.GetByHost(host); exist {
+
+	// Existing bindings only need a shared lock so concurrent DNS queries do
+	// not serialize behind one exclusive pool mutex.
+	p.mux.RLock()
+	ip, exist := p.store.GetByHost(host)
+	if exist && p.inRange(ip) {
+		p.mux.RUnlock()
+		return ip
+	}
+	p.mux.RUnlock()
+
+	p.mux.Lock()
+	defer p.mux.Unlock()
+	if ip, exist = p.store.GetByHost(host); exist {
 		if p.inRange(ip) {
 			return ip
 		}
@@ -55,7 +65,7 @@ func (p *Pool) Lookup(host string) netip.Addr {
 		p.store.DelByIP(ip)
 	}
 
-	ip := p.get(host)
+	ip = p.get(host)
 	if _, paired := p.store.(pairStore); !paired {
 		p.store.PutByHost(host, ip)
 	}
@@ -69,16 +79,16 @@ func (p *Pool) inRange(ip netip.Addr) bool {
 
 // LookBack return host with the fake ip
 func (p *Pool) LookBack(ip netip.Addr) (string, bool) {
-	p.mux.Lock()
-	defer p.mux.Unlock()
+	p.mux.RLock()
+	defer p.mux.RUnlock()
 
 	return p.store.GetByIP(ip)
 }
 
 // Exist returns if given ip exists in fake-ip pool
 func (p *Pool) Exist(ip netip.Addr) bool {
-	p.mux.Lock()
-	defer p.mux.Unlock()
+	p.mux.RLock()
+	defer p.mux.RUnlock()
 
 	return p.store.Exist(ip)
 }
@@ -172,6 +182,9 @@ func (p *Pool) StoreState() {
 		if p.cycle {
 			s.PutByHost(cycleKey, p.offset)
 		}
+		// Persist queued mapping writes with the allocation state; StoreState
+		// is the shutdown hook and must not leave a write-behind batch unsaved.
+		_ = s.Sync()
 	}
 }
 

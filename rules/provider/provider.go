@@ -113,9 +113,15 @@ type ruleSetProvider struct {
 
 type RuleSetProvider struct {
 	*ruleSetProvider
+	closed atomic.Bool
 }
 
 func (rp *ruleSetProvider) Initial() error {
+	if rp.Fetcher.Started() {
+		// Reused across config reloads: the file watcher or pull loop is
+		// already running and the parsed strategy is current.
+		return nil
+	}
 	_, err := rp.Fetcher.Initial()
 	return err
 }
@@ -139,7 +145,9 @@ func (rp *ruleSetProvider) MarshalJSON() ([]byte, error) {
 }
 
 func (rp *RuleSetProvider) Close() error {
+	rp.closed.Store(true)
 	runtime.SetFinalizer(rp, nil)
+	releaseReusableRuleProvider(rp)
 	return rp.ruleSetProvider.Close()
 }
 
@@ -165,9 +173,7 @@ func NewRuleSetProvider(name string, behavior P.RuleBehavior, format P.RuleForma
 		return rulesParse(bytes, newStrategy(behavior, parse), format)
 	}, onUpdate)
 
-	wrapper := &RuleSetProvider{
-		rp,
-	}
+	wrapper := &RuleSetProvider{ruleSetProvider: rp}
 
 	runtime.SetFinalizer(wrapper, (*RuleSetProvider).Close)
 	return wrapper
