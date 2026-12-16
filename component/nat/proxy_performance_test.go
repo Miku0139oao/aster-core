@@ -2,6 +2,7 @@ package nat
 
 import (
 	"fmt"
+	"math/rand"
 	"net"
 	"net/netip"
 	"strconv"
@@ -121,7 +122,9 @@ func BenchmarkTableExistingFlow64(b *testing.B) {
 // BenchmarkTableExistingFlowK sweeps concurrent flow counts. The last-hit
 // cache is sticky per slot, so above natHitSlots flows every extra flow pays a
 // full xsync lookup on each packet. This is the regime that matters for a real
-// UDP association table; the fixed 64-flow benchmark cannot see it.
+// UDP association table; the fixed 64-flow benchmark cannot see it. Ports are
+// unique randomized ephemeral ports like a real client population instead of a
+// fixed odd stride that artificially avoided slot collisions.
 func BenchmarkTableExistingFlowK(b *testing.B) {
 	for _, flows := range []int{32, 256, 1024} {
 		b.Run(strconv.Itoa(flows), func(b *testing.B) {
@@ -129,11 +132,11 @@ func BenchmarkTableExistingFlowK(b *testing.B) {
 			sender := &benchmarkPacketSender{}
 			maker := func() C.PacketSender { return sender }
 			keys := make([]C.UDPNatKey, flows)
+			rng := rand.New(rand.NewSource(1))
+			ports := rng.Perm(28232)
 			for i := range keys {
-				// Realistic ephemeral ports, unlike sequential 10000+i which can
-				// alias the low bits that select a slot.
 				keys[i] = C.UDPNatKey{AddrPort: netip.AddrPortFrom(
-					netip.AddrFrom4([4]byte{192, 0, 2, 1}), uint16(32768+(i*7919)%28232))}
+					netip.AddrFrom4([4]byte{192, 0, 2, 1}), uint16(32768+ports[i]))}
 				if _, loaded, admitted := table.GetOrCreate(keys[i], maker); loaded || !admitted {
 					b.Fatal("failed to create NAT flow")
 				}
@@ -153,6 +156,100 @@ func BenchmarkTableExistingFlowK(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+// BenchmarkTableExistingFlowSharedPort exercises many LAN clients that reuse
+// the same fixed source port (game consoles, QUIC, WireGuard, VoIP). Hashing
+// only the port collapsed all of these onto one sticky slot; hashing the full
+// flow identity spreads them across the cache.
+func BenchmarkTableExistingFlowSharedPort(b *testing.B) {
+	for _, flows := range []int{32, 256, 1024} {
+		b.Run(strconv.Itoa(flows), func(b *testing.B) {
+			table := New()
+			sender := &benchmarkPacketSender{}
+			maker := func() C.PacketSender { return sender }
+			keys := make([]C.UDPNatKey, flows)
+			for i := range keys {
+				keys[i] = C.UDPNatKey{AddrPort: netip.AddrPortFrom(
+					netip.AddrFrom4([4]byte{10, byte(i >> 16), byte(i >> 8), byte(i)}), 3074)}
+				if _, loaded, admitted := table.GetOrCreate(keys[i], maker); loaded || !admitted {
+					b.Fatal("failed to create NAT flow")
+				}
+			}
+			for i := range keys {
+				if _, loaded, admitted := table.GetOrCreate(keys[i], maker); !loaded || !admitted {
+					b.Fatal("failed to prime NAT last-hit cache")
+				}
+			}
+
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				got, loaded, admitted := table.GetOrCreate(keys[i%flows], maker)
+				if !loaded || !admitted || got != sender {
+					b.Fatal("existing NAT flow was not found")
+				}
+			}
+		})
+	}
+}
+
+// BenchmarkTableLocalConnHit measures the real sticky-hit path for a reply
+// datagram: last-hit slot lookup, localMu, netip.AddrPort map lookup and the
+// atomic last-used refresh. It should stay allocation-free.
+func BenchmarkTableLocalConnHit(b *testing.B) {
+	table := New()
+	flow := C.UDPNatKey{AddrPort: netip.MustParseAddrPort("192.0.2.1:12345")}
+	if _, _, admitted := table.GetOrCreate(flow, func() C.PacketSender { return nil }); !admitted {
+		b.Fatal("failed to create NAT entry")
+	}
+	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(func() { _ = conn.Close(); table.Delete(flow) })
+	remote := netip.MustParseAddrPort("198.51.100.1:53")
+	if _, err := table.GetOrCreateLocalConn(flow, remote, localConnMaker(func(func()) (*net.UDPConn, error) {
+		return conn, nil
+	})); err != nil {
+		b.Fatal(err)
+	}
+	missingMaker := localConnMaker(func(func()) (*net.UDPConn, error) { b.Fatal("maker called on hit"); return nil, nil })
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		got, err := table.GetOrCreateLocalConn(flow, remote, missingMaker)
+		if err != nil || got != conn {
+			b.Fatalf("conn=%v err=%v", got, err)
+		}
+	}
+}
+
+// BenchmarkTableLocalConnTouch measures the reader-side idle refresh callback
+// bound to a created local socket: no table lookup and no mutex.
+func BenchmarkTableLocalConnTouch(b *testing.B) {
+	table := New()
+	flow := C.UDPNatKey{AddrPort: netip.MustParseAddrPort("192.0.2.2:12345")}
+	if _, _, admitted := table.GetOrCreate(flow, func() C.PacketSender { return nil }); !admitted {
+		b.Fatal("failed to create NAT entry")
+	}
+	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(func() { _ = conn.Close(); table.Delete(flow) })
+	var touch func()
+	if _, err := table.GetOrCreateLocalConn(flow, netip.MustParseAddrPort("198.51.100.2:53"), localConnMaker(func(t func()) (*net.UDPConn, error) {
+		touch = t
+		return conn, nil
+	})); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		touch()
 	}
 }
 

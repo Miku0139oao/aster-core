@@ -9,6 +9,7 @@ import (
 	"time"
 
 	C "github.com/Miku0139oao/aster-core/constant"
+	"github.com/Miku0139oao/aster-core/constant/features"
 )
 
 type dropCountPacket struct {
@@ -38,6 +39,60 @@ func drainSenderChannel(sender *packetSender) int {
 		default:
 			return leftover
 		}
+	}
+}
+
+func TestPacketSenderQueueCapacityMatchesBuild(t *testing.T) {
+	want := senderCapacity
+	if features.WithLowMemory {
+		want = senderCapacityLowMemory
+	}
+	if got := packetSenderCapacity(); got != want {
+		t.Fatalf("packetSenderCapacity() = %d, want %d", got, want)
+	}
+	sender := newPacketSender().(*packetSender)
+	t.Cleanup(sender.Close)
+	if got := cap(sender.ch); got != want {
+		t.Fatalf("sender channel capacity = %d, want %d", got, want)
+	}
+	if senderCapacity != 32 || senderCapacityLowMemory != 16 {
+		t.Fatalf("unexpected sender capacities: %d/%d", senderCapacity, senderCapacityLowMemory)
+	}
+}
+
+func TestPacketSenderSendPreservesOrderAndCountsFullDrops(t *testing.T) {
+	sender := newPacketSender().(*packetSender)
+	t.Cleanup(sender.Close)
+	wantCap := packetSenderCapacity()
+	const extra = 8
+	var drops atomic.Int64
+	sent := make([]C.PacketAdapter, 0, wantCap+extra)
+	for i := 0; i < wantCap+extra; i++ {
+		packet := newDropCountAdapter(&drops)
+		sent = append(sent, packet)
+		sender.Send(packet)
+	}
+	if got := drops.Load(); got != extra {
+		t.Fatalf("drops after overflow = %d, want %d", got, extra)
+	}
+	if got := sender.droppedFull.Load(); got != extra {
+		t.Fatalf("droppedFull = %d, want %d", got, extra)
+	}
+	if got := len(sender.ch); got != wantCap {
+		t.Fatalf("queued packets = %d, want %d", got, wantCap)
+	}
+	for i := 0; i < wantCap; i++ {
+		packet, ok := <-sender.ch
+		if !ok {
+			t.Fatalf("queue closed at %d", i)
+		}
+		if packet != sent[i] {
+			t.Fatalf("FIFO order changed at index %d", i)
+		}
+		packet.Drop()
+	}
+	if got := drops.Load(); got != int64(wantCap+extra) {
+		t.Fatalf("total drops = %d, want %d", got, wantCap+extra)
 	}
 }
 

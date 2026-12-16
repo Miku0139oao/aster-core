@@ -13,6 +13,16 @@ import (
 	C "github.com/Miku0139oao/aster-core/constant"
 )
 
+type localConnMakerFunc func(touch func()) (*net.UDPConn, error)
+
+func (f localConnMakerFunc) MakeLocalConn(_ netip.AddrPort, touch func()) (*net.UDPConn, error) {
+	return f(touch)
+}
+
+func localConnMaker(f func(touch func()) (*net.UDPConn, error)) localConnMakerFunc {
+	return f
+}
+
 func TestGetOrCreateLocalConnPromiseCannotMissCompletion(t *testing.T) {
 	table := New()
 	flow := C.UDPNatKey{AddrPort: netip.MustParseAddrPort("192.0.2.1:12345")}
@@ -29,13 +39,13 @@ func TestGetOrCreateLocalConnPromiseCannotMissCompletion(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer listener.Close()
-	maker := func() (*net.UDPConn, error) {
+	maker := localConnMaker(func(func()) (*net.UDPConn, error) {
 		if calls.Add(1) == 1 {
 			close(started)
 		}
 		<-release
 		return listener, nil
-	}
+	})
 
 	const waiters = 32
 	results := make(chan *net.UDPConn, waiters)
@@ -45,7 +55,7 @@ func TestGetOrCreateLocalConnPromiseCannotMissCompletion(t *testing.T) {
 	for i := 0; i < waiters; i++ {
 		go func() {
 			defer wg.Done()
-			conn, err := table.GetOrCreateLocalConn(flow, "198.51.100.1:53", maker)
+			conn, err := table.GetOrCreateLocalConn(flow, netip.MustParseAddrPort("198.51.100.1:53"), maker)
 			results <- conn
 			errs <- err
 		}()
@@ -115,12 +125,83 @@ func TestNatCacheSlotSpreadsSequentialPorts(t *testing.T) {
 	seen := make(map[uint]struct{}, natHitSlots)
 	for i := 0; i < natHitSlots; i++ {
 		key := C.UDPNatKey{AddrPort: netip.AddrPortFrom(netip.AddrFrom4([4]byte{192, 0, 2, 1}), uint16(10000+i))}
-		slot := natCacheSlot(key)
-		if _, dup := seen[slot]; dup {
-			t.Fatalf("slot %d collided for sequential client ports", slot)
-		}
-		seen[slot] = struct{}{}
+		seen[natCacheSlot(key)] = struct{}{}
 	}
+	// Full-identity hashing spreads sequential ports like a random hash: about
+	// 63% of 4096 slots are expected to be occupied (2589). The old port-only
+	// mask filled all 4096 slots for one client but aliased every LAN client
+	// reusing the same source port.
+	if len(seen) < natHitSlots/2 {
+		t.Fatalf("sequential ports spread across %d slots, want at least %d", len(seen), natHitSlots/2)
+	}
+	// A larger sequential sweep must approach full slot coverage.
+	seen = make(map[uint]struct{}, natHitSlots)
+	for i := 0; i < 65536; i++ {
+		key := C.UDPNatKey{AddrPort: netip.AddrPortFrom(netip.AddrFrom4([4]byte{192, 0, 2, 1}), uint16(i))}
+		seen[natCacheSlot(key)] = struct{}{}
+	}
+	if len(seen) < natHitSlots-64 {
+		t.Fatalf("sequential port sweep occupied %d slots, want at least %d", len(seen), natHitSlots-64)
+	}
+}
+
+func TestNatCacheSlotMixesClientAddressAndIngress(t *testing.T) {
+	const flows = 256
+	// Same fixed source port from many clients must not collapse onto one slot.
+	slots := make(map[uint]struct{}, flows)
+	for i := 0; i < flows; i++ {
+		key := C.UDPNatKey{AddrPort: netip.AddrPortFrom(
+			netip.AddrFrom4([4]byte{10, byte(i >> 8), byte(i), 1}), 3074)}
+		slots[natCacheSlot(key)] = struct{}{}
+	}
+	if len(slots) < flows*3/4 {
+		t.Fatalf("shared-port clients spread across %d slots, want at least %d", len(slots), flows*3/4)
+	}
+
+	// Same client address+port under different ingress namespaces must spread.
+	slots = make(map[uint]struct{}, flows)
+	for i := 0; i < flows; i++ {
+		key := C.UDPNatKey{
+			AddrPort:    netip.MustParseAddrPort("192.0.2.1:12345"),
+			IngressType: C.TPROXY,
+			IngressName: fmt.Sprintf("in-%d", i),
+		}
+		slots[natCacheSlot(key)] = struct{}{}
+	}
+	if len(slots) < flows*3/4 {
+		t.Fatalf("ingress names spread across %d slots, want at least %d", len(slots), flows*3/4)
+	}
+
+	slots = make(map[uint]struct{}, flows)
+	for i := 0; i < flows; i++ {
+		key := C.UDPNatKey{
+			AddrPort:        netip.MustParseAddrPort("192.0.2.1:12345"),
+			IngressAddrPort: netip.AddrPortFrom(netip.AddrFrom4([4]byte{10, 0, byte(i >> 8), byte(i)}), 1000),
+			IngressType:     C.TPROXY,
+			IngressName:     "in",
+		}
+		slots[natCacheSlot(key)] = struct{}{}
+	}
+	if len(slots) < flows*3/4 {
+		t.Fatalf("ingress addresses spread across %d slots, want at least %d", len(slots), flows*3/4)
+	}
+}
+
+// collidingNatKey returns a distinct key that shares base's sticky last-hit
+// slot, so occupancy/delete tests can exercise slot sharing with full-identity
+// hashing.
+func collidingNatKey(t *testing.T, base C.UDPNatKey) C.UDPNatKey {
+	t.Helper()
+	slot := natCacheSlot(base)
+	for i := 1; i < 1<<20; i++ {
+		candidate := base
+		candidate.IngressName = fmt.Sprintf("collide-%d", i)
+		if natCacheSlot(candidate) == slot {
+			return candidate
+		}
+	}
+	t.Fatal("could not find a colliding NAT hit slot")
+	return C.UDPNatKey{}
 }
 
 func TestNatCacheSlotSpreadsRawKeys(t *testing.T) {
@@ -252,9 +333,9 @@ func TestDeleteReleasesLastHitOfExactEntry(t *testing.T) {
 func TestDeleteDoesNotClearLiveOccupantOnSameSlot(t *testing.T) {
 	table := New()
 	a := C.UDPNatKey{AddrPort: netip.MustParseAddrPort("192.0.2.1:12345"), IngressType: 1, IngressName: "in-a"}
-	b := C.UDPNatKey{AddrPort: netip.MustParseAddrPort("192.0.2.1:12345"), IngressType: 2, IngressName: "in-b"}
-	if natCacheSlot(a) != natCacheSlot(b) {
-		t.Fatal("expected A and B to share a last-hit slot")
+	b := collidingNatKey(t, a)
+	if natCacheSlot(a) != natCacheSlot(b) || a == b {
+		t.Fatal("expected distinct A and B sharing a last-hit slot")
 	}
 	sa := &benchmarkPacketSender{}
 	sb := &benchmarkPacketSender{}
@@ -330,10 +411,13 @@ func TestGetOrCreateLocalConnRetriesAfterFailure(t *testing.T) {
 		t.Fatal("failed to create test NAT entry")
 	}
 	expected := errors.New("listen failed")
-	if _, err := table.GetOrCreateLocalConn(flow, "198.51.100.2:53", func() (*net.UDPConn, error) {
+	if _, err := table.GetOrCreateLocalConn(flow, netip.MustParseAddrPort("198.51.100.2:53"), localConnMaker(func(func()) (*net.UDPConn, error) {
 		return nil, expected
-	}); !errors.Is(err, expected) {
+	})); !errors.Is(err, expected) {
 		t.Fatalf("unexpected first error: %v", err)
+	}
+	if got := table.LocalConnCount(); got != 0 {
+		t.Fatalf("failed creation leaked local conn reservation: count = %d", got)
 	}
 
 	listener, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
@@ -341,9 +425,9 @@ func TestGetOrCreateLocalConnRetriesAfterFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer listener.Close()
-	conn, err := table.GetOrCreateLocalConn(flow, "198.51.100.2:53", func() (*net.UDPConn, error) {
+	conn, err := table.GetOrCreateLocalConn(flow, netip.MustParseAddrPort("198.51.100.2:53"), localConnMaker(func(func()) (*net.UDPConn, error) {
 		return listener, nil
-	})
+	}))
 	if err != nil || conn != listener {
 		t.Fatalf("retry failed: conn=%v err=%v", conn, err)
 	}
@@ -377,7 +461,7 @@ func newLocalConnTestFlow(t *testing.T, table *Table) C.UDPNatKey {
 
 func countLocalConns(table *Table, flow C.UDPNatKey) int {
 	count := 0
-	table.RangeForLocalConn(flow, func(string, *net.UDPConn) bool {
+	table.RangeForLocalConn(flow, func(netip.AddrPort, *net.UDPConn) bool {
 		count++
 		return true
 	})
@@ -391,16 +475,19 @@ func TestLocalConnsAreBoundedPerFlowWithLRU(t *testing.T) {
 	clock := time.Unix(1000, 0)
 	table.now = func() time.Time { return clock }
 	flow := newLocalConnTestFlow(t, table)
-	maker := func() (*net.UDPConn, error) { return newLoopbackUDP(t), nil }
+	maker := localConnMaker(func(func()) (*net.UDPConn, error) { return newLoopbackUDP(t), nil })
 
 	var conns []*net.UDPConn
 	for i := 1; i <= 4; i++ {
 		clock = clock.Add(time.Second)
-		conn, err := table.GetOrCreateLocalConn(flow, fmt.Sprintf("198.51.100.%d:53", i), maker)
+		conn, err := table.GetOrCreateLocalConn(flow, netip.MustParseAddrPort(fmt.Sprintf("198.51.100.%d:53", i)), maker)
 		if err != nil {
 			t.Fatal(err)
 		}
 		conns = append(conns, conn)
+	}
+	if got := table.LocalConnCount(); got != 3 {
+		t.Fatalf("local conn count = %d, want 3", got)
 	}
 	if !localConnClosed(t, conns[0]) {
 		t.Fatal("oldest local conn was not evicted at the per-flow cap")
@@ -414,12 +501,12 @@ func TestLocalConnsAreBoundedPerFlowWithLRU(t *testing.T) {
 	// Refresh the oldest surviving destination; adding another entry must then
 	// evict .3 rather than .2.
 	clock = clock.Add(time.Second)
-	touched, err := table.GetOrCreateLocalConn(flow, "198.51.100.2:53", maker)
+	touched, err := table.GetOrCreateLocalConn(flow, netip.MustParseAddrPort("198.51.100.2:53"), maker)
 	if err != nil || touched != conns[1] {
 		t.Fatalf("lookup of live local conn failed: conn=%v err=%v", touched, err)
 	}
 	clock = clock.Add(time.Second)
-	fifth, err := table.GetOrCreateLocalConn(flow, "198.51.100.5:53", maker)
+	fifth, err := table.GetOrCreateLocalConn(flow, netip.MustParseAddrPort("198.51.100.5:53"), maker)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -434,6 +521,9 @@ func TestLocalConnsAreBoundedPerFlowWithLRU(t *testing.T) {
 	}
 
 	table.Delete(flow)
+	if got := table.LocalConnCount(); got != 0 {
+		t.Fatalf("local conn table count after Delete = %d, want 0", got)
+	}
 	for _, conn := range []*net.UDPConn{conns[1], conns[3], fifth} {
 		if !localConnClosed(t, conn) {
 			t.Fatal("Delete left a local conn open")
@@ -452,16 +542,28 @@ func TestLocalConnsPruneIdleAndTouchExtendsLife(t *testing.T) {
 	clock := time.Unix(2000, 0)
 	table.now = func() time.Time { return clock }
 	flow := newLocalConnTestFlow(t, table)
-	maker := func() (*net.UDPConn, error) { return newLoopbackUDP(t), nil }
+	touches := make(map[netip.AddrPort]func())
+	maker := localConnMaker(func(touch func()) (*net.UDPConn, error) {
+		return newLoopbackUDP(t), nil
+	})
+	makeRemote := func(remote netip.AddrPort) (*net.UDPConn, error) {
+		return table.GetOrCreateLocalConn(flow, remote, localConnMaker(func(touch func()) (*net.UDPConn, error) {
+			touches[remote] = touch
+			return maker(touch)
+		}))
+	}
 
-	first, err := table.GetOrCreateLocalConn(flow, "198.51.100.1:53", maker)
+	firstAddr := netip.MustParseAddrPort("198.51.100.1:53")
+	secondAddr := netip.MustParseAddrPort("198.51.100.2:53")
+	thirdAddr := netip.MustParseAddrPort("198.51.100.3:53")
+	first, err := makeRemote(firstAddr)
 	if err != nil {
 		t.Fatal(err)
 	}
 	clock = clock.Add(40 * time.Second)
-	table.TouchLocalConn(flow, "198.51.100.1:53")
+	touches[firstAddr]()
 	clock = clock.Add(31 * time.Second)
-	second, err := table.GetOrCreateLocalConn(flow, "198.51.100.2:53", maker)
+	second, err := makeRemote(secondAddr)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -469,7 +571,7 @@ func TestLocalConnsPruneIdleAndTouchExtendsLife(t *testing.T) {
 		t.Fatal("touch did not keep the local conn alive")
 	}
 	clock = clock.Add(30 * time.Second)
-	third, err := table.GetOrCreateLocalConn(flow, "198.51.100.3:53", maker)
+	third, err := makeRemote(thirdAddr)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -482,15 +584,21 @@ func TestLocalConnsPruneIdleAndTouchExtendsLife(t *testing.T) {
 	if got := countLocalConns(table, flow); got != 2 {
 		t.Fatalf("local conn count = %d, want 2", got)
 	}
+	if got := table.LocalConnCount(); got != 2 {
+		t.Fatalf("local conn table count = %d, want 2", got)
+	}
 	table.Delete(flow)
+	if got := table.LocalConnCount(); got != 0 {
+		t.Fatalf("local conn table count after Delete = %d, want 0", got)
+	}
 }
 
 func TestGetOrCreateLocalConnRejectsDeletedFlowAndDeleteClosesConns(t *testing.T) {
 	table := New()
 	flow := newLocalConnTestFlow(t, table)
-	conn, err := table.GetOrCreateLocalConn(flow, "198.51.100.9:53", func() (*net.UDPConn, error) {
+	conn, err := table.GetOrCreateLocalConn(flow, netip.MustParseAddrPort("198.51.100.9:53"), localConnMaker(func(func()) (*net.UDPConn, error) {
 		return newLoopbackUDP(t), nil
-	})
+	}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -498,10 +606,156 @@ func TestGetOrCreateLocalConnRejectsDeletedFlowAndDeleteClosesConns(t *testing.T
 	if !localConnClosed(t, conn) {
 		t.Fatal("Delete did not close the local conn")
 	}
-	if _, err := table.GetOrCreateLocalConn(flow, "198.51.100.9:53", func() (*net.UDPConn, error) {
+	if _, err := table.GetOrCreateLocalConn(flow, netip.MustParseAddrPort("198.51.100.9:53"), localConnMaker(func(func()) (*net.UDPConn, error) {
 		t.Fatal("maker must not run for a deleted flow")
 		return nil, nil
-	}); err == nil {
+	})); err == nil {
 		t.Fatal("GetOrCreateLocalConn succeeded for a deleted flow")
+	}
+	if got := table.LocalConnCount(); got != 0 {
+		t.Fatalf("local conn table count after Delete = %d, want 0", got)
+	}
+}
+
+func TestLocalConnsBoundedGloballyAcrossFlows(t *testing.T) {
+	table := New()
+	table.localConnMaxTotal = 2
+	table.localConnIdleTTL = time.Hour
+	flowA := newLocalConnTestFlow(t, table)
+	flowB := C.UDPNatKey{AddrPort: netip.MustParseAddrPort("192.0.2.11:40001")}
+	if _, _, admitted := table.GetOrCreate(flowB, func() C.PacketSender { return nil }); !admitted {
+		t.Fatal("failed to create second NAT entry")
+	}
+	maker := localConnMaker(func(func()) (*net.UDPConn, error) { return newLoopbackUDP(t), nil })
+	if _, err := table.GetOrCreateLocalConn(flowA, netip.MustParseAddrPort("198.51.100.1:53"), maker); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := table.GetOrCreateLocalConn(flowB, netip.MustParseAddrPort("198.51.100.2:53"), maker); err != nil {
+		t.Fatal(err)
+	}
+	if got := table.LocalConnCount(); got != 2 || table.LocalConnMax() != 2 {
+		t.Fatalf("local conn count/max = %d/%d, want 2/2", got, table.LocalConnMax())
+	}
+	if _, err := table.GetOrCreateLocalConn(flowB, netip.MustParseAddrPort("198.51.100.3:53"), maker); !errors.Is(err, C.ErrLocalConnLimit) {
+		t.Fatalf("third local conn error = %v, want ErrLocalConnLimit", err)
+	}
+	if got := table.LocalConnRejected(); got != 1 {
+		t.Fatalf("local conn rejected = %d, want 1", got)
+	}
+	// Existing destinations still work at the cap without reserving a new slot.
+	if _, err := table.GetOrCreateLocalConn(flowA, netip.MustParseAddrPort("198.51.100.1:53"), maker); err != nil {
+		t.Fatalf("existing local conn lookup at cap failed: %v", err)
+	}
+	table.Delete(flowA)
+	if got := table.LocalConnCount(); got != 1 {
+		t.Fatalf("local conn count after deleting flow A = %d, want 1", got)
+	}
+	if _, err := table.GetOrCreateLocalConn(flowB, netip.MustParseAddrPort("198.51.100.3:53"), maker); err != nil {
+		t.Fatalf("reservation was not released by Delete: %v", err)
+	}
+	if got := table.LocalConnCount(); got != 2 {
+		t.Fatalf("local conn count after recreate = %d, want 2", got)
+	}
+	table.Delete(flowB)
+	if got := table.LocalConnCount(); got != 0 {
+		t.Fatalf("local conn count after final Delete = %d, want 0", got)
+	}
+}
+
+func TestLocalConnGlobalCapReservesPendingCreations(t *testing.T) {
+	table := New()
+	table.localConnMaxTotal = 1
+	flowA := newLocalConnTestFlow(t, table)
+	flowB := C.UDPNatKey{AddrPort: netip.MustParseAddrPort("192.0.2.12:40002")}
+	if _, _, admitted := table.GetOrCreate(flowB, func() C.PacketSender { return nil }); !admitted {
+		t.Fatal("failed to create second NAT entry")
+	}
+	started := make(chan struct{})
+	release := make(chan struct{})
+	firstDone := make(chan error, 1)
+	go func() {
+		_, err := table.GetOrCreateLocalConn(flowA, netip.MustParseAddrPort("198.51.100.1:53"), localConnMaker(func(func()) (*net.UDPConn, error) {
+			close(started)
+			<-release
+			return newLoopbackUDP(t), nil
+		}))
+		firstDone <- err
+	}()
+	<-started
+	if got := table.LocalConnCount(); got != 1 {
+		t.Fatalf("pending creation reservation count = %d, want 1", got)
+	}
+	if _, err := table.GetOrCreateLocalConn(flowB, netip.MustParseAddrPort("198.51.100.2:53"), localConnMaker(func(func()) (*net.UDPConn, error) {
+		t.Fatal("maker must not run without a reservation")
+		return nil, nil
+	})); !errors.Is(err, C.ErrLocalConnLimit) {
+		t.Fatalf("concurrent creation error = %v, want ErrLocalConnLimit", err)
+	}
+	close(release)
+	if err := <-firstDone; err != nil {
+		t.Fatal(err)
+	}
+	if got := table.LocalConnCount(); got != 1 {
+		t.Fatalf("local conn count after pending success = %d, want 1", got)
+	}
+	table.Delete(flowA)
+	if got := table.LocalConnCount(); got != 0 {
+		t.Fatalf("local conn count after Delete = %d, want 0", got)
+	}
+}
+
+func TestLocalConnGlobalCapConcurrentAdmission(t *testing.T) {
+	const maxLocal = 8
+	table := New()
+	table.localConnMaxTotal = maxLocal
+	table.localConnIdleTTL = time.Hour
+	const flows = 16
+	keys := make([]C.UDPNatKey, flows)
+	for i := range keys {
+		keys[i] = C.UDPNatKey{AddrPort: netip.AddrPortFrom(netip.AddrFrom4([4]byte{192, 0, 2, 1}), uint16(45000+i))}
+		if _, _, admitted := table.GetOrCreate(keys[i], func() C.PacketSender { return nil }); !admitted {
+			t.Fatal("failed to create NAT entry")
+		}
+	}
+	var wg sync.WaitGroup
+	var maxSeen atomic.Int64
+	for i := range keys {
+		wg.Add(1)
+		go func(flow C.UDPNatKey) {
+			defer wg.Done()
+			conn, err := table.GetOrCreateLocalConn(flow, netip.MustParseAddrPort("198.51.100.1:53"), localConnMaker(func(func()) (*net.UDPConn, error) {
+				return newLoopbackUDP(t), nil
+			}))
+			if err != nil && !errors.Is(err, C.ErrLocalConnLimit) {
+				t.Errorf("unexpected error: %v", err)
+			}
+			if err == nil && conn == nil {
+				t.Error("nil conn without error")
+			}
+			if n := table.LocalConnCount(); n > maxSeen.Load() {
+				for {
+					cur := maxSeen.Load()
+					if n <= cur || maxSeen.CompareAndSwap(cur, n) {
+						break
+					}
+				}
+			}
+		}(keys[i])
+	}
+	wg.Wait()
+	if got := table.LocalConnCount(); got > maxLocal {
+		t.Fatalf("local conn count %d exceeded global cap %d", got, maxLocal)
+	}
+	if got := table.LocalConnCount(); got != int64(maxLocal) {
+		t.Fatalf("local conn count = %d, want %d", got, maxLocal)
+	}
+	if got := table.LocalConnRejected(); got != flows-maxLocal {
+		t.Fatalf("rejected = %d, want %d", got, flows-maxLocal)
+	}
+	for _, key := range keys {
+		table.Delete(key)
+	}
+	if got := table.LocalConnCount(); got != 0 {
+		t.Fatalf("local conn count after deletes = %d, want 0", got)
 	}
 }

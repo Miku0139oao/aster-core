@@ -38,8 +38,14 @@ import (
 )
 
 const (
-	queueCapacity  = 64  // chan capacity tcpQueue and udpQueue
-	senderCapacity = 128 // chan capacity of PacketSender
+	queueCapacity = 64 // chan capacity tcpQueue and udpQueue
+	// senderCapacity is the per-flow PacketSender queue capacity. Every NAT
+	// entry pays this queue buffer for its whole lifetime even when idle
+	// (interface slots are 16 bytes on 64-bit), so 128 pinned about 2 KiB per
+	// flow (~17 MiB at the 8192-entry cap). 32 still buffers a first-packet
+	// burst while dial/ResolveUDP blocks Process without hoarding idle memory.
+	senderCapacity          = 32
+	senderCapacityLowMemory = 16 // under with_low_memory
 )
 
 var (

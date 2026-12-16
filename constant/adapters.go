@@ -65,6 +65,12 @@ const (
 
 var ErrNotSupport = errors.New("no support")
 
+// ErrLocalConnLimit reports that the NAT table-wide transparent local UDP
+// socket cap has no free reservation for a new destination socket. Callers may
+// drop the current reply but should keep the NAT flow alive so a later packet
+// can retry after idle or deleted sockets release capacity.
+var ErrLocalConnLimit = errors.New("UDP local connection limit reached")
+
 type Connection interface {
 	Chains() Chain
 	ProviderChains() Chain
@@ -427,9 +433,20 @@ type NatTable interface {
 
 	Delete(key UDPNatKey)
 
-	GetOrCreateLocalConn(flow UDPNatKey, remote string, maker func() (*net.UDPConn, error)) (*net.UDPConn, error)
+	// GetOrCreateLocalConn returns the transparent reply socket for remote,
+	// dialing it through maker when absent. The key is a comparable
+	// netip.AddrPort so the per-datagram reply path does not format a remote
+	// string. maker.MakeLocalConn receives a touch callback bound to the
+	// created socket; calling it refreshes the idle timestamp without a table
+	// lookup or lock.
+	GetOrCreateLocalConn(flow UDPNatKey, remote netip.AddrPort, maker LocalConnMaker) (*net.UDPConn, error)
 
-	TouchLocalConn(flow UDPNatKey, remote string)
+	RangeForLocalConn(flow UDPNatKey, f func(key netip.AddrPort, value *net.UDPConn) bool)
+}
 
-	RangeForLocalConn(flow UDPNatKey, f func(key string, value *net.UDPConn) bool)
+// LocalConnMaker dials the transparent reply socket for a flow destination. It
+// is an interface instead of a func value so a caller can pass an existing
+// packet object without allocating a closure on every reply datagram.
+type LocalConnMaker interface {
+	MakeLocalConn(remote netip.AddrPort, touch func()) (*net.UDPConn, error)
 }

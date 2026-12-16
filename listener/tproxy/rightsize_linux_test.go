@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"net"
 	"net/netip"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -55,7 +56,7 @@ func TestListenLocalConnRightSizesReads(t *testing.T) {
 	t.Cleanup(func() { _ = lc.Close() })
 	lcAddr := lc.LocalAddr()
 
-	for _, size := range []int{1, 200, 2048, 2049} {
+	for _, size := range []int{1, 200, 2048, 2049, pool.UDPBufferSize - 1, pool.UDPBufferSize} {
 		payload := make([]byte, size)
 		for i := range payload {
 			payload[i] = byte(i*17 + size)
@@ -89,6 +90,97 @@ func TestListenLocalConnRightSizesReads(t *testing.T) {
 		}
 		if err := pool.Put(reused); err != nil {
 			t.Fatalf("size=%d: pool put: %v", size, err)
+		}
+	}
+}
+
+type readLocalResult struct {
+	data []byte
+	err  error
+}
+
+// TestReadLocalUDPIdleAndLargeDatagram pins the transparent reply read helper:
+// an idle reader blocked waiting for readability must not hold a pooled 16 KiB
+// slab, and datagrams up to pool.UDPBufferSize must arrive intact and
+// right-sized. It uses an ordinary connected loopback socket so it does not
+// need transparent proxy privileges.
+func TestReadLocalUDPIdleAndLargeDatagram(t *testing.T) {
+	server, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = server.Close() })
+	client, err := net.DialUDP("udp4", nil, server.LocalAddr().(*net.UDPAddr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+	rc, err := server.SyscallConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var outstanding atomic.Int64
+	var acquires atomic.Int64
+	acquire := func() []byte {
+		acquires.Add(1)
+		outstanding.Add(1)
+		return pool.Get(pool.UDPBufferSize)
+	}
+	release := func(buf []byte) {
+		outstanding.Add(-1)
+		_ = pool.Put(buf)
+	}
+	results := make(chan readLocalResult, 8)
+	go func() {
+		for {
+			data, err := readLocalUDP(rc, acquire, release)
+			results <- readLocalResult{data: data, err: err}
+			if err != nil {
+				return
+			}
+		}
+	}()
+
+	// Let the reader reach its wait with no queued data.
+	time.Sleep(100 * time.Millisecond)
+	if got := outstanding.Load(); got != 0 {
+		t.Fatalf("idle local reader pinned %d pooled buffers, want 0", got)
+	}
+	if got := acquires.Load(); got > 2 {
+		t.Fatalf("idle local reader acquired %d buffers while waiting, want at most 2", got)
+	}
+
+	for _, size := range []int{1, 200, 2048, 2049, pool.UDPBufferSize} {
+		payload := make([]byte, size)
+		for i := range payload {
+			payload[i] = byte(i*13 + size)
+		}
+		if _, err := client.Write(payload); err != nil {
+			t.Fatalf("size=%d: write: %v", size, err)
+		}
+		var res readLocalResult
+		select {
+		case res = <-results:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("size=%d: timed out waiting for local read", size)
+		}
+		if res.err != nil {
+			t.Fatalf("size=%d: read error: %v", size, res.err)
+		}
+		if !bytes.Equal(res.data, payload) {
+			t.Fatalf("size=%d: payload mismatch: got %d bytes", size, len(res.data))
+		}
+		wantCap := pool.UDPBufferSize
+		if size <= 2048 {
+			wantCap = rightSizeClassCap(size)
+		}
+		if cap(res.data) != wantCap {
+			t.Fatalf("size=%d: cap=%d, want %d", size, cap(res.data), wantCap)
+		}
+		release(res.data)
+		if got := outstanding.Load(); got != 0 {
+			t.Fatalf("size=%d: outstanding buffers = %d, want 0", size, got)
 		}
 	}
 }
