@@ -20,6 +20,9 @@ func (o *Observable[T]) process() {
 	for item := range o.iterable {
 		o.mux.Lock()
 		for _, sub := range o.listener {
+			if sub.accept != nil && !sub.accept(item) {
+				continue
+			}
 			if !sub.emit(item) {
 				o.dropped.Add(1)
 			}
@@ -50,12 +53,23 @@ func (o *Observable[T]) close() {
 }
 
 func (o *Observable[T]) Subscribe() (Subscription[T], error) {
+	return o.subscribe(nil)
+}
+
+// SubscribeFiltered subscribes with an accept predicate. Items the predicate
+// rejects are never queued for or dropped by this subscriber.
+func (o *Observable[T]) SubscribeFiltered(accept func(T) bool) (Subscription[T], error) {
+	return o.subscribe(accept)
+}
+
+func (o *Observable[T]) subscribe(accept func(T) bool) (Subscription[T], error) {
 	o.mux.Lock()
 	defer o.mux.Unlock()
 	if o.done {
 		return nil, errors.New("observable is closed")
 	}
 	subscriber := newSubscriber[T]()
+	subscriber.accept = accept
 	o.listener[subscriber.Out()] = subscriber
 	o.subscribers.Add(1)
 	return subscriber.Out(), nil

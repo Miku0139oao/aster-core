@@ -1,6 +1,7 @@
 package adapter
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -35,6 +36,13 @@ type internalProxyState struct {
 	alive   atomic.Bool
 	history *queue.Queue[C.DelayHistory]
 }
+
+// Empty results are shared because MarshalJSON is the only consumer and a
+// freshly allocated empty slice/map per proxy dominated dashboard polls.
+var (
+	emptyDelayHistories   = []C.DelayHistory{}
+	emptyExtraDelayStates = map[string]C.ProxyState{}
+)
 
 type extraDelayEntry struct {
 	url   string
@@ -91,18 +99,17 @@ func (s *extraDelayStore) loadOrStore(url string) *internalProxyState {
 
 func (s *extraDelayStore) snapshot() map[string]C.ProxyState {
 	s.mu.Lock()
+	if len(s.entries) == 0 {
+		s.mu.Unlock()
+		return emptyExtraDelayStates
+	}
 	entries := append([]extraDelayEntry(nil), s.entries...)
 	s.mu.Unlock()
 	histories := make(map[string]C.ProxyState, len(entries))
 	for _, entry := range entries {
-		queueM := entry.state.history.Copy()
-		var history []C.DelayHistory
-		for _, item := range queueM {
-			history = append(history, item)
-		}
 		histories[entry.url] = C.ProxyState{
 			Alive:   entry.state.alive.Load(),
-			History: history,
+			History: entry.state.history.Copy(),
 		}
 	}
 	return histories
@@ -143,24 +150,22 @@ func (p *Proxy) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (
 
 // DelayHistory implements C.Proxy
 func (p *Proxy) DelayHistory() []C.DelayHistory {
-	queueM := p.history.Copy()
-	histories := []C.DelayHistory{}
-	for _, item := range queueM {
-		histories = append(histories, item)
+	histories := p.history.Copy()
+	if len(histories) == 0 {
+		return emptyDelayHistories
 	}
 	return histories
 }
 
 // DelayHistoryForTestUrl implements C.Proxy
 func (p *Proxy) DelayHistoryForTestUrl(url string) []C.DelayHistory {
-	var queueM []C.DelayHistory
-
-	if state, ok := p.extra.load(url); ok {
-		queueM = state.history.Copy()
+	state, ok := p.extra.load(url)
+	if !ok {
+		return emptyDelayHistories
 	}
-	histories := []C.DelayHistory{}
-	for _, item := range queueM {
-		histories = append(histories, item)
+	histories := state.history.Copy()
+	if len(histories) == 0 {
+		return emptyDelayHistories
 	}
 	return histories
 }
@@ -190,6 +195,43 @@ func (p *Proxy) LastDelayForTestUrl(url string) (delay uint16) {
 	return history.Delay
 }
 
+type proxyJSONExtras struct {
+	History      []C.DelayHistory        `json:"history"`
+	Extra        map[string]C.ProxyState `json:"extra"`
+	Alive        bool                    `json:"alive"`
+	Name         string                  `json:"name"`
+	UDP          bool                    `json:"udp"`
+	UOT          bool                    `json:"uot"`
+	XUDP         bool                    `json:"xudp"`
+	TFO          bool                    `json:"tfo"`
+	MPTCP        bool                    `json:"mptcp"`
+	SMUX         bool                    `json:"smux"`
+	Interface    string                  `json:"interface"`
+	RoutingMark  int                     `json:"routing-mark"`
+	ProviderName string                  `json:"provider-name"`
+	DialerProxy  string                  `json:"dialer-proxy"`
+}
+
+func (p *Proxy) proxyJSONExtras() proxyJSONExtras {
+	proxyInfo := p.ProxyInfo()
+	return proxyJSONExtras{
+		History:      p.DelayHistory(),
+		Extra:        p.ExtraDelayHistories(),
+		Alive:        p.alive.Load(),
+		Name:         p.Name(),
+		UDP:          p.SupportUDP(),
+		UOT:          p.SupportUOT(),
+		XUDP:         proxyInfo.XUDP,
+		TFO:          proxyInfo.TFO,
+		MPTCP:        proxyInfo.MPTCP,
+		SMUX:         proxyInfo.SMUX,
+		Interface:    proxyInfo.Interface,
+		RoutingMark:  proxyInfo.RoutingMark,
+		ProviderName: proxyInfo.ProviderName,
+		DialerProxy:  proxyInfo.DialerProxy,
+	}
+}
+
 // MarshalJSON implements C.ProxyAdapter
 func (p *Proxy) MarshalJSON() ([]byte, error) {
 	inner, err := p.ProxyAdapter.MarshalJSON()
@@ -197,25 +239,44 @@ func (p *Proxy) MarshalJSON() ([]byte, error) {
 		return inner, err
 	}
 
+	extras := p.proxyJSONExtras()
+	trimmed := bytes.TrimSpace(inner)
+	if len(trimmed) >= 2 && trimmed[0] == '{' && trimmed[len(trimmed)-1] == '}' {
+		encoded, err := json.Marshal(extras)
+		if err != nil {
+			return nil, err
+		}
+		if len(trimmed) == 2 {
+			out := make([]byte, 0, len(encoded))
+			out = append(out, '{')
+			out = append(out, encoded[1:]...)
+			return out, nil
+		}
+		out := make([]byte, 0, len(trimmed)+len(encoded))
+		out = append(out, trimmed[:len(trimmed)-1]...)
+		out = append(out, ',')
+		out = append(out, encoded[1:]...)
+		return out, nil
+	}
+
+	// Fall back to a map round-trip for adapters that do not emit a JSON
+	// object, preserving the previous tolerant behaviour.
 	mapping := map[string]any{}
 	_ = json.Unmarshal(inner, &mapping)
-	mapping["history"] = p.DelayHistory()
-	mapping["extra"] = p.ExtraDelayHistories()
-	mapping["alive"] = p.alive.Load()
-	mapping["name"] = p.Name()
-	mapping["udp"] = p.SupportUDP()
-	mapping["uot"] = p.SupportUOT()
-
-	proxyInfo := p.ProxyInfo()
-	mapping["xudp"] = proxyInfo.XUDP
-	mapping["tfo"] = proxyInfo.TFO
-	mapping["mptcp"] = proxyInfo.MPTCP
-	mapping["smux"] = proxyInfo.SMUX
-	mapping["interface"] = proxyInfo.Interface
-	mapping["routing-mark"] = proxyInfo.RoutingMark
-	mapping["provider-name"] = proxyInfo.ProviderName
-	mapping["dialer-proxy"] = proxyInfo.DialerProxy
-
+	mapping["history"] = extras.History
+	mapping["extra"] = extras.Extra
+	mapping["alive"] = extras.Alive
+	mapping["name"] = extras.Name
+	mapping["udp"] = extras.UDP
+	mapping["uot"] = extras.UOT
+	mapping["xudp"] = extras.XUDP
+	mapping["tfo"] = extras.TFO
+	mapping["mptcp"] = extras.MPTCP
+	mapping["smux"] = extras.SMUX
+	mapping["interface"] = extras.Interface
+	mapping["routing-mark"] = extras.RoutingMark
+	mapping["provider-name"] = extras.ProviderName
+	mapping["dialer-proxy"] = extras.DialerProxy
 	return json.Marshal(mapping)
 }
 

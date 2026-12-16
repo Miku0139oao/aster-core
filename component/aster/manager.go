@@ -70,6 +70,14 @@ type runtimeState struct {
 	drainOnce     sync.Once
 }
 
+type persistMode uint8
+
+const (
+	persistHardened persistMode = iota
+	persistTrusted
+	persistTraffic
+)
+
 type Manager struct {
 	mu           sync.Mutex
 	trafficMu    sync.RWMutex
@@ -79,6 +87,8 @@ type Manager struct {
 	storePath    string
 	storeUnlock  func()
 	persistStore func(string, *Store) error
+	persistMode  persistMode
+	trafficSaves uint64
 	instances    map[string]uintptr
 	runtime      atomic.Pointer[runtimeState]
 	dirty        atomic.Bool
@@ -89,13 +99,40 @@ var Default = NewManager()
 
 func NewManager() *Manager {
 	manager := &Manager{
-		store:        newStore(),
-		userIndex:    make(map[string]userLocation),
-		persistStore: saveStoreLocked,
-		instances:    make(map[string]uintptr),
+		store:     newStore(),
+		userIndex: make(map[string]userLocation),
+		instances: make(map[string]uintptr),
 	}
+	manager.persistStore = manager.persistStoreLocked
 	manager.runtime.Store(newRuntimeState())
 	return manager
+}
+
+// persistLocked routes a persistence call through the manager's default
+// implementation when the store lock has been held continuously, while tests
+// or embedders overriding persistStore keep receiving every call unchanged.
+func (m *Manager) persistLocked(path string, store *Store, mode persistMode) error {
+	m.persistMode = mode
+	err := m.persistStore(path, store)
+	m.persistMode = persistHardened
+	if err == nil && mode != persistTraffic {
+		m.trafficSaves = 0
+	}
+	return err
+}
+
+func (m *Manager) persistStoreLocked(path string, store *Store) error {
+	switch m.persistMode {
+	case persistTrusted:
+		if m.storeUnlock != nil && m.storePath == path {
+			return saveStoreTrustedLocked(path, store)
+		}
+	case persistTraffic:
+		if m.storeUnlock != nil && m.storePath == path {
+			return m.saveTrafficStoreLocked(path, store)
+		}
+	}
+	return saveStoreLocked(path, store)
 }
 
 func (m *Manager) Configure(config *Config) error {
@@ -107,7 +144,7 @@ func (m *Manager) Configure(config *Config) error {
 	wasDirty := m.dirty.Swap(false)
 	m.syncTrafficLocked()
 	if wasDirty && m.storePath != "" {
-		if err := m.persistStore(m.storePath, m.store); err != nil {
+		if err := m.persistLocked(m.storePath, m.store, persistTraffic); err != nil {
 			m.dirty.Store(true)
 			return fmt.Errorf("persist Aster traffic before reconfigure: %w", err)
 		}
@@ -165,7 +202,7 @@ func (m *Manager) Configure(config *Config) error {
 			store.Listeners[change.name].AppliedRevision = store.Listeners[change.name].Revision
 		}
 	}
-	if err := m.persistStore(config.StorePath, store); err != nil {
+	if err := m.persistLocked(config.StorePath, store, persistTrusted); err != nil {
 		rollbackErr := rollbackChanges(changes)
 		if rollbackErr != nil {
 			rollbackErr = errors.Join(rollbackErr, m.failClosedStateLocked(config.ManagedListeners))
@@ -256,7 +293,7 @@ func (m *Manager) disableLocked() error {
 	next := newRuntimeState()
 	m.swapRuntimeLocked(next, m.store)
 	if m.storePath != "" {
-		if err := m.persistStore(m.storePath, m.store); err != nil {
+		if err := m.persistLocked(m.storePath, m.store, persistTrusted); err != nil {
 			restored := buildRuntimeState(m.config, m.storePath, m.store, next)
 			m.swapRuntimeLocked(restored, m.store)
 			m.dirty.Store(true)
@@ -408,7 +445,7 @@ func (m *Manager) FailClosed(names []string) error {
 	m.syncTrafficLocked()
 	var closeErr error
 	if wasDirty && m.storePath != "" {
-		if err := m.persistStore(m.storePath, m.store); err != nil {
+		if err := m.persistLocked(m.storePath, m.store, persistTraffic); err != nil {
 			m.dirty.Store(true)
 			closeErr = errors.Join(closeErr, fmt.Errorf("persist Aster traffic while failing closed: %w", err))
 		}

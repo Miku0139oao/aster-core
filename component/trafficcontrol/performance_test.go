@@ -2,6 +2,7 @@ package trafficcontrol
 
 import (
 	"net/netip"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -26,6 +27,7 @@ func benchmarkSession(reportsEnabled bool, quota WindowedQuota) *Session {
 		binding.dimensions = []string{"global:global"}
 		binding.reportKeys = reportKeys(binding.dimensions)
 	}
+	binding.initFlags()
 	session.binding.Store(binding)
 	return session
 }
@@ -145,4 +147,84 @@ func BenchmarkSessionRecordManyBuckets(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		session.Record(Upload, 1500)
 	}
+}
+
+func BenchmarkSessionRecordParallelSessions(b *testing.B) {
+	const sessionCount = 16
+	manager := NewManager()
+	now := time.Date(2026, time.August, 6, 12, 0, 0, 0, time.UTC)
+	manager.now = func() time.Time { return now }
+	state := &policyState{ID: "global", Buckets: make(map[int64]Counters)}
+	policy := newRuntimePolicy(Policy{
+		ID: "global", Kind: PolicyGlobal, Enabled: true,
+		Quota: QuotaConfig{TotalBytes: 1 << 62, Window: time.Hour},
+	}, state)
+	runtime := &runtimeState{
+		config:   &Config{Enabled: true, Reports: ReportsConfig{Enabled: true}},
+		policies: []*runtimePolicy{policy},
+	}
+	manager.runtime.Store(runtime)
+	sessions := make([]*Session, sessionCount)
+	for i := range sessions {
+		binding := &sessionBinding{
+			runtime:    runtime,
+			policies:   runtime.policies,
+			dimensions: []string{"global:global"},
+			reportKeys: []string{"global:global"},
+		}
+		binding.initFlags()
+		session := &Session{manager: manager, gateShard: uint32(i)}
+		session.binding.Store(binding)
+		sessions[i] = session
+	}
+	var next atomic.Uint64
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		session := sessions[next.Add(1)%sessionCount]
+		for pb.Next() {
+			session.Record(Upload, 1500)
+		}
+	})
+}
+
+func benchmarkAllowPacket(b *testing.B, policies []*runtimePolicy) *Session {
+	manager := NewManager()
+	now := time.Date(2026, time.August, 6, 12, 0, 0, 0, time.UTC)
+	binding := &sessionBinding{
+		runtime:  &runtimeState{config: &Config{Enabled: true}, policies: policies},
+		policies: policies,
+	}
+	binding.initFlags()
+	manager.runtime.Store(binding.runtime)
+	session := &Session{manager: manager, flow: Flow{}}
+	session.binding.Store(binding)
+	step := 0
+	manager.now = func() time.Time {
+		step++
+		return now.Add(time.Duration(step) * time.Millisecond)
+	}
+	return session
+}
+
+func BenchmarkAllowPacket(b *testing.B) {
+	newPolicy := func(id string) *runtimePolicy {
+		return newRuntimePolicy(Policy{ID: id, Kind: PolicyGlobal, Enabled: true, UploadBPS: 100_000_000}, &policyState{})
+	}
+	b.Run("single", func(b *testing.B) {
+		session := benchmarkAllowPacket(b, []*runtimePolicy{newPolicy("single")})
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			session.AllowPacket(Upload, 1500)
+		}
+	})
+	b.Run("stacked", func(b *testing.B) {
+		session := benchmarkAllowPacket(b, []*runtimePolicy{newPolicy("first"), newPolicy("second")})
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			session.AllowPacket(Upload, 1500)
+		}
+	})
 }

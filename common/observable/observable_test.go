@@ -319,6 +319,33 @@ func TestObservable_MultiSubscriberSlowFast(t *testing.T) {
 	}
 }
 
+func TestObservable_FilteredSubscriptionSkipsRejectedItems(t *testing.T) {
+	iter := make(chan int)
+	src := NewObservable[int](iter)
+	filtered, err := src.SubscribeFiltered(func(v int) bool { return v%2 == 1 })
+	require.NoError(t, err)
+
+	// More rejected items than the subscriber buffer must queue nothing and
+	// must not be counted as drops.
+	bufCap := subscriberBufferCap()
+	for i := 0; i < bufCap+50; i++ {
+		iter <- i * 2
+	}
+	iter <- 4242*2 + 1
+	select {
+	case got := <-filtered:
+		require.Equal(t, 4242*2+1, got, "filtered subscriber queued a rejected item")
+	case <-time.After(observableTestTimeout):
+		t.Fatal("timed out waiting for matching filtered item")
+	}
+	if got := src.Dropped(); got != 0 {
+		t.Fatalf("Dropped() = %d, want 0 for rejected items", got)
+	}
+	src.UnSubscribe(filtered)
+	close(iter)
+	waitSignal(t, src.stopCh, "observable stop")
+}
+
 func TestObservable_CloseWithFullSubscriber(t *testing.T) {
 	iter := make(chan int)
 	src := NewObservable[int](iter)

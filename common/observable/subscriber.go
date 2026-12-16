@@ -11,6 +11,9 @@ type Subscriber[T any] struct {
 	buffer  chan T
 	once    sync.Once
 	dropped atomic.Uint64
+	// accept, when non-nil, filters items before they reach the buffer so a
+	// filtered subscriber never queues or drops items it does not want.
+	accept func(T) bool
 }
 
 // Emit delivers item to the subscriber without blocking. If the subscriber's

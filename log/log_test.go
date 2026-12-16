@@ -114,6 +114,87 @@ func TestInfolnDoesNotBlockWithSlowSubscriber(t *testing.T) {
 	}
 }
 
+func TestSubscribeLevelFiltersBeforeBuffer(t *testing.T) {
+	oldLevel := Level()
+	SetLevel(DEBUG)
+	oldOut := logrus.StandardLogger().Out
+	logrus.SetOutput(io.Discard)
+	t.Cleanup(func() {
+		SetLevel(oldLevel)
+		logrus.SetOutput(oldOut)
+	})
+
+	before := Dropped()
+	sub := SubscribeLevel(ERROR)
+	t.Cleanup(func() { UnSubscribe(sub) })
+
+	const events = 500 // well above the 200-entry subscriber buffer
+	for i := 0; i < events; i++ {
+		Infoln("info event %d", i)
+		Warnln("warn event %d", i)
+		Debugln("debug event %d", i)
+	}
+	Errorln("wanted error")
+
+	select {
+	case event := <-sub:
+		require.Equal(t, ERROR, event.LogLevel)
+		require.Equal(t, "wanted error", event.Payload)
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for matching error event")
+	}
+	require.Equal(t, before, Dropped(), "filtered levels must not fill the buffer or count as drops")
+	select {
+	case event := <-sub:
+		t.Fatalf("unexpected extra event: %#v", event)
+	default:
+	}
+}
+
+func TestSubscriberLevelsAreIndependent(t *testing.T) {
+	oldLevel := Level()
+	SetLevel(SILENT)
+	oldOut := logrus.StandardLogger().Out
+	logrus.SetOutput(io.Discard)
+	t.Cleanup(func() {
+		SetLevel(oldLevel)
+		logrus.SetOutput(oldOut)
+	})
+
+	before := Dropped()
+	debugSub := SubscribeLevel(DEBUG)
+	t.Cleanup(func() { UnSubscribe(debugSub) })
+	errorSub := SubscribeLevel(ERROR)
+	t.Cleanup(func() { UnSubscribe(errorSub) })
+
+	Debugln("debug event")
+	Infoln("info event")
+	Warnln("warn event")
+	Errorln("error event")
+
+	for i, want := range []LogLevel{DEBUG, INFO, WARNING, ERROR} {
+		select {
+		case event := <-debugSub:
+			require.Equal(t, want, event.LogLevel, "debug subscriber event %d", i)
+		case <-time.After(time.Second):
+			t.Fatalf("timed out waiting for debug subscriber event %d", i)
+		}
+	}
+	select {
+	case event := <-errorSub:
+		require.Equal(t, ERROR, event.LogLevel)
+		require.Equal(t, "error event", event.Payload)
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for error subscriber event")
+	}
+	select {
+	case event := <-errorSub:
+		t.Fatalf("error subscriber received filtered event: %#v", event)
+	default:
+	}
+	require.Equal(t, before, Dropped())
+}
+
 func BenchmarkDisabledDebugLog(b *testing.B) {
 	oldLevel := Level()
 	SetLevel(INFO)

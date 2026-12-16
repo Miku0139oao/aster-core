@@ -534,7 +534,7 @@ func (m *Manager) mutateListenerLocked(inbound string, expectedRevision int64, m
 		}
 		return nil, err
 	}
-	if err := m.persistStore(m.storePath, candidate); err != nil {
+	if err := m.persistLocked(m.storePath, candidate, persistTrusted); err != nil {
 		rollbackErr := rollbackChanges(changes)
 		if rollbackErr != nil {
 			rollbackErr = errors.Join(rollbackErr, m.failClosedStateLocked(nil))

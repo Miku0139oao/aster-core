@@ -76,16 +76,20 @@ func Subscribe() observable.Subscription[Event] {
 // SubscribeLevel receives events at minLevel and above. The requested level
 // bounds global debug work: an error-only dashboard subscriber must not make
 // Enabled(DEBUG) true for hot paths that format debug logs before filtering.
+// Filtering happens inside the observable before a subscriber's buffer, so
+// lower-level events never fill it or count as drops for this subscriber.
 func SubscribeLevel(minLevel LogLevel) observable.Subscription[Event] {
-	sub, err := source.Subscribe()
-	if err != nil {
-		return nil
-	}
 	if minLevel < DEBUG {
 		minLevel = DEBUG
 	}
 	if minLevel > SILENT {
 		minLevel = SILENT
+	}
+	sub, err := source.SubscribeFiltered(func(event Event) bool {
+		return event.LogLevel >= minLevel
+	})
+	if err != nil {
+		return nil
 	}
 	subscriberMu.Lock()
 	subscriberLevels[sub] = minLevel
@@ -160,7 +164,9 @@ func emitArgs(logLevel LogLevel, args ...any) {
 }
 
 func dispatch(event Event) {
-	if source.HasSubscribers() {
+	// Avoid queueing events no subscriber accepts (for example console INFO
+	// lines while only an error-level /logs client is attached).
+	if source.HasSubscribers() && LogLevel(subscriberMinLevel.Load()) <= event.LogLevel {
 		logCh <- event
 	}
 	print(event)

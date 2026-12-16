@@ -14,6 +14,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Miku0139oao/aster-core/log"
+
 	"github.com/klauspost/compress/zstd"
 	"github.com/metacubex/bbolt"
 )
@@ -44,7 +46,18 @@ type Store struct {
 	encoder      *zstd.Encoder
 	decoder      *zstd.Decoder
 	uncompressed atomic.Int64
-	saveCount    uint64
+	// size caches the committed file size so Status/MaxStoreSize checks never
+	// stat the store while Save/Compact owns s.mu.
+	size      atomic.Int64
+	saveCount uint64
+	// policyRaw/reportRaw track each persisted key's uncompressed JSON length
+	// and the live key set, avoiding full-bucket scans on every Save.
+	policyRaw map[string]int64
+	reportRaw map[string]int64
+	// backupMu serializes periodic and explicit backup file operations without
+	// holding s.mu during the full-DB copy/fsync.
+	backupMu sync.Mutex
+	backupWG sync.WaitGroup
 }
 
 type persistedPolicy struct {
@@ -145,10 +158,13 @@ func OpenStore(path string, maxSize int64) (*Store, error) {
 		_ = store.Close()
 		return nil, err
 	}
+	store.size.Store(statStoreFile(path))
 	return store, nil
 }
 
 func (s *Store) initialize() error {
+	s.policyRaw = make(map[string]int64)
+	s.reportRaw = make(map[string]int64)
 	return s.db.Update(func(tx *bbolt.Tx) error {
 		meta, err := tx.CreateBucketIfNotExists(metaBucket)
 		if err != nil {
@@ -162,13 +178,39 @@ func (s *Store) initialize() error {
 		}
 		schema := meta.Get(schemaKey)
 		if schema == nil {
-			return meta.Put(schemaKey, uint64Bytes(storeSchemaVersion))
-		}
-		if len(schema) != 8 || binary.BigEndian.Uint64(schema) != storeSchemaVersion {
+			if err := meta.Put(schemaKey, uint64Bytes(storeSchemaVersion)); err != nil {
+				return err
+			}
+		} else if len(schema) != 8 || binary.BigEndian.Uint64(schema) != storeSchemaVersion {
 			return fmt.Errorf("unsupported traffic-control store schema")
 		}
+		var total int64
+		if err := indexBucket(tx.Bucket(policiesBucket), s.policyRaw, &total); err != nil {
+			return err
+		}
+		if err := indexBucket(tx.Bucket(reportsBucket), s.reportRaw, &total); err != nil {
+			return err
+		}
+		s.uncompressed.Store(total)
 		return nil
 	})
+}
+
+func indexBucket(bucket *bbolt.Bucket, index map[string]int64, total *int64) error {
+	cursor := bucket.Cursor()
+	for key, value := cursor.First(); key != nil; key, value = cursor.Next() {
+		rawLen := blobRawLength(value)
+		index[string(key)] = rawLen
+		*total += rawLen
+	}
+	return nil
+}
+
+func blobRawLength(value []byte) int64 {
+	if len(value) >= 12 {
+		return int64(binary.BigEndian.Uint32(value[4:8]))
+	}
+	return int64(len(value))
 }
 
 func (s *Store) Load() (map[string]*policyState, map[string]*reportSeries, int64, error) {
@@ -220,10 +262,11 @@ func (s *Store) Load() (map[string]*policyState, map[string]*reportSeries, int64
 }
 
 type dirtyPolicy struct {
-	id    string
-	state *policyState
-	seq   uint64
-	data  []byte
+	id     string
+	state  *policyState
+	seq    uint64
+	data   []byte
+	rawLen int64
 }
 
 type dirtyReport struct {
@@ -231,6 +274,7 @@ type dirtyReport struct {
 	series *reportSeries
 	seq    uint64
 	data   []byte
+	rawLen int64
 }
 
 // Save persists only entries whose dirtySeq changed since the previous save.
@@ -252,13 +296,14 @@ func (s *Store) Save(states map[string]*policyState, reports map[string]*reportS
 			state.mu.Unlock()
 			continue
 		}
+		flushPolicyBucketCache(state)
 		persisted := persistedPolicy{ID: state.ID, Identity: state.Identity, Generation: state.Generation, Counters: state.Counters, Buckets: cloneCountersMap(state.Buckets), OverQuota: state.OverQuota.Load(), LastUpdated: state.LastUpdated, LastReset: state.LastReset, LastSeen: state.LastSeen}
 		state.mu.Unlock()
-		encoded, _, err := s.encodeJSON(persisted)
+		encoded, rawLen, err := s.encodeJSON(persisted)
 		if err != nil {
 			return err
 		}
-		dirtyPolicies = append(dirtyPolicies, dirtyPolicy{id: id, state: state, seq: seq, data: encoded})
+		dirtyPolicies = append(dirtyPolicies, dirtyPolicy{id: id, state: state, seq: seq, data: encoded, rawLen: int64(rawLen)})
 	}
 
 	reportKeys := make(map[string]struct{}, len(reports))
@@ -273,21 +318,37 @@ func (s *Store) Save(states map[string]*policyState, reports map[string]*reportS
 		}
 		persisted := persistedReport{Key: series.Key, Updated: series.Updated, Hourly: cloneCountersMap(series.Hourly), Daily: cloneCountersMap(series.Daily), Monthly: cloneCountersMap(series.Monthly), Rolled: cloneBoolMap(series.Rolled)}
 		series.mu.Unlock()
-		encoded, _, err := s.encodeJSON(persisted)
+		encoded, rawLen, err := s.encodeJSON(persisted)
 		if err != nil {
 			return err
 		}
-		dirtyReports = append(dirtyReports, dirtyReport{key: key, series: series, seq: seq, data: encoded})
+		dirtyReports = append(dirtyReports, dirtyReport{key: key, series: series, seq: seq, data: encoded, rawLen: int64(rawLen)})
 	}
 
-	var uncompressed int64
+	// The persisted key index replaces full-bucket cursor scans: only keys
+	// removed from states/reports are deleted, and uncompressed bytes are
+	// updated from encoded raw lengths instead of re-summing every blob.
+	var removePolicies, removeReports []string
+	for key := range s.policyRaw {
+		if _, keep := stateKeys[key]; !keep {
+			removePolicies = append(removePolicies, key)
+		}
+	}
+	for key := range s.reportRaw {
+		if _, keep := reportKeys[key]; !keep {
+			removeReports = append(removeReports, key)
+		}
+	}
+
 	err := s.db.Update(func(tx *bbolt.Tx) error {
 		policyBucket, err := tx.CreateBucketIfNotExists(policiesBucket)
 		if err != nil {
 			return err
 		}
-		if err := pruneMissingKeys(policyBucket, stateKeys); err != nil {
-			return err
+		for _, key := range removePolicies {
+			if err := policyBucket.Delete([]byte(key)); err != nil {
+				return err
+			}
 		}
 		for _, item := range dirtyPolicies {
 			if err := policyBucket.Put([]byte(item.id), item.data); err != nil {
@@ -298,22 +359,43 @@ func (s *Store) Save(states map[string]*policyState, reports map[string]*reportS
 		if err != nil {
 			return err
 		}
-		if err := pruneMissingKeys(reportBucket, reportKeys); err != nil {
-			return err
+		for _, key := range removeReports {
+			if err := reportBucket.Delete([]byte(key)); err != nil {
+				return err
+			}
 		}
 		for _, item := range dirtyReports {
 			if err := reportBucket.Put([]byte(item.key), item.data); err != nil {
 				return err
 			}
 		}
-		if err := tx.Bucket(metaBucket).Put(checkpointKey, uint64Bytes(uint64(checkpoint))); err != nil {
-			return err
-		}
-		uncompressed = sumBucketRawSize(policyBucket) + sumBucketRawSize(reportBucket)
-		return nil
+		return tx.Bucket(metaBucket).Put(checkpointKey, uint64Bytes(uint64(checkpoint)))
 	})
 	if err != nil {
 		return err
+	}
+	total := s.uncompressed.Load()
+	for _, key := range removePolicies {
+		total -= s.policyRaw[key]
+		delete(s.policyRaw, key)
+	}
+	for _, item := range dirtyPolicies {
+		if old, ok := s.policyRaw[item.id]; ok {
+			total -= old
+		}
+		s.policyRaw[item.id] = item.rawLen
+		total += item.rawLen
+	}
+	for _, key := range removeReports {
+		total -= s.reportRaw[key]
+		delete(s.reportRaw, key)
+	}
+	for _, item := range dirtyReports {
+		if old, ok := s.reportRaw[item.key]; ok {
+			total -= old
+		}
+		s.reportRaw[item.key] = item.rawLen
+		total += item.rawLen
 	}
 	for _, item := range dirtyPolicies {
 		item.state.mu.Lock()
@@ -329,46 +411,17 @@ func (s *Store) Save(states map[string]*policyState, reports map[string]*reportS
 		}
 		item.series.mu.Unlock()
 	}
-	s.uncompressed.Store(uncompressed)
+	s.uncompressed.Store(total)
+	size := statStoreFile(s.path)
+	s.size.Store(size)
 	s.saveCount++
-	if s.saveCount == 1 || s.saveCount%12 == 0 {
-		if err := s.backupLocked(s.path + ".bak"); err != nil {
-			return fmt.Errorf("backup traffic-control store: %w", err)
-		}
-	}
-	if size := s.sizeLocked(); s.maxSize > 0 && size > s.maxSize {
+	if s.maxSize > 0 && size > s.maxSize {
 		return fmt.Errorf("%w: %d bytes exceeds %d", ErrStoreLimit, size, s.maxSize)
 	}
-	return nil
-}
-
-func pruneMissingKeys(bucket *bbolt.Bucket, keep map[string]struct{}) error {
-	var stale [][]byte
-	cursor := bucket.Cursor()
-	for key, _ := cursor.First(); key != nil; key, _ = cursor.Next() {
-		if _, exists := keep[string(key)]; !exists {
-			stale = append(stale, append([]byte(nil), key...))
-		}
-	}
-	for _, key := range stale {
-		if err := bucket.Delete(key); err != nil {
-			return err
-		}
+	if s.saveCount == 1 || s.saveCount%12 == 0 {
+		s.scheduleBackupLocked()
 	}
 	return nil
-}
-
-func sumBucketRawSize(bucket *bbolt.Bucket) int64 {
-	var total int64
-	cursor := bucket.Cursor()
-	for _, value := cursor.First(); value != nil; _, value = cursor.Next() {
-		if len(value) >= 12 {
-			total += int64(binary.BigEndian.Uint32(value[4:8]))
-		} else {
-			total += int64(len(value))
-		}
-	}
-	return total
 }
 
 func replaceBucket(tx *bbolt.Tx, name []byte, fill func(*bbolt.Bucket) error) error {
@@ -431,17 +484,40 @@ func (s *Store) decodeJSON(value []byte, target any) error {
 func (s *Store) Backup(path string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.backupLocked(path)
+	if s.db == nil {
+		return errors.New("traffic-control store is closed")
+	}
+	return s.backupDB(s.db, path)
 }
 
-func (s *Store) backupLocked(path string) error {
+// scheduleBackupLocked launches the periodic full-store backup on a snapshot
+// of the committed database. It runs outside s.mu and the manager lock so a
+// checkpoint/portal status read is not delayed by the full copy and sync.
+func (s *Store) scheduleBackupLocked() {
+	db := s.db
+	if db == nil {
+		return
+	}
+	path := s.path + ".bak"
+	s.backupWG.Add(1)
+	go func() {
+		defer s.backupWG.Done()
+		if err := s.backupDB(db, path); err != nil {
+			log.Warnln("traffic-control store backup failed: %s", err)
+		}
+	}()
+}
+
+func (s *Store) backupDB(db *bbolt.DB, path string) error {
+	s.backupMu.Lock()
+	defer s.backupMu.Unlock()
 	tmp := path + ".tmp"
 	_ = os.Remove(tmp)
 	file, err := os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		return err
 	}
-	err = s.db.View(func(tx *bbolt.Tx) error { _, copyErr := tx.WriteTo(file); return copyErr })
+	err = db.View(func(tx *bbolt.Tx) error { _, copyErr := tx.WriteTo(file); return copyErr })
 	if err == nil {
 		err = file.Sync()
 	}
@@ -470,6 +546,9 @@ func (s *Store) backupLocked(path string) error {
 func (s *Store) Compact() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// Periodic backups use the current db on a snapshot read transaction;
+	// wait for them before closing/reopening the database below.
+	s.backupWG.Wait()
 	tmp := s.path + ".compact"
 	_ = os.Remove(tmp)
 	destination, err := bbolt.Open(tmp, 0o600, &bbolt.Options{Timeout: time.Second, NoStatistics: true})
@@ -510,17 +589,16 @@ func (s *Store) Compact() error {
 		return errors.Join(err, moveFailedErr, restoreErr, reopenErr)
 	}
 	_ = os.Remove(previous)
+	s.size.Store(statStoreFile(s.path))
 	return nil
 }
 
-func (s *Store) Size() int64 {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.sizeLocked()
-}
+// Size returns the cached committed store file size updated by Open, Save and
+// Compact, so callers never block on or stat the store under its mutex.
+func (s *Store) Size() int64 { return s.size.Load() }
 
-func (s *Store) sizeLocked() int64 {
-	info, err := os.Stat(s.path)
+func statStoreFile(path string) int64 {
+	info, err := os.Stat(path)
 	if err != nil {
 		return 0
 	}
@@ -540,6 +618,7 @@ func (s *Store) UncompressedBytes() int64 { return s.uncompressed.Load() }
 func (s *Store) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.backupWG.Wait()
 	var err error
 	if s.db != nil {
 		err = s.db.Close()
