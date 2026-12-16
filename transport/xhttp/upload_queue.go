@@ -31,8 +31,6 @@ type UploadQueue struct {
 	reader       io.ReadCloser
 }
 
-const defaultMaxUploadQueueBytes = 32 << 20
-
 func NewUploadQueue(maxPackets int, maxBytes ...int) *UploadQueue {
 	byteLimit := defaultMaxUploadQueueBytes
 	if len(maxBytes) > 0 {

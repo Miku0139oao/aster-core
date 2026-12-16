@@ -216,6 +216,54 @@ func (m *failingDecisionMap) Put(key, value any) error {
 	return nil
 }
 
+func TestFastPathSkipsUnchangedLPMSets(t *testing.T) {
+	direct := mustIPSet(t, "8.8.8.8")
+	proxy := mustIPSet(t, "1.1.1.1")
+	sameDirect := mustIPSet(t, "8.8.8.8")
+	otherProxy := mustIPSet(t, "1.1.1.1", "9.9.9.9")
+
+	withoutSteering := &tcFastPath{
+		setsBuilt:     true,
+		lastSets:      DecisionSets{Direct: direct, Proxy: proxy},
+		proxySteering: false,
+		entries4:      map[lpmKey4]uint32{},
+		entries6:      map[lpmKey6]uint32{},
+	}
+	require.True(t, withoutSteering.lpmSetsUnchanged(DecisionSets{Direct: sameDirect, Proxy: otherProxy}),
+		"PROXY-only changes must be skipped when PROXY steering is disabled")
+	require.False(t, withoutSteering.lpmSetsUnchanged(DecisionSets{Direct: mustIPSet(t, "9.9.9.9"), Proxy: proxy}))
+
+	withSteering := &tcFastPath{
+		setsBuilt:     true,
+		lastSets:      DecisionSets{Direct: direct, Proxy: proxy},
+		proxySteering: true,
+	}
+	require.False(t, withSteering.lpmSetsUnchanged(DecisionSets{Direct: sameDirect, Proxy: otherProxy}),
+		"PROXY changes must rebuild when PROXY steering is enabled")
+	require.True(t, withSteering.lpmSetsUnchanged(DecisionSets{Direct: sameDirect, Proxy: mustIPSet(t, "1.1.1.1")}))
+
+	require.False(t, (&tcFastPath{}).lpmSetsUnchanged(DecisionSets{Direct: direct, Proxy: proxy}),
+		"the initial build must never be skipped")
+}
+
+func TestBuildLPMEntriesIntoClearsReusedMaps(t *testing.T) {
+	direct := mustIPSet(t, "203.0.113.1", "203.0.113.2")
+	stale4 := lpmKey4{PrefixLen: 32, Address: netip.MustParseAddr("192.0.2.1").As4()}
+	stale6 := lpmKey6{PrefixLen: 128, Address: netip.MustParseAddr("2001:db8::1").As16()}
+	entries4 := map[lpmKey4]uint32{stale4: decisionProxy}
+	entries6 := map[lpmKey6]uint32{stale6: decisionProxy}
+
+	require.NoError(t, buildLPMEntriesInto(entries4, entries6, DecisionSets{Direct: direct}, nil, nil, nil, true, 8))
+	fresh4, fresh6, err := buildLPMEntries(DecisionSets{Direct: direct}, nil, nil, nil, true, 8)
+	require.NoError(t, err)
+	require.Equal(t, fresh4, entries4)
+	require.Equal(t, fresh6, entries6)
+	_, hasStale4 := entries4[stale4]
+	_, hasStale6 := entries6[stale6]
+	require.False(t, hasStale4)
+	require.False(t, hasStale6)
+}
+
 func TestLPMDecisionMapsEqual(t *testing.T) {
 	key := lpmKey4{PrefixLen: 32, Address: netip.MustParseAddr("8.8.8.8").As4()}
 	require.True(t, lpmMapsEqual(map[lpmKey4]uint32{}, map[lpmKey4]uint32{}))

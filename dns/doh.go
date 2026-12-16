@@ -148,8 +148,8 @@ func (doh *dnsOverHTTPS) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.
 	// is necessary to make HTTP client usable.  We need to make 2 attempts in
 	// the case when the connection was closed (due to inactivity for example)
 	// AND the server refuses to open a 0-RTT connection.
-	for i := 0; isCached && doh.shouldRetry(err) && i < 2; i++ {
-		client, err = doh.resetClient(ctx, err)
+	for i := 0; isCached && doh.shouldRetry(err) && ctx.Err() == nil && i < 2; i++ {
+		client, err = doh.resetClient(client, err)
 		if err != nil {
 			return nil, fmt.Errorf("failed to reset http client: %w", err)
 		}
@@ -157,9 +157,11 @@ func (doh *dnsOverHTTPS) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.
 		msg, err = doh.exchangeHTTPS(ctx, client, m)
 	}
 
-	if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
-		// If the request failed anyway, make sure we don't use this client.
-		_, resErr := doh.resetClient(ctx, err)
+	if err != nil && ctx.Err() == nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+		// If the request failed anyway, make sure we don't keep using the
+		// client that observed the failure. If another query already replaced
+		// it, resetClient reuses that newer client instead of closing it.
+		_, resErr := doh.resetClient(client, err)
 
 		return nil, fmt.Errorf("%w (resErr:%v)", err, resErr)
 	}
@@ -386,28 +388,41 @@ func (doh *dnsOverHTTPS) shouldRetry(err error) (ok bool) {
 	return false
 }
 
-// resetClient triggers re-creation of the *http.Client that is used by this
-// upstream.  This method accepts the error that caused resetting client as
-// depending on the error we may also reset the QUIC config.
-func (doh *dnsOverHTTPS) resetClient(ctx context.Context, resetErr error) (client *http.Client, err error) {
+// resetClient replaces the shared *http.Client that observed an error. If a
+// concurrent query already replaced observed, the newer client is reused and
+// left untouched so a late failure cannot close a healthy replacement (and
+// its in-flight queries). The replacement is created with a detached bounded
+// context because the failing query's context may already be canceled.
+func (doh *dnsOverHTTPS) resetClient(observed *http.Client, resetErr error) (client *http.Client, err error) {
 	doh.clientMu.Lock()
 	defer doh.clientMu.Unlock()
+
+	current := doh.client.Load()
+	if observed == nil {
+		observed = current
+	}
+	if current != nil && current != observed {
+		// Another query already recreated the client after this one failed;
+		// coalesce onto the winner instead of closing it under them.
+		return current, nil
+	}
 
 	if errors.Is(resetErr, quic.Err0RTTRejected) {
 		// Reset the TokenStore only if 0-RTT was rejected.
 		doh.resetQUICConfig()
 	}
 
-	oldClient := doh.client.Swap(nil)
-	if oldClient != nil {
-		closeErr := doh.closeClient(oldClient)
-		if closeErr != nil {
+	if observed != nil && current == observed {
+		doh.client.Store(nil)
+		if closeErr := doh.closeClient(observed); closeErr != nil {
 			log.Warnln("warning: failed to close the old http client: %v", closeErr)
 		}
 	}
 
 	log.Debugln("re-creating the http client due to %v", resetErr)
-	client, err = doh.createClient(ctx)
+	createCtx, cancel := context.WithTimeout(context.Background(), dialTimeout)
+	defer cancel()
+	client, err = doh.createClient(createCtx)
 
 	return client, err
 }

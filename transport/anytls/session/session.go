@@ -147,9 +147,15 @@ func (s *Session) OpenStream() (*Stream, error) {
 		if s.synDone == nil {
 			s.synDone = make(map[uint32]func())
 		}
-		s.synDone[sid] = util.NewDeadlineWatcher(time.Second*3, func() {
-			s.Close()
+		// time.AfterFunc starts no goroutine unless the SYNACK deadline
+		// actually fires; timeout handling re-checks the map under
+		// synDoneLock so a concurrent SYNACK cancels it cleanly.
+		timer := time.AfterFunc(time.Second*3, func() {
+			s.synDoneTimeout(sid)
 		})
+		s.synDone[sid] = func() {
+			timer.Stop()
+		}
 		s.synDoneLock.Unlock()
 	}
 
@@ -378,6 +384,18 @@ func (s *Session) recvLoop() error {
 			return err
 		}
 	}
+}
+
+func (s *Session) synDoneTimeout(sid uint32) {
+	s.synDoneLock.Lock()
+	if _, ok := s.synDone[sid]; !ok {
+		// SYNACK or session teardown already canceled this watcher.
+		s.synDoneLock.Unlock()
+		return
+	}
+	delete(s.synDone, sid)
+	s.synDoneLock.Unlock()
+	_ = s.Close()
 }
 
 func (s *Session) cancelSynDone(sid uint32) {

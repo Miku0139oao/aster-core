@@ -292,6 +292,17 @@ func TestMatchUsesRoutingSnapshot(t *testing.T) {
 	}
 }
 
+// BenchmarkNewPacketSender measures the per-flow footprint of creating a
+// PacketSender (context, cancellation and per-flow queue buffer).
+func BenchmarkNewPacketSender(b *testing.B) {
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		sender := newPacketSender()
+		sender.Close()
+	}
+}
+
 func BenchmarkPacketSenderMappingInsert(b *testing.B) {
 	for _, count := range []int{1, 2, 100, 1000} {
 		b.Run(strconv.Itoa(count), func(b *testing.B) {

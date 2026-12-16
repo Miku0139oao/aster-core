@@ -192,13 +192,9 @@ func saveStoreLocked(path string, store *Store) error {
 	if err := validateStore(&candidate); err != nil {
 		return err
 	}
-	data, err := json.Marshal(&candidate)
+	data, err := marshalStoreCandidate(&candidate)
 	if err != nil {
 		return err
-	}
-	data = append(data, '\n')
-	if len(data) > maxStoreSize {
-		return fmt.Errorf("aster state exceeds %d bytes", maxStoreSize)
 	}
 
 	firstPath, secondPath := path+".bak", path
@@ -212,6 +208,78 @@ func saveStoreLocked(path string, store *Store) error {
 	if err := writeStoreFile(secondPath, data); err != nil {
 		log.Warnln("Aster redundant state update failed; latest state remains in %s: %s", firstPath, err)
 	}
+	return nil
+}
+
+func marshalStoreCandidate(candidate *Store) ([]byte, error) {
+	data, err := json.Marshal(candidate)
+	if err != nil {
+		return nil, err
+	}
+	data = append(data, '\n')
+	if len(data) > maxStoreSize {
+		return nil, fmt.Errorf("aster state exceeds %d bytes", maxStoreSize)
+	}
+	return data, nil
+}
+
+// saveStoreTrustedLocked commits a structural mutation while the caller holds
+// the exclusive store lock and has already loaded/validated the current state,
+// so it skips re-reading and re-validating both on-disk copies. The dual-copy
+// commit order and candidate validation are preserved for crash recovery.
+func saveStoreTrustedLocked(path string, store *Store) error {
+	if store.Generation >= math.MaxUint64-1 {
+		return fmt.Errorf("%w: Aster store generation exhausted", ErrConflict)
+	}
+	candidate := *store
+	candidate.Generation++
+	if err := validateStore(&candidate); err != nil {
+		return err
+	}
+	data, err := marshalStoreCandidate(&candidate)
+	if err != nil {
+		return err
+	}
+	if err := writeStoreFile(path+".bak", data); err != nil {
+		return err
+	}
+	store.Generation = candidate.Generation
+	if err := writeStoreFile(path, data); err != nil {
+		log.Warnln("Aster redundant state update failed; latest state remains in %s: %s", path+".bak", err)
+	}
+	return nil
+}
+
+// saveTrafficStoreLocked persists a routine traffic checkpoint. The state
+// structure was validated at configure/mutation time and only traffic counters
+// changed, so it skips the full load/validate cycle. The primary is always
+// committed atomically; the .bak copy is refreshed on the first checkpoint and
+// every twelfth one to bound backup staleness without paying double fsyncs on
+// every five-minute flush.
+func (m *Manager) saveTrafficStoreLocked(path string, store *Store) error {
+	if store.Generation >= math.MaxUint64-1 {
+		return fmt.Errorf("%w: Aster store generation exhausted", ErrConflict)
+	}
+	candidate := *store
+	candidate.Generation++
+	data, err := marshalStoreCandidate(&candidate)
+	if err != nil {
+		return err
+	}
+	if m.trafficSaves%12 == 0 {
+		if err := writeStoreFile(path+".bak", data); err != nil {
+			return err
+		}
+		store.Generation = candidate.Generation
+		if err := writeStoreFile(path, data); err != nil {
+			log.Warnln("Aster redundant state update failed; latest state remains in %s: %s", path+".bak", err)
+		}
+	} else if err := writeStoreFile(path, data); err != nil {
+		return err
+	} else {
+		store.Generation = candidate.Generation
+	}
+	m.trafficSaves++
 	return nil
 }
 

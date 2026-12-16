@@ -217,11 +217,12 @@ func (c *ControlChannel) read(ctx context.Context, watchSoftReset bool) (*Contro
 		}
 		c.mu.Unlock()
 
-		raw, err := c.readRawControlPacket(ctx)
+		raw, pooled, err := c.readRawControlPacket(ctx)
 		if err != nil {
 			return nil, err
 		}
 		packet, _, _, err := DecodeControlPacket(c.crypt, raw)
+		releasePooledPacket(raw, pooled)
 		if err != nil {
 			if watchSoftReset {
 				continue
@@ -368,7 +369,7 @@ func (c *ControlChannel) writeControlPacket(ctx context.Context, packet *Control
 	return c.io.WritePacket(ctx, encoded)
 }
 
-func (c *ControlChannel) readRawControlPacket(ctx context.Context) ([]byte, error) {
+func (c *ControlChannel) readRawControlPacket(ctx context.Context) ([]byte, bool, error) {
 	c.mu.Lock()
 	deadline := c.readDeadline
 	c.mu.Unlock()
@@ -379,7 +380,7 @@ func (c *ControlChannel) readRawControlPacket(ctx context.Context) ([]byte, erro
 		defer cancel()
 	}
 
-	return c.io.ReadPacket(ctx)
+	return readPacketOwnedFromIO(ctx, c.io)
 }
 
 func (c *ControlChannel) SetDeadline(t time.Time) error {
@@ -522,22 +523,46 @@ type datagramPacketIO struct {
 	deadlineMu    sync.Mutex
 	readDeadline  time.Time
 	writeDeadline time.Time
+
+	// readMu guards readBuf. datagramPacketIO is normally read only by
+	// PacketMux.Run, but direct ReadPacket callers can race with it.
+	readMu  sync.Mutex
+	readBuf []byte
 }
 
 func NewDatagramPacketIO(conn net.Conn) PacketIO {
 	return &datagramPacketIO{conn: conn}
 }
 
-func (d *datagramPacketIO) ReadPacket(ctx context.Context) ([]byte, error) {
+// readPacketOwned reads one datagram. The returned packet is a right-sized
+// copy from the shared allocator with its own lifetime; when pooled is true
+// the caller returns it with releasePooledPacket once finished. The 64 KiB
+// read scratch is reused across datagrams because UDP conn.Read requires a
+// buffer large enough for any datagram.
+func (d *datagramPacketIO) readPacketOwned(ctx context.Context) ([]byte, bool, error) {
 	if err := setReadDeadlineFromContext(d.conn, ctx, &d.deadlineMu, &d.readDeadline); err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	buf := make([]byte, 64*1024)
-	n, err := d.conn.Read(buf)
+	d.readMu.Lock()
+	defer d.readMu.Unlock()
+	if d.readBuf == nil {
+		d.readBuf = make([]byte, 64*1024)
+	}
+	n, err := d.conn.Read(d.readBuf)
 	if err != nil {
-		return nil, contextIOError(ctx, err)
+		return nil, false, contextIOError(ctx, err)
 	}
-	return buf[:n], nil
+	if n == 0 {
+		return nil, false, nil
+	}
+	packet := pool.Get(n)
+	copy(packet, d.readBuf[:n])
+	return packet, true, nil
+}
+
+func (d *datagramPacketIO) ReadPacket(ctx context.Context) ([]byte, error) {
+	packet, _, err := d.readPacketOwned(ctx)
+	return packet, err
 }
 
 func (d *datagramPacketIO) WritePacket(ctx context.Context, packet []byte) error {
@@ -564,23 +589,29 @@ func NewTCPPacketIO(conn net.Conn) PacketIO {
 	return &streamPacketIO{conn: conn}
 }
 
-func (s *streamPacketIO) ReadPacket(ctx context.Context) ([]byte, error) {
+func (s *streamPacketIO) readPacketOwned(ctx context.Context) ([]byte, bool, error) {
 	if err := setReadDeadlineFromContext(s.conn, ctx, &s.deadlineMu, &s.readDeadline); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	var lenBuf [2]byte
 	if _, err := io.ReadFull(s.conn, lenBuf[:]); err != nil {
-		return nil, contextIOError(ctx, err)
+		return nil, false, contextIOError(ctx, err)
 	}
 	size := int(lenBuf[0])<<8 | int(lenBuf[1])
 	if size == 0 {
-		return nil, errors.New("empty openvpn tcp packet")
+		return nil, false, errors.New("empty openvpn tcp packet")
 	}
-	packet := make([]byte, size)
+	packet := pool.Get(size)
 	if _, err := io.ReadFull(s.conn, packet); err != nil {
-		return nil, contextIOError(ctx, err)
+		_ = pool.Put(packet)
+		return nil, false, contextIOError(ctx, err)
 	}
-	return packet, nil
+	return packet, true, nil
+}
+
+func (s *streamPacketIO) ReadPacket(ctx context.Context) ([]byte, error) {
+	packet, _, err := s.readPacketOwned(ctx)
+	return packet, err
 }
 
 func (s *streamPacketIO) WritePacket(ctx context.Context, packet []byte) error {

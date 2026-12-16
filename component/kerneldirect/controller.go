@@ -18,6 +18,10 @@ const (
 	maximumTTL        = time.Hour
 	DefaultMaxEntries = uint32(4096)
 	MaximumMaxEntries = uint32(65536)
+	// defaultMaxHostsPerAddress bounds per-address host concentration so
+	// eviction, decision aggregation, and expiry work stay O(1) in the worst
+	// case instead of scanning an unbounded shared-address host map under c.mu.
+	defaultMaxHostsPerAddress = 256
 )
 
 // DNSAnswer is a real address returned by Aster's DNS service.
@@ -254,6 +258,12 @@ func (a *addressRecords) proxyOrDirect() (proxy, direct bool) {
 
 type ControllerOptions struct {
 	MaxEntries uint32
+	// ConcurrentClassifier declares that Classifier is safe to invoke from
+	// multiple observe goroutines at once (for example the production tunnel
+	// classifier reads only the immutable routing-state snapshot). When false
+	// the default remains serialized for compatibility with stateful fakes.
+	// Close still waits for every in-flight classifier call before returning.
+	ConcurrentClassifier bool
 }
 
 type ControllerStatus struct {
@@ -267,21 +277,32 @@ type ControllerStatus struct {
 }
 
 type controller struct {
-	mu              sync.Mutex
-	classifierMu    sync.Mutex
-	classifier      Classifier
-	sink            Sink
-	records         map[netip.Addr]*addressRecords
-	maxEntries      uint32
-	maxRecords      uint64
-	recordsLen      uint64
-	lruHot          *addressRecords
-	lruCold         *addressRecords
-	evictions       uint64
-	directAddresses int
-	proxyAddresses  int
+	mu                   sync.Mutex
+	classifierMu         sync.Mutex
+	classifierCond       *sync.Cond
+	concurrentClassifier bool
+	activeClassifiers    int
+	classifier           Classifier
+	sink                 Sink
+	records              map[netip.Addr]*addressRecords
+	maxEntries           uint32
+	maxRecords           uint64
+	maxHostsPerAddress   int
+	recordsLen           uint64
+	lruHot               *addressRecords
+	lruCold              *addressRecords
+	evictions            uint64
+	directAddresses      int
+	proxyAddresses       int
+	// lastDirect/lastProxy hold the built set state (advanced by publishLoop
+	// under mu). pendingDeltas/pendingReset describe changes not yet folded
+	// into them.
 	lastDirect      *netipx.IPSet
 	lastProxy       *netipx.IPSet
+	publishedDirect *netipx.IPSet
+	publishedProxy  *netipx.IPSet
+	pendingDeltas   []addressDecisionChange
+	pendingReset    bool
 	nextExpiry      time.Time
 	expiry          expiryHeap
 	generation      uint64
@@ -326,22 +347,29 @@ func publishLiveControllersLocked() {
 // it and stops its expiry worker.
 func Register(classifier Classifier, sink Sink, options ...ControllerOptions) io.Closer {
 	maxEntries := DefaultMaxEntries
-	if len(options) > 0 && options[0].MaxEntries != 0 {
-		maxEntries = options[0].MaxEntries
+	concurrentClassifier := false
+	if len(options) > 0 {
+		if options[0].MaxEntries != 0 {
+			maxEntries = options[0].MaxEntries
+		}
+		concurrentClassifier = options[0].ConcurrentClassifier
 	}
 	if maxEntries > MaximumMaxEntries {
 		maxEntries = MaximumMaxEntries
 	}
 	c := &controller{
-		classifier:  classifier,
-		sink:        sink,
-		records:     make(map[netip.Addr]*addressRecords),
-		maxEntries:  maxEntries,
-		maxRecords:  uint64(maxEntries) * 4,
-		publishReqs: make(chan publishRequest),
-		stop:        make(chan struct{}),
-		done:        make(chan struct{}),
+		classifier:           classifier,
+		sink:                 sink,
+		records:              make(map[netip.Addr]*addressRecords),
+		maxEntries:           maxEntries,
+		maxRecords:           uint64(maxEntries) * 4,
+		maxHostsPerAddress:   defaultMaxHostsPerAddress,
+		concurrentClassifier: concurrentClassifier,
+		publishReqs:          make(chan publishRequest),
+		stop:                 make(chan struct{}),
+		done:                 make(chan struct{}),
 	}
+	c.classifierCond = sync.NewCond(&c.mu)
 	registry.Lock()
 	registry.controllers[c] = struct{}{}
 	publishLiveControllersLocked()
@@ -420,17 +448,14 @@ func (c *controller) observe(host string, answers []DNSAnswer) {
 	if c.tryRefreshExisting(host, answers) {
 		return
 	}
-	// Classifier used to run under c.mu. Preserve its serialized and
-	// quiescent-on-Close contract without holding the state mutex across a
-	// potentially expensive routing callback.
-	c.classifierMu.Lock()
-	c.mu.Lock()
-	if c.closed {
-		c.mu.Unlock()
-		c.classifierMu.Unlock()
+	// Classifier used to run under c.mu. Preserve its quiescent-on-Close
+	// contract without holding the state mutex across a potentially expensive
+	// routing callback. The production classifier is read-only over an
+	// immutable routing snapshot, so it may run concurrently; other callers keep
+	// the serialized default unless they opt into ConcurrentClassifier.
+	if !c.beginClassify() {
 		return
 	}
-	c.mu.Unlock()
 	observedAt := time.Now()
 	flushSeq := atomic.LoadUint64(&c.flushSeq)
 	type classified struct {
@@ -460,9 +485,17 @@ func (c *controller) observe(host string, answers []DNSAnswer) {
 		}
 		items = append(items, classified{addr: addr, expires: observedAt.Add(ttl), direct: direct})
 	}
-	c.classifierMu.Unlock()
 
-	c.mu.Lock()
+	if c.concurrentClassifier {
+		c.mu.Lock()
+		c.activeClassifiers--
+		if c.activeClassifiers == 0 {
+			c.classifierCond.Broadcast()
+		}
+	} else {
+		c.classifierMu.Unlock()
+		c.mu.Lock()
+	}
 	if c.closed || atomic.LoadUint64(&c.flushSeq) != flushSeq {
 		c.mu.Unlock()
 		return
@@ -477,6 +510,19 @@ func (c *controller) observe(host string, answers []DNSAnswer) {
 		hostExists := false
 		if address != nil {
 			_, hostExists = address.lookup(host)
+		}
+		if !hostExists && address != nil && address.lenHosts() >= c.maxHostsPerAddress {
+			// Keep per-address work bounded even when many hostnames share a
+			// CDN/anycast/NAT address. This applies before the global record
+			// budget so stock addressRecords never grow unbounded maps.
+			beforeProxy, beforeDirect := addressDecision(address)
+			if !c.makeHostRoomLocked(address, item.direct, item.expires) {
+				continue
+			}
+			afterProxy, afterDirect := addressDecision(address)
+			if c.recordDecisionChangeLocked(item.addr, beforeProxy, beforeDirect, afterProxy, afterDirect) {
+				dirty = true
+			}
 		}
 		if !hostExists && c.recordsLen >= c.maxRecords {
 			if address != nil {
@@ -497,7 +543,7 @@ func (c *controller) observe(host string, answers []DNSAnswer) {
 				}
 				if c.recordsLen != before {
 					afterProxy, afterDirect := addressDecision(address)
-					if c.recordDecisionChangeLocked(beforeProxy, beforeDirect, afterProxy, afterDirect) {
+					if c.recordDecisionChangeLocked(item.addr, beforeProxy, beforeDirect, afterProxy, afterDirect) {
 						dirty = true
 					}
 				}
@@ -507,7 +553,7 @@ func (c *controller) observe(host string, answers []DNSAnswer) {
 						continue
 					}
 					afterProxy, afterDirect := addressDecision(address)
-					if c.recordDecisionChangeLocked(beforeProxy, beforeDirect, afterProxy, afterDirect) {
+					if c.recordDecisionChangeLocked(item.addr, beforeProxy, beforeDirect, afterProxy, afterDirect) {
 						dirty = true
 					}
 				}
@@ -543,7 +589,7 @@ func (c *controller) observe(host string, answers []DNSAnswer) {
 			c.recordsLen++
 		}
 		afterProxy, afterDirect := addressDecision(address)
-		if c.recordDecisionChangeLocked(beforeProxy, beforeDirect, afterProxy, afterDirect) {
+		if c.recordDecisionChangeLocked(item.addr, beforeProxy, beforeDirect, afterProxy, afterDirect) {
 			dirty = true
 		}
 		if !exists || !prev.expires.Equal(item.expires) {
@@ -552,16 +598,41 @@ func (c *controller) observe(host string, answers []DNSAnswer) {
 	}
 	c.advanceExpiryLocked()
 	c.compactExpiryIfNeededLocked()
-	var sets DecisionSets
-	var generation uint64
-	var changed bool
+	generation := c.generation
 	if dirty {
-		sets, generation, changed = c.changedSetsLocked()
-	} else {
+		// Set construction, sorting, and equality checks are deferred to
+		// publishLoop outside c.mu; the forced generation invalidates stale
+		// builds and wakes waiters once the published state catches up.
+		c.generation++
 		generation = c.generation
 	}
 	c.mu.Unlock()
-	c.commitPublish(sets, generation, changed)
+	c.commitPublish(generation, dirty)
+}
+
+// beginClassify fences Close against new classifier invocations. In the
+// default serialized mode it holds classifierMu across classification; in
+// ConcurrentClassifier mode it counts active callback invocations so Close can
+// wait for all of them without serializing callers.
+func (c *controller) beginClassify() bool {
+	if c.concurrentClassifier {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if c.closed {
+			return false
+		}
+		c.activeClassifiers++
+		return true
+	}
+	c.classifierMu.Lock()
+	c.mu.Lock()
+	closed := c.closed
+	c.mu.Unlock()
+	if closed {
+		c.classifierMu.Unlock()
+		return false
+	}
+	return true
 }
 
 func (c *controller) tryRefreshExisting(host string, answers []DNSAnswer) bool {
@@ -668,14 +739,15 @@ func (c *controller) expireLoop() {
 				return
 			}
 			changed := c.removeExpiredLocked(now)
-			var sets DecisionSets
-			var generation uint64
+			generation := c.generation
 			if changed {
-				sets, generation, changed = c.changedSetsLocked()
+				// Set construction moves to publishLoop outside c.mu.
+				c.generation++
+				generation = c.generation
 			}
 			c.mu.Unlock()
 			if changed {
-				c.publish(sets, generation)
+				c.publish(generation)
 			}
 		case <-c.stop:
 			return
@@ -776,7 +848,7 @@ func (c *controller) removeExpiredLocked(now time.Time) bool {
 			delete(c.records, entry.addr)
 		}
 		afterProxy, afterDirect := addressDecision(address)
-		if c.recordDecisionChangeLocked(beforeProxy, beforeDirect, afterProxy, afterDirect) {
+		if c.recordDecisionChangeLocked(entry.addr, beforeProxy, beforeDirect, afterProxy, afterDirect) {
 			dirty = true
 		}
 	}
@@ -814,7 +886,7 @@ func (c *controller) scanExpiredLocked(now time.Time) bool {
 		}
 		if changed {
 			afterProxy, afterDirect := addressDecision(address)
-			if c.recordDecisionChangeLocked(beforeProxy, beforeDirect, afterProxy, afterDirect) {
+			if c.recordDecisionChangeLocked(addr, beforeProxy, beforeDirect, afterProxy, afterDirect) {
 				dirty = true
 			}
 		}
@@ -843,19 +915,29 @@ func addressDecision(address *addressRecords) (proxy, direct bool) {
 	}
 	proxy, direct = address.proxyOrDirect()
 	// Proxy wins when domains of both directions share an address, matching
-	// buildSetsLocked; collapse the aggregate to one effective decision so
-	// change detection and status counters see a transition only on a real
-	// DIRECT<->PROXY flip.
+	// the published DIRECT/PROXY sets; collapse the aggregate to one
+	// effective decision so change detection and status counters see a
+	// transition only on a real DIRECT<->PROXY flip.
 	if proxy {
 		return true, false
 	}
 	return false, direct
 }
 
+// addressDecisionChange records one effective DIRECT/PROXY decision flip for
+// deferred set construction in publishLoop.
+type addressDecisionChange struct {
+	addr         netip.Addr
+	beforeProxy  bool
+	beforeDirect bool
+	proxy        bool
+	direct       bool
+}
+
 // recordDecisionChangeLocked updates the aggregate DIRECT/PROXY address
-// counters that back Statuses and reports whether the address's effective
-// decision changed.
-func (c *controller) recordDecisionChangeLocked(beforeProxy, beforeDirect, afterProxy, afterDirect bool) bool {
+// counters that back Statuses, queues the decision flip for publishLoop, and
+// reports whether the address's effective decision changed.
+func (c *controller) recordDecisionChangeLocked(addr netip.Addr, beforeProxy, beforeDirect, afterProxy, afterDirect bool) bool {
 	if beforeProxy == afterProxy && beforeDirect == afterDirect {
 		return false
 	}
@@ -873,6 +955,13 @@ func (c *controller) recordDecisionChangeLocked(beforeProxy, beforeDirect, after
 			c.directAddresses--
 		}
 	}
+	c.pendingDeltas = append(c.pendingDeltas, addressDecisionChange{
+		addr:         addr,
+		beforeProxy:  beforeProxy,
+		beforeDirect: beforeDirect,
+		proxy:        afterProxy,
+		direct:       afterDirect,
+	})
 	return true
 }
 
@@ -926,10 +1015,19 @@ func (c *controller) dropDirectHostsLocked(address *addressRecords) {
 }
 
 func (c *controller) dropOldestHostLocked(address *addressRecords, incomingExpires time.Time) bool {
+	return c.dropOldestHostMatchingLocked(address, incomingExpires, nil)
+}
+
+// dropOldestHostMatchingLocked evicts the earliest-expiring host accepted by
+// eligible, but never replaces it with an observation that expires sooner.
+func (c *controller) dropOldestHostMatchingLocked(address *addressRecords, incomingExpires time.Time, eligible func(record) bool) bool {
 	var oldestHost string
 	var oldestExpires time.Time
 	found := false
 	address.forEach(func(host string, item record) bool {
+		if eligible != nil && !eligible(item) {
+			return true
+		}
 		if !found || item.expires.Before(oldestExpires) {
 			oldestHost = host
 			oldestExpires = item.expires
@@ -940,8 +1038,8 @@ func (c *controller) dropOldestHostLocked(address *addressRecords, incomingExpir
 	if !found {
 		return false
 	}
-	// Keep a longer-lived PROXY record instead of replacing it with a
-	// shorter incoming observation that would forget the address early.
+	// Keep a longer-lived record instead of replacing it with a shorter
+	// incoming observation that would forget the address early.
 	if oldestExpires.After(incomingExpires) {
 		return false
 	}
@@ -950,6 +1048,36 @@ func (c *controller) dropOldestHostLocked(address *addressRecords, incomingExpir
 	}
 	c.decRecordsLenLocked(1)
 	return true
+}
+
+// makeHostRoomLocked frees one host slot on an address at the per-address cap.
+// DIRECT observations may only displace a DIRECT host, so a PROXY observation
+// can never be lost. PROXY observations keep their precedence and displace a
+// DIRECT host when one is present; otherwise the oldest PROXY host is replaced
+// only when the incoming observation lives at least as long.
+func (c *controller) makeHostRoomLocked(address *addressRecords, incomingDirect bool, incomingExpires time.Time) bool {
+	if incomingDirect {
+		return c.dropOldestHostMatchingLocked(address, incomingExpires, func(rec record) bool {
+			return rec.direct
+		})
+	}
+	if address.hasPrimary && address.rec.direct {
+		address.clearPrimary()
+		address.promoteFromExtra()
+		c.decRecordsLenLocked(1)
+		return true
+	}
+	for host, item := range address.extra {
+		if item.direct {
+			delete(address.extra, host)
+			if len(address.extra) == 0 {
+				address.extra = nil
+			}
+			c.decRecordsLenLocked(1)
+			return true
+		}
+	}
+	return c.dropOldestHostLocked(address, incomingExpires)
 }
 
 func (c *controller) evictOldestLocked() bool {
@@ -962,7 +1090,7 @@ func (c *controller) evictOldestLocked() bool {
 	c.decRecordsLenLocked(uint64(address.lenHosts()))
 	delete(c.records, address.addr)
 	c.unlinkLRULocked(address)
-	c.recordDecisionChangeLocked(oldProxy, oldDirect, false, false)
+	c.recordDecisionChangeLocked(address.addr, oldProxy, oldDirect, false, false)
 	c.evictions++
 	return true
 }
@@ -984,27 +1112,91 @@ func (c *controller) healRecordsLenLocked() {
 	}
 }
 
-func (c *controller) buildSetsLocked() DecisionSets {
-	var directBuilder netipx.IPSetBuilder
-	var proxyBuilder netipx.IPSetBuilder
-	for addr, address := range c.records {
-		proxy, direct := address.proxyOrDirect()
-		// Proxy wins when multiple domains share an address.
-		if proxy {
-			proxyBuilder.Add(addr)
-		} else if direct {
-			directBuilder.Add(addr)
+// buildDecisionSet applies the relevant decision deltas to a previous immutable
+// set and returns a new immutable set. It runs only on the publishLoop
+// goroutine, outside c.mu, so the sorting IPSetBuilder.IPSet performs never
+// blocks observers or expiry work.
+func buildDecisionSet(prev *netipx.IPSet, deltas []addressDecisionChange, proxySet bool) *netipx.IPSet {
+	var builder netipx.IPSetBuilder
+	if prev != nil {
+		builder.AddSet(prev)
+	}
+	applied := false
+	for _, delta := range deltas {
+		if proxySet {
+			if delta.beforeProxy == delta.proxy {
+				continue
+			}
+			if delta.proxy {
+				builder.Add(delta.addr)
+			} else {
+				builder.Remove(delta.addr)
+			}
+		} else {
+			if delta.beforeDirect == delta.direct {
+				continue
+			}
+			if delta.direct {
+				builder.Add(delta.addr)
+			} else {
+				builder.Remove(delta.addr)
+			}
+		}
+		applied = true
+	}
+	if !applied && prev != nil {
+		return prev
+	}
+	set, err := builder.IPSet()
+	if err != nil {
+		return &netipx.IPSet{}
+	}
+	return set
+}
+
+func nextDecisionSets(prevDirect, prevProxy *netipx.IPSet, deltas []addressDecisionChange, reset bool) (nextDirect, nextProxy *netipx.IPSet) {
+	baseDirect, baseProxy := prevDirect, prevProxy
+	if reset {
+		baseDirect, baseProxy = nil, nil
+	}
+	directTouched, proxyTouched := reset, reset
+	for _, delta := range deltas {
+		if delta.beforeDirect != delta.direct {
+			directTouched = true
+		}
+		if delta.beforeProxy != delta.proxy {
+			proxyTouched = true
 		}
 	}
-	direct, directErr := directBuilder.IPSet()
-	if directErr != nil {
-		direct = &netipx.IPSet{}
+	if directTouched {
+		nextDirect = buildDecisionSet(baseDirect, deltas, false)
+	} else {
+		nextDirect = baseDirect
 	}
-	proxy, proxyErr := proxyBuilder.IPSet()
-	if proxyErr != nil {
-		proxy = &netipx.IPSet{}
+	if proxyTouched {
+		nextProxy = buildDecisionSet(baseProxy, deltas, true)
+	} else {
+		nextProxy = baseProxy
 	}
-	return DecisionSets{Direct: direct, Proxy: proxy}
+	if nextDirect == nil {
+		nextDirect = &netipx.IPSet{}
+	}
+	if nextProxy == nil {
+		nextProxy = &netipx.IPSet{}
+	}
+	return nextDirect, nextProxy
+}
+
+func buildDecisionSetFromAddresses(addrs []netip.Addr) *netipx.IPSet {
+	var builder netipx.IPSetBuilder
+	for _, addr := range addrs {
+		builder.Add(addr)
+	}
+	set, err := builder.IPSet()
+	if err != nil {
+		return &netipx.IPSet{}
+	}
+	return set
 }
 
 func (c *controller) status() ControllerStatus {
@@ -1017,19 +1209,6 @@ func (c *controller) status() ControllerStatus {
 	// status poll no longer walks all learned records while holding c.mu.
 	status := ControllerStatus{MaxEntries: c.maxEntries, MaxRecords: uint32(c.maxRecords), LearnedAddresses: len(c.records), LearnedDomains: int(c.recordsLen), Evictions: c.evictions, DirectAddresses: c.directAddresses, ProxyAddresses: c.proxyAddresses}
 	return status
-}
-
-func (c *controller) changedSetsLocked() (DecisionSets, uint64, bool) {
-	sets := c.buildSetsLocked()
-	if ipSetEqual(sets.Direct, c.lastDirect) && ipSetEqual(sets.Proxy, c.lastProxy) {
-		return DecisionSets{}, c.generation, false
-	}
-	// The sets are immutable, so retaining them avoids copying Prefixes on
-	// every publish and makes the next comparison a range-list scan.
-	c.lastDirect = sets.Direct
-	c.lastProxy = sets.Proxy
-	c.generation++
-	return sets, c.generation, true
 }
 
 func ipSetEqual(a, b *netipx.IPSet) bool {
@@ -1047,7 +1226,6 @@ func ipSetEmpty(s *netipx.IPSet) bool {
 }
 
 type publishRequest struct {
-	sets       DecisionSets
 	generation uint64
 	done       chan struct{}
 }
@@ -1066,19 +1244,71 @@ func (c *controller) publishLoop() {
 
 func (c *controller) applyPublish(req publishRequest) {
 	c.mu.Lock()
+	if c.closed || req.generation != c.generation {
+		c.mu.Unlock()
+		close(req.done)
+		return
+	}
+	deltas := c.pendingDeltas
+	c.pendingDeltas = nil
+	reset := c.pendingReset
+	c.pendingReset = false
+	prevDirect, prevProxy := c.lastDirect, c.lastProxy
+	// The delta log normally mirrors the effective directory exactly. Test
+	// fixtures (or future callers) may seed addressRecords directly without
+	// going through the mutation helpers; when the aggregate counters disagree
+	// with the record map, fall back to a consistent snapshot so published sets
+	// still match the records exactly as the previous full-rebuild path did.
+	full := c.directAddresses < 0 || c.proxyAddresses < 0 ||
+		int64(c.directAddresses)+int64(c.proxyAddresses) != int64(len(c.records))
+	var snapshotDirect, snapshotProxy []netip.Addr
+	if full {
+		snapshotDirect = make([]netip.Addr, 0, len(c.records))
+		snapshotProxy = make([]netip.Addr, 0, len(c.records))
+		for addr, address := range c.records {
+			proxy, direct := addressDecision(address)
+			if proxy {
+				snapshotProxy = append(snapshotProxy, addr)
+			} else if direct {
+				snapshotDirect = append(snapshotDirect, addr)
+			}
+		}
+	}
+	c.mu.Unlock()
+
+	// Build and compare outside c.mu. publishLoop is the only writer of the
+	// built/published snapshots, so prevDirect/prevProxy stay stable.
+	var nextDirect, nextProxy *netipx.IPSet
+	if full {
+		nextDirect = buildDecisionSetFromAddresses(snapshotDirect)
+		nextProxy = buildDecisionSetFromAddresses(snapshotProxy)
+	} else {
+		nextDirect, nextProxy = nextDecisionSets(prevDirect, prevProxy, deltas, reset)
+	}
+	changed := !ipSetEqual(nextDirect, c.publishedDirect) || !ipSetEqual(nextProxy, c.publishedProxy)
+
+	// Advance the built snapshot even when a newer generation arrived while
+	// building: the newer publish will apply its own deltas on top of this
+	// state. The sink call below is still skipped for stale generations.
+	c.mu.Lock()
+	c.lastDirect = nextDirect
+	c.lastProxy = nextProxy
 	apply := !c.closed && req.generation == c.generation
 	c.mu.Unlock()
-	if apply {
-		if c.sink != nil {
-			c.sink(req.sets)
-		}
-		c.mu.Lock()
-		if !c.closed && req.generation == c.generation {
-			atomic.StoreUint64(&c.applied, req.generation)
-			c.releaseWaitersLocked()
-		}
-		c.mu.Unlock()
+
+	if apply && changed && c.sink != nil {
+		c.sink(DecisionSets{Direct: nextDirect, Proxy: nextProxy})
 	}
+	c.mu.Lock()
+	if apply && changed {
+		c.publishedDirect = nextDirect
+		c.publishedProxy = nextProxy
+	}
+	if !c.closed && req.generation == c.generation {
+		atomic.StoreUint64(&c.applied, req.generation)
+		c.releaseWaitersLocked()
+	}
+	c.mu.Unlock()
 	close(req.done)
 }
 
@@ -1123,9 +1353,9 @@ func (c *controller) waitApplied(generation uint64) {
 	c.waitStop(done)
 }
 
-func (c *controller) commitPublish(sets DecisionSets, generation uint64, changed bool) {
+func (c *controller) commitPublish(generation uint64, changed bool) {
 	if changed {
-		c.waitStop(c.publish(sets, generation))
+		c.waitStop(c.publish(generation))
 	}
 	c.waitApplied(generation)
 }
@@ -1141,7 +1371,7 @@ func (c *controller) drainPublishReqs() {
 	}
 }
 
-func (c *controller) publish(sets DecisionSets, generation uint64) <-chan struct{} {
+func (c *controller) publish(generation uint64) <-chan struct{} {
 	done := make(chan struct{})
 	c.mu.Lock()
 	if c.closed || generation != c.generation {
@@ -1153,7 +1383,7 @@ func (c *controller) publish(sets DecisionSets, generation uint64) <-chan struct
 	select {
 	case <-c.stop:
 		close(done)
-	case c.publishReqs <- publishRequest{sets: sets, generation: generation, done: done}:
+	case c.publishReqs <- publishRequest{generation: generation, done: done}:
 	}
 	return done
 }
@@ -1165,6 +1395,10 @@ func (c *controller) flush() {
 		c.mu.Unlock()
 		return
 	}
+	// lastDirect/lastProxy reflect the latest built sets under c.mu; pending
+	// deltas and remaining records cover changes publishLoop has not folded
+	// in or is currently building outside the lock.
+	changed := len(c.records) > 0 || len(c.pendingDeltas) > 0 || !ipSetEmpty(c.lastDirect) || !ipSetEmpty(c.lastProxy)
 	c.records = make(map[netip.Addr]*addressRecords)
 	c.recordsLen = 0
 	c.lruHot = nil
@@ -1173,15 +1407,14 @@ func (c *controller) flush() {
 	c.expiry = nil
 	c.directAddresses = 0
 	c.proxyAddresses = 0
-	changed := !ipSetEmpty(c.lastDirect) || !ipSetEmpty(c.lastProxy)
-	c.lastDirect = nil
-	c.lastProxy = nil
+	c.pendingDeltas = nil
 	if changed {
+		c.pendingReset = true
 		c.generation++
 	}
 	generation := c.generation
 	c.mu.Unlock()
-	c.commitPublish(DecisionSets{Direct: &netipx.IPSet{}, Proxy: &netipx.IPSet{}}, generation, changed)
+	c.commitPublish(generation, changed)
 }
 
 func (c *controller) Close() error {
@@ -1192,14 +1425,29 @@ func (c *controller) Close() error {
 		registry.Unlock()
 		activeControllers.Add(-1)
 		atomic.AddUint64(&c.flushSeq, 1)
-		c.classifierMu.Lock()
-		c.mu.Lock()
-		c.closed = true
-		c.generation++
-		waiters := c.applyWaiters
-		c.applyWaiters = nil
-		c.mu.Unlock()
-		c.classifierMu.Unlock()
+		var waiters map[uint64]chan struct{}
+		if c.concurrentClassifier {
+			c.mu.Lock()
+			c.closed = true
+			c.generation++
+			waiters = c.applyWaiters
+			c.applyWaiters = nil
+			// Fence: wait for every classifier call that entered before closed
+			// was published. New observes see closed and never classify.
+			for c.activeClassifiers > 0 {
+				c.classifierCond.Wait()
+			}
+			c.mu.Unlock()
+		} else {
+			c.classifierMu.Lock()
+			c.mu.Lock()
+			c.closed = true
+			c.generation++
+			waiters = c.applyWaiters
+			c.applyWaiters = nil
+			c.mu.Unlock()
+			c.classifierMu.Unlock()
+		}
 		close(c.stop)
 		for _, done := range waiters {
 			close(done)

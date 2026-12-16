@@ -250,29 +250,45 @@ func (c *Client) writeDataPacket(ctx context.Context, packet []byte, compress bo
 
 func (c *Client) ReadIPPacket(ctx context.Context) ([]byte, error) {
 	for {
-		packet, err := c.mux.ReadDataPacket(ctx)
+		packet, pooled, err := c.mux.readPacketOwned(ctx, false)
 		if err != nil {
 			return nil, err
 		}
 		// Re-acquire the data channel after reading, since a rekey may have
-		// swapped c.data while ReadDataPacket was blocked.
+		// swapped c.data while ReadPacket was blocked.
 		c.dataLock.RLock()
 		data := c.data
 		c.dataLock.RUnlock()
 		if data == nil {
+			releasePooledPacket(packet, pooled)
 			return nil, errors.New("openvpn data channel is not ready")
 		}
 		plain, err := data.Decrypt(packet)
 		if err != nil {
+			releasePooledPacket(packet, pooled)
 			continue
 		}
 		c.markReceive()
 		if IsPingPacket(plain) {
+			releasePooledPacket(packet, pooled)
 			continue
 		}
 		if c.config.CompLZO == CompLzoYes && len(plain) > 0 {
-			return lzo1xDecompressSafe(plain)
+			plain, err = lzo1xDecompressSafe(plain)
 		}
+		if err != nil {
+			releasePooledPacket(packet, pooled)
+			return nil, err
+		}
+		// AEAD decryption allocates a fresh plaintext buffer, so the pooled
+		// input can be recycled immediately. CBC decryption (and pass-through
+		// LZO) return a slice aliasing the input; detach it before recycling,
+		// including the zero-length plaintext case (len==0, cap>0) whose slice
+		// still references the pooled backing array.
+		if pooled && data.recvAEAD == nil {
+			plain = append([]byte(nil), plain...)
+		}
+		releasePooledPacket(packet, pooled)
 		return plain, nil
 	}
 }

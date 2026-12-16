@@ -78,6 +78,49 @@ func TestFakeIpStorePurgeKeepsIPShapedHostnamesInRange(t *testing.T) {
 	}
 }
 
+func TestFakeIpStoreApplyBatch(t *testing.T) {
+	store := openFakeIpTestStore(t)
+	ip1 := netip.MustParseAddr("198.18.0.4")
+	ip2 := netip.MustParseAddr("198.18.0.5")
+
+	err := store.ApplyBatch([]FakeIPOp{
+		{Kind: FakeIPPutPair, Host: "a.example.com", IP: ip1},
+		{Kind: FakeIPPutPair, Host: "b.example.com", IP: ip1}, // recycles ip1
+		{Kind: FakeIPPutIP, Host: "c.example.com", IP: ip2},
+		{Kind: FakeIPPutHost, Host: "c.example.com", IP: ip2},
+	})
+	if err != nil {
+		t.Fatalf("ApplyBatch: %v", err)
+	}
+	if _, ok := store.GetByHost("a.example.com"); ok {
+		t.Fatal("recycled IP's old forward mapping survived batch")
+	}
+	if host, ok := store.GetByIP(ip1); !ok || host != "b.example.com" {
+		t.Fatalf("GetByIP(%v) = %q,%v; want b.example.com", ip1, host, ok)
+	}
+	if ip, ok := store.GetByHost("b.example.com"); !ok || ip != ip1 {
+		t.Fatalf("GetByHost(b.example.com) = %v,%v; want %v", ip, ok, ip1)
+	}
+	if host, ok := store.GetByIP(ip2); !ok || host != "c.example.com" {
+		t.Fatalf("GetByIP(%v) = %q,%v; want c.example.com", ip2, host, ok)
+	}
+
+	if err := store.ApplyBatch([]FakeIPOp{{Kind: FakeIPDelIP, IP: ip2}}); err != nil {
+		t.Fatalf("ApplyBatch del: %v", err)
+	}
+	if _, ok := store.GetByIP(ip2); ok {
+		t.Fatal("deleted reverse mapping survived")
+	}
+	if _, ok := store.GetByHost("c.example.com"); ok {
+		t.Fatal("forward mapping of deleted IP survived")
+	}
+
+	// Nil DB must be a no-op, matching the single-op methods.
+	if err := (&CacheFile{}).FakeIpStore().ApplyBatch([]FakeIPOp{{Kind: FakeIPPutHost, Host: "x", IP: ip1}}); err != nil {
+		t.Fatalf("ApplyBatch with nil DB = %v, want nil", err)
+	}
+}
+
 func TestFakeIpStoreDelByIPKeepsRemappedForwardMapping(t *testing.T) {
 	store := openFakeIpTestStore(t)
 	oldIP := netip.MustParseAddr("198.18.0.4")
@@ -95,5 +138,30 @@ func TestFakeIpStoreDelByIPKeepsRemappedForwardMapping(t *testing.T) {
 	}
 	if _, ok := store.GetByIP(newIP); !ok {
 		t.Fatal("current reverse mapping lost")
+	}
+}
+
+func TestFakeIpStoreApplyBatchSkipsEmptyHostWithoutPoisoningBatch(t *testing.T) {
+	store := openFakeIpTestStore(t)
+	emptyIP := netip.MustParseAddr("198.18.0.4")
+	validIP := netip.MustParseAddr("198.18.0.5")
+
+	err := store.ApplyBatch([]FakeIPOp{
+		{Kind: FakeIPPutPair, Host: "", IP: emptyIP},
+		{Kind: FakeIPPutPair, Host: "valid.example.com", IP: validIP},
+	})
+	if err != nil {
+		t.Fatalf("ApplyBatch with an empty-host op: %v", err)
+	}
+	if got, ok := store.GetByHost("valid.example.com"); !ok || got != validIP {
+		t.Fatalf("legitimate mapping was lost: %v,%v", got, ok)
+	}
+	if host, ok := store.GetByIP(validIP); !ok || host != "valid.example.com" {
+		t.Fatalf("legitimate reverse mapping = %q,%v", host, ok)
+	}
+
+	// An all-invalid batch is a no-op and must not create an empty key.
+	if err := store.ApplyBatch([]FakeIPOp{{Kind: FakeIPPutPair, Host: "", IP: emptyIP}}); err != nil {
+		t.Fatalf("all-invalid ApplyBatch error = %v", err)
 	}
 }

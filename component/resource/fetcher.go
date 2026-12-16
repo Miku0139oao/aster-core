@@ -39,6 +39,7 @@ type Fetcher[V any] struct {
 	loadBufMutex sync.Mutex
 	backoff      slowdown.Backoff
 	closed       atomic.Bool
+	started      atomic.Bool
 	closeOnce    sync.Once
 }
 
@@ -242,6 +243,18 @@ func (f *Fetcher[V]) pullLoop(forceUpdate bool) {
 	}
 }
 
+// Started reports whether Initial completed its setup pass. Reused providers
+// use this to skip another full read through Initial.
+func (f *Fetcher[V]) Started() bool {
+	return f.started.Load()
+}
+
+// Refreshing reports whether Initial starts a file watcher or timed pull loop
+// that will retry/refresh on its own after a failed or stale initial load.
+func (f *Fetcher[V]) Refreshing() bool {
+	return f.vehicle.Type() == P.File || f.interval > 0
+}
+
 func (f *Fetcher[V]) startPullLoop(forceUpdate bool) (err error) {
 	f.loadBufMutex.Lock()
 	defer f.loadBufMutex.Unlock()
@@ -264,6 +277,7 @@ func (f *Fetcher[V]) startPullLoop(forceUpdate bool) (err error) {
 	} else if f.interval > 0 {
 		go f.pullLoop(forceUpdate)
 	}
+	f.started.Store(true)
 	return
 }
 

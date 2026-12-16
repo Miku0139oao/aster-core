@@ -1,5 +1,14 @@
 include $(TOPDIR)/rules.mk
 
+# Package build options, overridable on the make command line:
+#   ASTER_CORE_GO_TAGS=$(empty)  TPROXY-only build without with_gvisor (TUN/Tailscale)
+#   ASTER_CORE_GO_TAGS=no_tailscale  keep TUN but drop Tailscale
+#   ASTER_CORE_LOW_MEMORY=1      add the with_low_memory build tag
+#   ASTER_CORE_UPX=0             skip UPX packing (strip only; image maps file-backed)
+ASTER_CORE_GO_TAGS ?= with_gvisor
+ASTER_CORE_LOW_MEMORY ?= 0
+ASTER_CORE_UPX ?= 1
+
 PKG_NAME:=aster-core
 PKG_VERSION:=1.14.514
 PKG_RELEASE:=4
@@ -15,7 +24,11 @@ PKG_LICENSE:=GPL-3.0-only
 PKG_LICENSE_FILES:=LICENSE
 PKG_MAINTAINER:=Miku0139oao
 
+ifeq ($(strip $(ASTER_CORE_UPX)),1)
 PKG_BUILD_DEPENDS:=golang/host upx/host
+else
+PKG_BUILD_DEPENDS:=golang/host
+endif
 PKG_BUILD_PARALLEL:=1
 PKG_BUILD_FLAGS:=no-mips16
 
@@ -30,7 +43,10 @@ endif
 GO_PKG:=github.com/Miku0139oao/aster-core
 GO_PKG_BUILD_PKG:=$(GO_PKG)
 GO_PKG_INSTALL_BIN_PATH:=/usr/libexec
-GO_PKG_TAGS:=with_gvisor
+GO_PKG_TAGS:=$(strip $(ASTER_CORE_GO_TAGS))
+ifeq ($(strip $(ASTER_CORE_LOW_MEMORY)),1)
+GO_PKG_TAGS:=$(strip $(GO_PKG_TAGS) with_low_memory)
+endif
 GO_PKG_LDFLAGS_X:=$(GO_PKG)/constant.Version=$(PKG_BUILD_VERSION) $(GO_PKG)/constant.BuildTime=$(PKG_BUILD_TIME)
 
 include $(INCLUDE_DIR)/package.mk
@@ -58,7 +74,9 @@ endef
 define Build/Compile
 	$(call GoPackage/Build/Compile)
 	$(TARGET_CROSS)strip --strip-all $(GO_PKG_BUILD_BIN_DIR)/$(PKG_NAME)
-	$(STAGING_DIR_HOSTPKG)/bin/upx --best --lzma $(GO_PKG_BUILD_BIN_DIR)/$(PKG_NAME)
+	if [ "$(strip $(ASTER_CORE_UPX))" = "1" ]; then \
+		$(STAGING_DIR_HOSTPKG)/bin/upx --best --lzma $(GO_PKG_BUILD_BIN_DIR)/$(PKG_NAME); \
+	fi
 endef
 
 define Package/aster-core/install

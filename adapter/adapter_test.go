@@ -3,6 +3,7 @@ package adapter
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"fmt"
 	"net"
 	"net/http"
@@ -12,6 +13,7 @@ import (
 	C "github.com/Miku0139oao/aster-core/constant"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // testConn gives a bare net.Conn the C.Connection bookkeeping methods needed to
@@ -39,6 +41,83 @@ func (a *staticDialAdapter) DialContext(_ context.Context, _ *C.Metadata) (C.Con
 // TestURLTestSubMillisecondDelayIsNotAFailure guards against reporting a
 // successful sub-millisecond test as delay 0, which callers treat as a failure
 // (maxDelay for groups, HTTP 503 for the API).
+type jsonTestAdapter struct {
+	C.ProxyAdapter
+	name     string
+	udp, uot bool
+	info     C.ProxyInfo
+}
+
+func (a *jsonTestAdapter) MarshalJSON() ([]byte, error) {
+	return []byte(`{"type":"Vless","id":"id-1","addr":"example.com"}`), nil
+}
+
+func (a *jsonTestAdapter) Name() string           { return a.name }
+func (a *jsonTestAdapter) SupportUDP() bool       { return a.udp }
+func (a *jsonTestAdapter) SupportUOT() bool       { return a.uot }
+func (a *jsonTestAdapter) ProxyInfo() C.ProxyInfo { return a.info }
+
+func TestProxyMarshalJSONPreservesShapeAndEmptyHistories(t *testing.T) {
+	proxy := NewProxy(&jsonTestAdapter{
+		name: "node-1", udp: true, uot: false,
+		info: C.ProxyInfo{
+			XUDP: true, TFO: true, MPTCP: true, SMUX: true,
+			Interface: "eth0", RoutingMark: 7, ProviderName: "provider-a", DialerProxy: "dialer",
+		},
+	})
+	data, err := proxy.MarshalJSON()
+	require.NoError(t, err)
+
+	var decoded map[string]any
+	require.NoError(t, json.Unmarshal(data, &decoded))
+	assert.Equal(t, "Vless", decoded["type"])
+	assert.Equal(t, "id-1", decoded["id"])
+	assert.Equal(t, "example.com", decoded["addr"])
+	assert.Equal(t, "node-1", decoded["name"])
+	assert.Equal(t, true, decoded["alive"])
+	assert.Equal(t, true, decoded["udp"])
+	assert.Equal(t, false, decoded["uot"])
+	assert.Equal(t, true, decoded["xudp"])
+	assert.Equal(t, true, decoded["tfo"])
+	assert.Equal(t, true, decoded["mptcp"])
+	assert.Equal(t, true, decoded["smux"])
+	assert.Equal(t, "eth0", decoded["interface"])
+	assert.EqualValues(t, 7, decoded["routing-mark"])
+	assert.Equal(t, "provider-a", decoded["provider-name"])
+	assert.Equal(t, "dialer", decoded["dialer-proxy"])
+	assert.Equal(t, []any{}, decoded["history"], "empty history must still encode as []")
+	assert.Equal(t, map[string]any{}, decoded["extra"], "empty extra must still encode as {}")
+
+	// Empty accessors return non-nil empty values so JSON shape stays stable.
+	assert.NotNil(t, proxy.DelayHistory())
+	assert.NotNil(t, proxy.DelayHistoryForTestUrl("http://example.com"))
+	assert.Empty(t, proxy.DelayHistory())
+	assert.Empty(t, proxy.ExtraDelayHistories())
+}
+
+func TestProxyMarshalJSONIncludesDelayHistories(t *testing.T) {
+	proxy := NewProxy(&jsonTestAdapter{name: "node-2", udp: true})
+	proxy.history.Put(C.DelayHistory{Delay: 12})
+	state := proxy.extra.loadOrStore("http://example.com")
+	state.history.Put(C.DelayHistory{Delay: 34})
+
+	data, err := proxy.MarshalJSON()
+	require.NoError(t, err)
+	var decoded struct {
+		History []C.DelayHistory        `json:"history"`
+		Extra   map[string]C.ProxyState `json:"extra"`
+		Name    string                  `json:"name"`
+	}
+	require.NoError(t, json.Unmarshal(data, &decoded))
+	require.Len(t, decoded.History, 1)
+	assert.EqualValues(t, 12, decoded.History[0].Delay)
+	require.Contains(t, decoded.Extra, "http://example.com")
+	require.Len(t, decoded.Extra["http://example.com"].History, 1)
+	assert.EqualValues(t, 34, decoded.Extra["http://example.com"].History[0].Delay)
+	assert.Equal(t, "node-2", decoded.Name)
+	assert.Equal(t, 1, len(decoded.History))
+}
+
 func TestURLTestSubMillisecondDelayIsNotAFailure(t *testing.T) {
 	const iterations = 20
 	for i := 0; i < iterations; i++ {

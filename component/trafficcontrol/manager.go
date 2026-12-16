@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"path/filepath"
 	"reflect"
+	goruntime "runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -91,6 +92,12 @@ type policyState struct {
 	// dirtySeq is bumped on every persisted-field mutation; Store.Save only
 	// encodes/saves entries whose dirtySeq is non-zero. Guarded by mu.
 	dirtySeq uint64
+	// The current quota bucket is cached outside the persisted map while the
+	// policy mutex is held; flushPolicyBucketCache writes it back before prune,
+	// reconfiguration, or persistence.
+	cachedBucketValid bool
+	cachedBucketStart int64
+	cachedBucket      Counters
 }
 
 type runtimePolicy struct {
@@ -112,7 +119,52 @@ type runtimeState struct {
 	config     *Config
 	policies   []*runtimePolicy
 	generation uint64
-	recordGate sync.RWMutex
+	// Records are tracked in cache-line padded shards instead of one shared
+	// RWMutex reader counter, so concurrent sessions on different cores do not
+	// bounce the same cache line on every packet. retireRecords closes
+	// admission and waits for in-flight records before a configure/close swap.
+	recordSlots [recordGateShards]recordGateSlot
+	retired     atomic.Bool
+}
+
+const recordGateShards = 16
+
+type recordGateSlot struct {
+	active atomic.Int64
+	_      [56]byte
+}
+
+func (r *runtimeState) recordSlot(shard uint32) *recordGateSlot {
+	return &r.recordSlots[shard&(recordGateShards-1)]
+}
+
+func (r *runtimeState) enterRecord(shard uint32) bool {
+	slot := r.recordSlot(shard)
+	slot.active.Add(1)
+	if r.retired.Load() {
+		slot.active.Add(-1)
+		return false
+	}
+	return true
+}
+
+func (r *runtimeState) leaveRecord(shard uint32) {
+	r.recordSlot(shard).active.Add(-1)
+}
+
+// retireRecords stops new records from entering and waits until in-flight
+// records finish. Callers that abort after retiring must call resumeRecords.
+func (r *runtimeState) retireRecords() {
+	r.retired.Store(true)
+	for i := range r.recordSlots {
+		for r.recordSlots[i].active.Load() != 0 {
+			goruntime.Gosched()
+		}
+	}
+}
+
+func (r *runtimeState) resumeRecords() {
+	r.retired.Store(false)
 }
 
 type reportSeries struct {
@@ -125,6 +177,10 @@ type reportSeries struct {
 	Rolled  map[int64]bool
 	// dirtySeq is bumped on every persisted-field mutation; guarded by mu.
 	dirtySeq uint64
+	// detached is set under mu when the series is removed from Manager.reports.
+	// Bindings cache series pointers; a detached series is never written again
+	// and the record path resolves (or recreates) the live series instead.
+	detached bool
 }
 
 type Manager struct {
@@ -144,6 +200,11 @@ type Manager struct {
 	flushDone      chan struct{}
 	now            func() time.Time
 	portal         atomic.Pointer[portalService]
+	// Cached store metrics let Status/portal stay lock-free while a checkpoint
+	// or compaction owns m.mu/store.mu.
+	storeBytes        atomic.Int64
+	storeUncompressed atomic.Int64
+	nextSessionShard  atomic.Uint32
 }
 
 func NewManager() *Manager {
@@ -372,8 +433,8 @@ func (m *Manager) configure(config *Config) error {
 	}
 
 	// Persist pending traffic before swapping. This does the disk I/O without
-	// holding oldRuntime.recordGate, so active sessions are not stalled behind
-	// the full store save; recordGate is only taken for the pointer swap below.
+	// retiring the record gate, so active sessions are not stalled behind
+	// the full store save; the gate is only closed for the pointer swap below.
 	m.mu.Lock()
 	flushErr := m.flushLocked()
 	m.mu.Unlock()
@@ -385,7 +446,7 @@ func (m *Manager) configure(config *Config) error {
 		return flushErr
 	}
 
-	oldRuntime.recordGate.Lock()
+	oldRuntime.retireRecords()
 	m.mu.Lock()
 	if stage.reuseStore && stage.config != nil {
 		// Series created by Record after prepareConfiguration cloned the map
@@ -401,6 +462,7 @@ func (m *Manager) configure(config *Config) error {
 	oldStore := m.store
 	oldPortal := m.portal.Load()
 	m.store = stage.store
+	m.syncStoreMetricsLocked()
 	m.states = stage.states
 	m.reportsMu.Lock()
 	m.reports = stage.reports
@@ -432,7 +494,6 @@ func (m *Manager) configure(config *Config) error {
 	}
 	m.dirty.Store(stage.config != nil)
 	m.mu.Unlock()
-	oldRuntime.recordGate.Unlock()
 
 	if !stage.reusePortal {
 		m.activatePortal(stage.portal)
@@ -469,6 +530,7 @@ func newRuntimePolicy(spec Policy, state *policyState) *runtimePolicy {
 		if state.Buckets == nil {
 			state.Buckets = make(map[int64]Counters)
 		}
+		flushPolicyBucketCache(state)
 		state.rolling = sumBuckets(state.Buckets)
 		state.mu.Unlock()
 	}
@@ -505,11 +567,44 @@ func (m *Manager) Config() (*Config, uint64) {
 	return m.runtime.Load().config.Clone(), m.revision.Load()
 }
 
+const (
+	limiterUploadBit = uint8(1 << iota)
+	limiterDownloadBit
+)
+
 type sessionBinding struct {
 	runtime    *runtimeState
 	policies   []*runtimePolicy
 	dimensions []string
 	reportKeys []string
+	// reportSeriesCache caches the live *reportSeries for each report key so
+	// Session.Record avoids the global reportsMu map lookup. Entries are
+	// atomically resolved/replaced and validated against series.detached.
+	reportSeriesCache []atomic.Pointer[reportSeries]
+	// limiterMask records which directions can ever have a non-nil limiter
+	// (normal or over-quota) for these policies; hasQuota records whether any
+	// policy can enter the over-quota state.
+	limiterMask uint8
+	hasQuota    bool
+	flagsReady  bool
+}
+
+func (binding *sessionBinding) initFlags() {
+	binding.flagsReady = true
+	for _, policy := range binding.policies {
+		if policy.upload != nil || policy.overageUpload != nil {
+			binding.limiterMask |= limiterUploadBit
+		}
+		if policy.download != nil || policy.overageDownload != nil {
+			binding.limiterMask |= limiterDownloadBit
+		}
+		if policy.bucketWidthSecs > 0 {
+			binding.hasQuota = true
+		}
+	}
+	if len(binding.reportKeys) > 0 {
+		binding.reportSeriesCache = make([]atomic.Pointer[reportSeries], len(binding.reportKeys))
+	}
 }
 
 type Session struct {
@@ -518,6 +613,8 @@ type Session struct {
 	binding atomic.Pointer[sessionBinding]
 	bindMu  sync.Mutex
 	closed  atomic.Bool
+	// gateShard spreads per-record admission counting across cache lines.
+	gateShard uint32
 	// countedReportKeys holds the report keys already recounted as a connection
 	// for this session, guarded by bindMu. A config reload rebinds every live
 	// session to a fresh runtime; only keys not seen before are new connections.
@@ -576,6 +673,7 @@ func (m *Manager) bindSession(runtime *runtimeState, flow Flow) *sessionBinding 
 		if runtime.config.Reports.Enabled {
 			binding.reportKeys = first.singletonKeys
 		}
+		binding.initFlags()
 		return binding
 	}
 	binding.policies = matched
@@ -587,6 +685,7 @@ func (m *Manager) bindSession(runtime *runtimeState, flow Flow) *sessionBinding 
 	if runtime.config.Reports.Enabled {
 		binding.reportKeys = reportKeys(binding.dimensions)
 	}
+	binding.initFlags()
 	return binding
 }
 
@@ -605,7 +704,11 @@ func (m *Manager) Open(flow Flow) *Session {
 	if len(binding.policies) == 0 {
 		return nil
 	}
-	session := &Session{manager: m, flow: cloneFlow(flow)}
+	session := &Session{
+		manager:   m,
+		flow:      cloneFlow(flow),
+		gateShard: m.nextSessionShard.Add(1),
+	}
 	session.binding.Store(binding)
 	session.noteCountedReportKeys(binding.reportKeys)
 	m.recordReportConnections(binding.reportKeys, 1)
@@ -707,6 +810,10 @@ func (s *Session) Wait(ctx context.Context, direction Direction, bytes int) erro
 	if binding == nil {
 		return nil
 	}
+	if binding.flagsReady && (direction == Upload && binding.limiterMask&limiterUploadBit == 0 ||
+		direction != Upload && binding.limiterMask&limiterDownloadBit == 0) {
+		return nil
+	}
 	now := s.manager.now()
 	for _, policy := range binding.policies {
 		if policy.state.OverQuota.Load() {
@@ -758,7 +865,24 @@ func (s *Session) AllowPacket(direction Direction, bytes int) bool {
 	if binding == nil {
 		return true
 	}
+	if binding.flagsReady && binding.limiterMask == 0 && !binding.hasQuota {
+		return true
+	}
 	now := s.manager.now()
+	// A single-policy binding has no rollback to perform, so AllowN matches
+	// the ReserveN+DelayFrom check without allocating a *rate.Reservation per
+	// datagram. Stacked policies keep the reservation rollback path below.
+	if len(binding.policies) == 1 {
+		policy := binding.policies[0]
+		if policy.state.OverQuota.Load() {
+			policy.refreshQuota(now)
+		}
+		limiter := policy.limiter(direction)
+		if limiter == nil {
+			return true
+		}
+		return limiter.AllowN(now, bytes)
+	}
 	var reservationStorage [8]*rate.Reservation
 	reservations := reservationStorage[:0]
 	cancel := func() {
@@ -794,9 +918,13 @@ func (s *Session) Record(direction Direction, bytes int64) {
 		if binding == nil || binding.runtime == nil {
 			return
 		}
-		binding.runtime.recordGate.RLock()
-		if s.closed.Load() || s.manager.runtime.Load() != binding.runtime {
-			binding.runtime.recordGate.RUnlock()
+		rt := binding.runtime
+		if !rt.enterRecord(s.gateShard) {
+			goruntime.Gosched()
+			continue
+		}
+		if s.closed.Load() || s.manager.runtime.Load() != rt {
+			rt.leaveRecord(s.gateShard)
 			continue
 		}
 		now := s.manager.now()
@@ -807,18 +935,18 @@ func (s *Session) Record(direction Direction, bytes int64) {
 			}
 		}
 		if len(binding.reportKeys) > 0 {
-			s.manager.recordReports(binding.reportKeys, direction, bytes, now)
+			s.manager.recordReportsBinding(binding, direction, bytes, now)
 		}
 		if !s.manager.dirty.Load() {
 			s.manager.dirty.Store(true)
 		}
 		if crossed {
 			if len(binding.reportKeys) > 0 {
-				s.manager.recordReportExceeded(binding.reportKeys, now)
+				s.manager.recordReportExceededBinding(binding, now)
 			}
 			s.manager.requestFlush()
 		}
-		binding.runtime.recordGate.RUnlock()
+		rt.leaveRecord(s.gateShard)
 		return
 	}
 }
@@ -863,14 +991,21 @@ func (p *runtimePolicy) record(direction Direction, bytes int64, now time.Time) 
 			p.pruneBucketsLocked(state, cutoff)
 			state.bucketStart = start
 		}
-		bucket, exists := state.Buckets[start]
-		if !exists {
-			if expireAt := start + p.bucketWidthSecs; expireAt < state.nextCutoff {
-				state.nextCutoff = expireAt
+		bucket := Counters{}
+		if state.cachedBucketValid && state.cachedBucketStart == start {
+			bucket = state.cachedBucket
+		} else {
+			bucket = state.Buckets[start]
+			if _, exists := state.Buckets[start]; !exists {
+				if expireAt := start + p.bucketWidthSecs; expireAt < state.nextCutoff {
+					state.nextCutoff = expireAt
+				}
 			}
 		}
 		bucket.add(direction, bytes)
-		state.Buckets[start] = bucket
+		state.cachedBucket = bucket
+		state.cachedBucketStart = start
+		state.cachedBucketValid = true
 		state.rolling.add(direction, bytes)
 		rolling = state.rolling
 	}
@@ -883,6 +1018,7 @@ func (p *runtimePolicy) record(direction Direction, bytes int64, now time.Time) 
 }
 
 func (p *runtimePolicy) pruneBucketsLocked(state *policyState, cutoff int64) bool {
+	flushPolicyBucketCache(state)
 	width := p.bucketWidthSecs
 	next := int64(math.MaxInt64)
 	changed := false
@@ -920,6 +1056,22 @@ func quotaExceeded(quota QuotaConfig, counters Counters) bool {
 		quota.DownloadBytes > 0 && counters.DownloadBytes >= quota.DownloadBytes
 }
 
+func flushPolicyBucketCache(state *policyState) {
+	if !state.cachedBucketValid {
+		return
+	}
+	if state.Buckets == nil {
+		state.Buckets = make(map[int64]Counters)
+	}
+	state.Buckets[state.cachedBucketStart] = state.cachedBucket
+	// The cached bucket has been committed to the map. Keeping the cache
+	// valid would let a later pruneFlush write the same bucket back after it
+	// was deleted and subtract its bytes from rolling a second time.
+	state.cachedBucketValid = false
+	state.cachedBucketStart = 0
+	state.cachedBucket = Counters{}
+}
+
 func sumBuckets(buckets map[int64]Counters) Counters {
 	var result Counters
 	for _, counter := range buckets {
@@ -929,15 +1081,26 @@ func sumBuckets(buckets map[int64]Counters) Counters {
 	return result
 }
 
+func (m *Manager) syncStoreMetricsLocked() {
+	if m.store == nil {
+		m.storeBytes.Store(0)
+		m.storeUncompressed.Store(0)
+		return
+	}
+	m.storeBytes.Store(m.store.Size())
+	m.storeUncompressed.Store(m.store.UncompressedBytes())
+}
+
 func (m *Manager) Status() Status {
 	runtime := m.runtime.Load()
-	status := Status{Enabled: runtime.config != nil, Revision: m.revision.Load(), LastCheckpoint: m.lastCheckpoint.Load(), Policies: []PolicyStatus{}}
-	m.mu.Lock()
-	if m.store != nil {
-		status.StoreBytes = m.store.Size()
-		status.UncompressedBytes = m.store.UncompressedBytes()
+	status := Status{
+		Enabled:           runtime.config != nil,
+		Revision:          m.revision.Load(),
+		LastCheckpoint:    m.lastCheckpoint.Load(),
+		StoreBytes:        m.storeBytes.Load(),
+		UncompressedBytes: m.storeUncompressed.Load(),
+		Policies:          []PolicyStatus{},
 	}
-	m.mu.Unlock()
 	for _, runtimePolicy := range runtime.policies {
 		runtimePolicy.refreshQuota(m.now())
 		state := runtimePolicy.state
@@ -964,6 +1127,9 @@ func (m *Manager) Reset(policyID string) error {
 		state.Generation++
 		state.Counters = Counters{}
 		state.Buckets = make(map[int64]Counters)
+		state.cachedBucketValid = false
+		state.cachedBucketStart = 0
+		state.cachedBucket = Counters{}
 		state.rolling = Counters{}
 		state.bucketStart = 0
 		state.nextCutoff = 0
@@ -1077,11 +1243,13 @@ func (m *Manager) flushLocked() error {
 		m.dirty.Store(true)
 		return err
 	}
+	m.syncStoreMetricsLocked()
 	m.lastCheckpoint.Store(now.Unix())
 	return nil
 }
 
 func (m *Manager) trimReportsToStoreLimitLocked(checkpoint int64) error {
+	defer m.syncStoreMetricsLocked()
 	for {
 		if !m.dropOldestReportSeries() {
 			return ErrStoreLimit
@@ -1101,32 +1269,83 @@ func (m *Manager) trimReportsToStoreLimitLocked(checkpoint int64) error {
 	}
 }
 
+type reportSeriesCandidate struct {
+	key     string
+	updated int64
+	seq     uint64
+}
+
+// reportSeriesCandidatesLocked snapshots every series' Updated/dirtySeq under
+// its own mutex. Callers hold reportsMu for writing while they scan and evict.
+func (m *Manager) reportSeriesCandidatesLocked() []reportSeriesCandidate {
+	candidates := make([]reportSeriesCandidate, 0, len(m.reports))
+	for key, series := range m.reports {
+		series.mu.Lock()
+		updated, seq := series.Updated, series.dirtySeq
+		series.mu.Unlock()
+		candidates = append(candidates, reportSeriesCandidate{key: key, updated: updated, seq: seq})
+	}
+	sort.Slice(candidates, func(i, j int) bool {
+		if candidates[i].updated != candidates[j].updated {
+			return candidates[i].updated < candidates[j].updated
+		}
+		return candidates[i].key < candidates[j].key
+	})
+	return candidates
+}
+
+// detachScannedReportSeriesLocked removes candidate only if no cached write
+// changed its dirtySeq since the scan. Cached report writes take only
+// series.mu, so without this recheck a write racing an eviction/drop scan could
+// be applied to a series that is then detached and deleted as "oldest".
+// The caller must hold reportsMu for writing.
+func (m *Manager) detachScannedReportSeriesLocked(candidate reportSeriesCandidate) bool {
+	series := m.reports[candidate.key]
+	if series == nil {
+		return false
+	}
+	series.mu.Lock()
+	if series.dirtySeq != candidate.seq {
+		series.mu.Unlock()
+		return false
+	}
+	series.detached = true
+	series.mu.Unlock()
+	delete(m.reports, candidate.key)
+	return true
+}
+
 func (m *Manager) dropOldestReportSeries() bool {
 	m.reportsMu.Lock()
 	defer m.reportsMu.Unlock()
 	if len(m.reports) == 0 {
 		return false
 	}
-	type candidate struct {
-		key     string
-		updated int64
-	}
-	candidates := make([]candidate, 0, len(m.reports))
-	for key, series := range m.reports {
-		series.mu.Lock()
-		updated := series.Updated
-		series.mu.Unlock()
-		candidates = append(candidates, candidate{key: key, updated: updated})
-	}
-	sort.Slice(candidates, func(i, j int) bool { return candidates[i].updated < candidates[j].updated })
-	count := (len(candidates) + 9) / 10
+	count := (len(m.reports) + 9) / 10
 	if count < 1 {
 		count = 1
 	}
-	for _, item := range candidates[:count] {
-		delete(m.reports, item.key)
+	removed := 0
+	for removed < count {
+		candidates := m.reportSeriesCandidatesLocked()
+		if len(candidates) == 0 {
+			break
+		}
+		progress := false
+		for _, candidate := range candidates {
+			if removed >= count {
+				break
+			}
+			if m.detachScannedReportSeriesLocked(candidate) {
+				removed++
+				progress = true
+			}
+		}
+		if !progress {
+			break
+		}
 	}
-	return true
+	return removed > 0
 }
 
 func (m *Manager) cleanupOrphansLocked(retention time.Duration, now int64, keep map[string]struct{}) {
@@ -1155,11 +1374,11 @@ func (m *Manager) Close() error {
 		return err
 	}
 	oldRuntime := m.runtime.Load()
-	oldRuntime.recordGate.Lock()
+	oldRuntime.retireRecords()
 	m.mu.Lock()
 	if err := m.flushLocked(); err != nil {
 		m.mu.Unlock()
-		oldRuntime.recordGate.Unlock()
+		oldRuntime.resumeRecords()
 		return err
 	}
 	var closeErr error
@@ -1167,13 +1386,13 @@ func (m *Manager) Close() error {
 		closeErr = m.store.Close()
 		m.store = nil
 	}
+	m.syncStoreMetricsLocked()
 	m.runtime.Store(&runtimeState{})
 	m.states = make(map[string]*policyState)
 	m.reportsMu.Lock()
 	m.reports = make(map[string]*reportSeries)
 	m.reportsMu.Unlock()
 	m.mu.Unlock()
-	oldRuntime.recordGate.Unlock()
 	return closeErr
 }
 
@@ -1238,27 +1457,24 @@ func (m *Manager) reportSeries(key string) *reportSeries {
 // stream of stale auto-generated dimension keys cannot permanently exhaust the
 // series budget and silently stop recording active policies.
 func (m *Manager) evictOldestReportSeriesLocked() bool {
-	if len(m.reports) == 0 {
-		return false
-	}
-	var oldestKey string
-	oldestUpdated := int64(math.MaxInt64)
-	found := false
-	for key, series := range m.reports {
-		series.mu.Lock()
-		updated := series.Updated
-		series.mu.Unlock()
-		if !found || updated < oldestUpdated || (updated == oldestUpdated && key < oldestKey) {
-			oldestKey = key
-			oldestUpdated = updated
-			found = true
+	for {
+		if len(m.reports) == 0 {
+			return false
 		}
+		candidates := m.reportSeriesCandidatesLocked()
+		if len(candidates) == 0 {
+			return false
+		}
+		for _, candidate := range candidates {
+			if m.detachScannedReportSeriesLocked(candidate) {
+				return true
+			}
+		}
+		// Every candidate was updated between the scan and detach (cached
+		// report writes do not hold reportsMu). Rescan instead of evicting a
+		// series that may have just received traffic.
+		goruntime.Gosched()
 	}
-	if !found {
-		return false
-	}
-	delete(m.reports, oldestKey)
-	return true
 }
 
 // updateReportHourly applies one hourly increment for every key while holding
@@ -1307,14 +1523,14 @@ func (m *Manager) updateReportHourly(keys []string, hour, updated int64, apply f
 	m.reportsMu.Unlock()
 }
 
-func (m *Manager) recordReports(keys []string, direction Direction, bytes int64, now time.Time) {
-	runtime := m.runtime.Load()
-	if runtime.config == nil || !runtime.config.Reports.Enabled {
+func (m *Manager) recordReportsBinding(binding *sessionBinding, direction Direction, bytes int64, now time.Time) {
+	cfg := binding.runtime.config
+	if cfg == nil || !cfg.Reports.Enabled {
 		return
 	}
 	hour := now.Unix() / 3600 * 3600
 	updated := now.Unix()
-	m.updateReportHourly(keys, hour, updated, func(counters *Counters) {
+	m.updateReportHourlyCached(binding, hour, updated, func(counters *Counters) {
 		counters.add(direction, bytes)
 	})
 }
@@ -1331,15 +1547,56 @@ func (m *Manager) recordReportConnections(keys []string, count int64) {
 	})
 }
 
-func (m *Manager) recordReportExceeded(keys []string, now time.Time) {
-	runtime := m.runtime.Load()
-	if runtime.config == nil || !runtime.config.Reports.Enabled {
+func (m *Manager) recordReportExceededBinding(binding *sessionBinding, now time.Time) {
+	cfg := binding.runtime.config
+	if cfg == nil || !cfg.Reports.Enabled {
 		return
 	}
 	hour := now.Unix() / 3600 * 3600
-	m.updateReportHourly(keys, hour, now.Unix(), func(counters *Counters) {
+	m.updateReportHourlyCached(binding, hour, now.Unix(), func(counters *Counters) {
 		counters.ExceededEvents++
 	})
+}
+
+// updateReportHourlyCached applies an hourly increment through the binding's
+// cached series pointer, falling back to the reports map only when the cached
+// series was detached (evicted/pruned) or has not been resolved yet.
+func (m *Manager) updateReportHourlyCached(binding *sessionBinding, hour, updated int64, apply func(*Counters)) {
+	keys := binding.reportKeys
+	cache := binding.reportSeriesCache
+	for i, key := range keys {
+		var slot *atomic.Pointer[reportSeries]
+		if i < len(cache) {
+			slot = &cache[i]
+		}
+		for {
+			var series *reportSeries
+			if slot != nil {
+				series = slot.Load()
+			}
+			if series == nil {
+				series = m.reportSeries(key)
+				if slot != nil {
+					slot.Store(series)
+				}
+			}
+			series.mu.Lock()
+			if series.detached {
+				series.mu.Unlock()
+				if slot != nil {
+					slot.Store(nil)
+				}
+				continue
+			}
+			counters := series.Hourly[hour]
+			apply(&counters)
+			series.Hourly[hour] = counters
+			series.Updated = updated
+			series.dirtySeq++
+			series.mu.Unlock()
+			break
+		}
+	}
 }
 
 // configuredReportDimensions returns every report dimension string the active
@@ -1419,7 +1676,14 @@ func (m *Manager) pruneOrphanReportSeriesLocked(retention time.Duration, now int
 		if m.reports[candidate.key] != candidate.series {
 			continue
 		}
-		if seriesIsStale(candidate.series, cutoff) {
+		series := candidate.series
+		series.mu.Lock()
+		stale := series.Updated < cutoff
+		if stale {
+			series.detached = true
+		}
+		series.mu.Unlock()
+		if stale {
 			delete(m.reports, candidate.key)
 		}
 	}
@@ -1514,6 +1778,9 @@ func (m *Manager) rollupAndPruneLocked(now time.Time) error {
 		series := item.series
 		series.mu.Lock()
 		stillEmpty := len(series.Hourly) == 0 && len(series.Daily) == 0 && len(series.Monthly) == 0
+		if stillEmpty {
+			series.detached = true
+		}
 		series.mu.Unlock()
 		if stillEmpty {
 			delete(m.reports, item.key)

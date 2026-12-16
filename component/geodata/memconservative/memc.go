@@ -3,7 +3,6 @@ package memconservative
 import (
 	"errors"
 	"fmt"
-	"runtime"
 
 	"github.com/Miku0139oao/aster-core/component/geodata"
 	"github.com/Miku0139oao/aster-core/component/geodata/router"
@@ -14,8 +13,12 @@ type memConservativeLoader struct {
 	geositecache GeoSiteCache
 }
 
+// These loaders intentionally do not call runtime.GC() per list: cache hits
+// would still pay a full concurrent GC, and a config with many GEOSITE/GEOIP
+// rules triggered one GC per list during startup/reload. Batch-boundary GCs
+// (executor apply and geo database update) collect the decode temporaries once
+// after all lists are loaded.
 func (m *memConservativeLoader) LoadIPByPath(filename, country string) ([]*router.CIDR, error) {
-	defer runtime.GC()
 	geoip, err := m.geoipcache.Unmarshal(filename, country)
 	if err != nil {
 		return nil, fmt.Errorf("failed to decode geodata file: %s, base error: %s", filename, err.Error())
@@ -28,7 +31,6 @@ func (m *memConservativeLoader) LoadIPByBytes(geoipBytes []byte, country string)
 }
 
 func (m *memConservativeLoader) LoadSiteByPath(filename, list string) ([]*router.Domain, error) {
-	defer runtime.GC()
 	geosite, err := m.geositecache.Unmarshal(filename, list)
 	if err != nil {
 		return nil, fmt.Errorf("failed to decode geodata file: %s, base error: %s", filename, err.Error())

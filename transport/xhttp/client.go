@@ -1,7 +1,6 @@
 package xhttp
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -56,6 +55,12 @@ type PacketUpWriter struct {
 	flushErr             error
 }
 
+// maxRetainedPacketUpBuffer bounds how much backing storage a PacketUpWriter
+// keeps after a flush. A single large burst may grow the buffer up to
+// sc-max-each-post-bytes, but that growth must not stay pinned for the
+// lifetime of a long-lived connection.
+const maxRetainedPacketUpBuffer = 64 << 10
+
 func (c *PacketUpWriter) Write(b []byte) (int, error) {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
@@ -64,13 +69,20 @@ func (c *PacketUpWriter) Write(b []byte) (int, error) {
 		return 0, err
 	}
 
-	data := bytes.NewBuffer(b)
-	for data.Len() > 0 {
+	total := len(b)
+	for len(b) > 0 {
 		if c.timer == nil { // start a timer to flush the buffer
 			c.timer = time.AfterFunc(time.Duration(c.scMinPostsIntervalMs.Rand())*time.Millisecond, c.flush)
 		}
 
-		c.buf = append(c.buf, data.Next(c.scMaxEachPostBytes-len(c.buf))...) // let buffer fill up to scMaxEachPostBytes
+		remaining := c.scMaxEachPostBytes - len(c.buf)
+		if remaining > len(b) {
+			remaining = len(b)
+		}
+		if remaining > 0 {
+			c.buf = append(c.buf, b[:remaining]...) // let buffer fill up to scMaxEachPostBytes
+			b = b[remaining:]
+		}
 
 		if len(c.buf) >= c.scMaxEachPostBytes { // too much data in buffer, wait the flush complete
 			c.writeCond.Wait()
@@ -79,7 +91,7 @@ func (c *PacketUpWriter) Write(b []byte) (int, error) {
 			}
 		}
 	}
-	return len(b), nil
+	return total, nil
 }
 
 func (c *PacketUpWriter) flush() {
@@ -102,6 +114,9 @@ func (c *PacketUpWriter) flush() {
 	}
 	_, err := c.write(c.buf)
 	c.buf = c.buf[:0] // reset buffer
+	if cap(c.buf) > maxRetainedPacketUpBuffer {
+		c.buf = nil // release a burst-grown backing array instead of pinning it
+	}
 	if err != nil {
 		c.flushErr = err
 		return

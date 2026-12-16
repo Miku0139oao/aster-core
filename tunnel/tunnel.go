@@ -38,8 +38,14 @@ import (
 )
 
 const (
-	queueCapacity  = 64  // chan capacity tcpQueue and udpQueue
-	senderCapacity = 128 // chan capacity of PacketSender
+	queueCapacity = 64 // chan capacity tcpQueue and udpQueue
+	// senderCapacity is the per-flow PacketSender queue capacity. Every NAT
+	// entry pays this queue buffer for its whole lifetime even when idle
+	// (interface slots are 16 bytes on 64-bit), so 128 pinned about 2 KiB per
+	// flow (~17 MiB at the 8192-entry cap). 32 still buffers a first-packet
+	// burst while dial/ResolveUDP blocks Process without hoarding idle memory.
+	senderCapacity          = 32
+	senderCapacityLowMemory = 16 // under with_low_memory
 )
 
 var (
@@ -507,7 +513,8 @@ func preHandleMetadata(metadata *C.Metadata) error {
 }
 
 // preCheckMetadata performs the only failing part of preHandleMetadata without
-// cloning and mutating the complete per-packet metadata object.
+// cloning and mutating the complete per-packet metadata object. handleUDPConn
+// runs it only when creating a flow, never on already-loaded flows.
 func preCheckMetadata(metadata *C.Metadata) error {
 	if !needLookupIP(metadata) {
 		return nil
@@ -668,12 +675,6 @@ func handleUDPConn(packet C.PacketAdapter) {
 	}
 	fixMetadata(metadata) // fix some metadata not set via metadata.SetRemoteAddr or metadata.SetRemoteAddress
 
-	if err := preCheckMetadata(metadata); err != nil {
-		packet.Drop()
-		log.Debugln("[Metadata PreHandle] error: %s", err)
-		return
-	}
-
 	key := packet.Key()
 	if !key.IsValid() {
 		packet.Drop()
@@ -697,6 +698,17 @@ func handleUDPConn(packet C.PacketAdapter) {
 		return
 	}
 	if !loaded {
+		// Only flow creation needs this fake-IP mapping check. Established
+		// flows resolve packets through their stored NAT mapping, so doing the
+		// pool reverse lookup for every datagram serialized unrelated flows
+		// behind the fake-IP pool mutex (and a bbolt read when persistent).
+		if err := preCheckMetadata(metadata); err != nil {
+			sender.Close()
+			natTable.Delete(key)
+			packet.Drop()
+			log.Debugln("[Metadata PreHandle] error: %s", err)
+			return
+		}
 		dial := func() (C.PacketConn, C.WriteBackProxy, error) {
 			originMetadata := metadata  // save origin metadata
 			metadata = metadata.Clone() // don't modify PacketAdapter's metadata

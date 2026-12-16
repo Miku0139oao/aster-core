@@ -123,14 +123,12 @@ type requestHandler struct {
 }
 
 const (
-	maxXHTTPSessions           = 4096
-	maxXHTTPSessionIDBytes     = 256
-	maxXHTTPPostBytes          = 8 << 20
-	maxXHTTPBufferedPosts      = 256
-	maxXHTTPSessionQueuedBytes = 32 << 20
-	maxXHTTPGlobalQueuedBytes  = 128 << 20
-	maxXHTTPConcurrentUploads  = 256
-	xhttpOrphanIdle            = 2 * time.Minute
+	maxXHTTPSessions          = 4096
+	maxXHTTPSessionIDBytes    = 256
+	maxXHTTPPostBytes         = 8 << 20
+	maxXHTTPBufferedPosts     = 256
+	maxXHTTPConcurrentUploads = 256
+	xhttpOrphanIdle           = 2 * time.Minute
 )
 
 var errXHTTPSessionLimit = fmt.Errorf("xhttp: active session limit reached")

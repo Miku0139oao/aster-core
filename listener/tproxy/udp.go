@@ -10,8 +10,6 @@ import (
 	"github.com/Miku0139oao/aster-core/common/pool"
 	C "github.com/Miku0139oao/aster-core/constant"
 	"github.com/Miku0139oao/aster-core/transport/socks5"
-
-	"golang.org/x/exp/slices"
 )
 
 type UDPListener struct {
@@ -84,14 +82,11 @@ func NewUDP(addr string, tunnel C.Tunnel, additions ...inbound.Addition) (*UDPLi
 				continue
 			}
 
-			rAddr, err := getOrigDst(oob[:oobn])
+			rAddr, dscp, err := parseUDPOOB(oob[:oobn])
 			if err != nil {
 				pool.Put(buf)
 				continue
 			}
-
-			dscp, _ := getDSCP(oob[:oobn])
-			additions := append(slices.Clip(additions), inbound.WithDSCP(dscp)) // don't change outside additions
 
 			if rAddr.Addr().Is4() {
 				// try to unmap 4in6 address
@@ -100,24 +95,25 @@ func NewUDP(addr string, tunnel C.Tunnel, additions ...inbound.Addition) (*UDPLi
 			// The packet and its buffer outlive this loop while queued in the
 			// tunnel; release the full read slab for small datagrams first.
 			buf = PK.RightSizeBuf(buf, n)
-			handlePacketConn(l, tunnel, buf[:n], lAddr, rAddr, additions...)
+			handlePacketConn(l, tunnel, buf[:n], lAddr, rAddr, dscp, additions...)
 		}
 	}()
 
 	return rl, nil
 }
 
-func handlePacketConn(pc net.PacketConn, tunnel C.Tunnel, buf []byte, lAddr, rAddr netip.AddrPort, additions ...inbound.Addition) {
+func handlePacketConn(pc net.PacketConn, tunnel C.Tunnel, buf []byte, lAddr, rAddr netip.AddrPort, dscp uint8, additions ...inbound.Addition) {
 	target := socks5.AddrFromStdAddrPort(rAddr)
 	pkt := &packet{
 		pc:        pc,
-		lAddr:     lAddr,
-		lAddrStd:  *net.UDPAddrFromAddrPort(lAddr),
 		buf:       buf,
 		tunnel:    tunnel,
 		additions: additions,
+		dscp:      dscp,
 	}
+	pkt.setLocalAddr(lAddr)
 	packet, metadata := inbound.NewPacket(target, pkt, C.TPROXY, additions...)
+	metadata.DSCP = dscp
 	pkt.natKey = C.NewUDPNatKeyForPacket(pkt, metadata)
 	tunnel.HandleUDPPacket(packet, metadata)
 }

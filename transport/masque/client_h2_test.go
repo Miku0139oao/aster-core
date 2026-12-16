@@ -74,6 +74,49 @@ func TestH2ReceiveDatagramDrainsUnknownCapsules(t *testing.T) {
 	})
 }
 
+func TestH2SendDatagramFramingAndReusesBuffer(t *testing.T) {
+	pr, pw := io.Pipe()
+	s := &h2DatagramStream{
+		requestBody:  pw,
+		responseBody: io.NopCloser(bytes.NewReader(nil)),
+	}
+
+	gotCh := make(chan []byte, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		got, err := io.ReadAll(pr)
+		if err != nil {
+			errCh <- err
+			return
+		}
+		gotCh <- got
+	}()
+
+	first := []byte("packet-one")
+	second := []byte("packet-two-longer")
+	if err := s.SendDatagram(first); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SendDatagram(second); err != nil {
+		t.Fatal(err)
+	}
+	if err := pw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	var got []byte
+	select {
+	case err := <-errCh:
+		t.Fatal(err)
+	case got = <-gotCh:
+	}
+	want := appendCapsule(nil, h2DatagramCapsuleType, uint64(len(first)), first)
+	want = appendCapsule(want, h2DatagramCapsuleType, uint64(len(second)), second)
+	if !bytes.Equal(got, want) {
+		t.Fatalf("sent capsules = %x, want %x", got, want)
+	}
+}
+
 func TestH2ReceiveDatagramValidCapsule(t *testing.T) {
 	big := bytes.Repeat([]byte{0xab}, maxDatagramCapsulePayload)
 	tests := []struct {

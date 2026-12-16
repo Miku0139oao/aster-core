@@ -115,19 +115,37 @@ jobs:
       - name: Targeted race tests
         run: >-
           go test -race -count=1
-          ./dns
+          ./adapter
+          ./adapter/inbound
+          ./adapter/outbound
           ./common/net
+          ./common/observable
+          ./component/aster
+          ./component/fakeip
           ./component/kerneldirect
           ./component/nat
-          ./component/aster
+          ./component/profile/cachefile
+          ./component/resource
+          ./component/trafficcontrol
+          ./dns
+          ./hub/executor
           ./hub/route
           ./listener
           ./listener/anytls
           ./listener/shadowsocks
+          ./listener/sing_tun
           ./listener/sing_vless
           ./listener/sing_vmess
-          ./listener/trojan
+          ./listener/socks
           ./listener/tproxy
+          ./listener/trojan
+          ./log
+          ./rules/provider
+          ./transport/anytls/session
+          ./transport/masque
+          ./transport/openvpn
           ./transport/snell
           ./transport/vless
+          ./transport/xhttp
+          ./tunnel
           ./tunnel/statistic

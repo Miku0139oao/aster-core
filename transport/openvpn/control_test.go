@@ -512,6 +512,46 @@ func TestClientControlWatcherIgnoresInvalidPackets(t *testing.T) {
 	}
 }
 
+func TestDatagramPacketIOReadsIndependentBuffers(t *testing.T) {
+	local, remote := net.Pipe()
+	defer local.Close()
+	defer remote.Close()
+	packetIO := NewDatagramPacketIO(local)
+
+	writeCh := make(chan error, 1)
+	write := func(p []byte) {
+		go func() {
+			_, err := remote.Write(p)
+			writeCh <- err
+		}()
+	}
+	firstRaw := []byte("first-packet")
+	write(firstRaw)
+	first, err := packetIO.ReadPacket(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := <-writeCh; err != nil {
+		t.Fatal(err)
+	}
+
+	secondRaw := []byte("second-packet")
+	write(secondRaw)
+	second, err := packetIO.ReadPacket(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := <-writeCh; err != nil {
+		t.Fatal(err)
+	}
+	if string(first) != string(firstRaw) {
+		t.Fatalf("first read buffer was overwritten by a later read: %q", first)
+	}
+	if string(second) != string(secondRaw) {
+		t.Fatalf("unexpected second packet: %q", second)
+	}
+}
+
 func TestTCPPacketIOFraming(t *testing.T) {
 	client, server := net.Pipe()
 	defer client.Close()

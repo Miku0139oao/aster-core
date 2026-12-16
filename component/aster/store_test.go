@@ -116,6 +116,58 @@ func TestStoreRejectsExhaustedGeneration(t *testing.T) {
 	require.Error(t, validateStore(store))
 }
 
+func TestTrafficCheckpointCadenceAndTrustedCommit(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "aster-state.json")
+	store := validTestStore(t, "traffic")
+	require.NoError(t, saveStore(path, store))
+	require.EqualValues(t, 1, store.Generation)
+
+	manager := &Manager{}
+	store.Listeners["vless-in"].Users[0].UploadBytes = 42
+	require.NoError(t, manager.saveTrafficStoreLocked(path, store))
+	primary, err := readValidatedStore(path)
+	require.NoError(t, err)
+	require.EqualValues(t, 2, primary.Generation)
+	require.EqualValues(t, 42, primary.Listeners["vless-in"].Users[0].UploadBytes)
+	backup, err := readValidatedStore(path + ".bak")
+	require.NoError(t, err)
+	require.EqualValues(t, 2, backup.Generation)
+	require.EqualValues(t, 42, backup.Listeners["vless-in"].Users[0].UploadBytes)
+
+	// The following routine checkpoints update the primary only.
+	for i := 0; i < 11; i++ {
+		store.Listeners["vless-in"].Users[0].UploadBytes++
+		require.NoError(t, manager.saveTrafficStoreLocked(path, store))
+	}
+	require.EqualValues(t, 13, store.Generation)
+	primary, err = readValidatedStore(path)
+	require.NoError(t, err)
+	require.EqualValues(t, 13, primary.Generation)
+	backup, err = readValidatedStore(path + ".bak")
+	require.NoError(t, err)
+	require.EqualValues(t, 2, backup.Generation, "backup should lag between cadence refreshes")
+
+	store.Listeners["vless-in"].Users[0].UploadBytes++
+	require.NoError(t, manager.saveTrafficStoreLocked(path, store))
+	backup, err = readValidatedStore(path + ".bak")
+	require.NoError(t, err)
+	require.EqualValues(t, 14, backup.Generation)
+	require.EqualValues(t, store.Listeners["vless-in"].Users[0].UploadBytes, backup.Listeners["vless-in"].Users[0].UploadBytes)
+
+	// A trusted structural commit relies on the held lock and in-memory state,
+	// so it does not re-read a damaged primary before replacing both copies.
+	require.NoError(t, os.WriteFile(path, []byte(`{"version":1,"listeners":{"broken":null}}`), 0o600))
+	store.Listeners["vless-in"].Users[0].Name = "trusted"
+	require.NoError(t, saveStoreTrustedLocked(path, store))
+	primary, err = readValidatedStore(path)
+	require.NoError(t, err)
+	require.EqualValues(t, 15, primary.Generation)
+	require.Equal(t, "trusted", primary.Listeners["vless-in"].Users[0].Name)
+	backup, err = readValidatedStore(path + ".bak")
+	require.NoError(t, err)
+	require.EqualValues(t, 15, backup.Generation)
+}
+
 func TestCloneStoreForListenerOnlyDeepCopiesTarget(t *testing.T) {
 	store := validTestStore(t, "target")
 	store.Listeners["other"] = &ListenerState{

@@ -149,6 +149,8 @@ type h2IpConn struct {
 	closeErr  error
 }
 
+// ReadPacket returns the next IP packet. The returned slice is valid until
+// the next ReadPacket call on the same connection.
 func (c *h2IpConn) ReadPacket() (b []byte, err error) {
 start:
 	data, err := c.str.ReceiveDatagram(context.Background())
@@ -278,13 +280,27 @@ type h2DatagramStream struct {
 
 	readMu  sync.Mutex
 	writeMu sync.Mutex
+
+	// reader, recvBuf, and sendBuf are reused across datagrams to avoid
+	// per-packet allocations. recvBuf/sendBuf are guarded by readMu/writeMu.
+	reader  quicvarint.Reader
+	recvBuf []byte
+	sendBuf []byte
 }
 
+// ReceiveDatagram reads the next DATAGRAM capsule. The returned slice is
+// backed by the stream's reusable receive buffer and is valid only until the
+// next call to ReceiveDatagram or Close; callers must copy it if they need to
+// retain it. Varint reads and reads under readMu stay in lockstep with the
+// reused reader.
 func (s *h2DatagramStream) ReceiveDatagram(_ context.Context) ([]byte, error) {
 	s.readMu.Lock()
 	defer s.readMu.Unlock()
 
-	reader := quicvarint.NewReader(s.responseBody)
+	if s.reader == nil {
+		s.reader = quicvarint.NewReader(s.responseBody)
+	}
+	reader := s.reader
 	for {
 		capsuleType, err := quicvarint.Read(reader)
 		if err != nil {
@@ -303,24 +319,38 @@ func (s *h2DatagramStream) ReceiveDatagram(_ context.Context) ([]byte, error) {
 		if payloadLen > maxDatagramCapsulePayload {
 			return nil, fmt.Errorf("connect-ip: datagram capsule payload too large: %d", payloadLen)
 		}
-		payload := make([]byte, payloadLen)
-		_, err = io.ReadFull(reader, payload)
+		n := int(payloadLen)
+		if cap(s.recvBuf) < n {
+			s.recvBuf = make([]byte, n)
+		} else {
+			s.recvBuf = s.recvBuf[:n]
+		}
+		_, err = io.ReadFull(reader, s.recvBuf)
 		if err != nil {
 			return nil, err
 		}
-		return payload, nil
+		return s.recvBuf, nil
 	}
 }
 
+// SendDatagram writes one DATAGRAM capsule. The frame is built in a reusable
+// buffer under writeMu; io.PipeWriter.Write consumes the frame before
+// returning, so the buffer can be reused by the next call.
 func (s *h2DatagramStream) SendDatagram(data []byte) error {
-	frame := make([]byte, 0, quicvarint.Len(h2DatagramCapsuleType)+quicvarint.Len(uint64(len(data)))+len(data))
-	frame = quicvarint.Append(frame, h2DatagramCapsuleType)
-	frame = quicvarint.Append(frame, uint64(len(data)))
-	frame = append(frame, data...)
-
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	_, err := s.requestBody.Write(frame)
+
+	frameLen := quicvarint.Len(h2DatagramCapsuleType) + quicvarint.Len(uint64(len(data))) + len(data)
+	if cap(s.sendBuf) < frameLen {
+		s.sendBuf = make([]byte, 0, frameLen)
+	} else {
+		s.sendBuf = s.sendBuf[:0]
+	}
+	s.sendBuf = quicvarint.Append(s.sendBuf, h2DatagramCapsuleType)
+	s.sendBuf = quicvarint.Append(s.sendBuf, uint64(len(data)))
+	s.sendBuf = append(s.sendBuf, data...)
+
+	_, err := s.requestBody.Write(s.sendBuf)
 	if err != nil {
 		return fmt.Errorf("connect-ip: failed to send datagram capsule: %w", err)
 	}

@@ -57,6 +57,18 @@ type DataChannel struct {
 	sendImplicitIV [DataChannelIVSize]byte
 	recvImplicitIV [DataChannelIVSize]byte
 
+	// Per-epoch AEAD scratch buffers. sendScratchMu serializes Seal scratch
+	// use for direct Encrypt callers (the client additionally serializes
+	// writes with writeSem); recvScratchMu makes concurrent Decrypt calls
+	// safe. Returned ciphertext/plaintext buffers are always freshly owned by
+	// the caller and never alias these scratch buffers.
+	sendScratchMu sync.Mutex
+	sendAD        [8]byte
+	sendSealed    []byte
+	recvScratchMu sync.Mutex
+	recvAD        [8]byte
+	recvCombined  []byte
+
 	keyID  uint8
 	peerID uint32
 	header []byte
@@ -205,18 +217,26 @@ func (d *DataChannel) Encrypt(packet []byte) ([]byte, error) {
 }
 
 func (d *DataChannel) encryptAEAD(packet []byte, packetID uint32) ([]byte, error) {
+	d.sendScratchMu.Lock()
+	defer d.sendScratchMu.Unlock()
+
 	header := d.header
 	var packetIDBytes [4]byte
 	binary.BigEndian.PutUint32(packetIDBytes[:], packetID)
 	nonce := d.nonce(packetID, d.sendImplicitIV)
-	ad := aeadAdditionalData(header, packetIDBytes[:])
-	sealed := d.sendAEAD.Seal(nil, nonce[:], packet, ad)
+	ad := appendAEADAdditionalData(d.sendAD[:0], header, packetIDBytes[:])
+	sealedLen := len(packet) + DataChannelTagSize
+	if cap(d.sendSealed) < sealedLen {
+		d.sendSealed = make([]byte, 0, sealedLen)
+	}
+	sealed := d.sendAEAD.Seal(d.sendSealed[:0], nonce[:], packet, ad)
 
 	out := make([]byte, 0, len(header)+4+DataChannelTagSize+len(packet))
 	out = append(out, header...)
 	out = append(out, packetIDBytes[:]...)
 	out = append(out, sealed[len(sealed)-DataChannelTagSize:]...)
 	out = append(out, sealed[:len(sealed)-DataChannelTagSize]...)
+	d.sendSealed = sealed[:0]
 	return out, nil
 }
 
@@ -272,13 +292,21 @@ func (d *DataChannel) decryptAEAD(packet []byte, headerSize int) ([]byte, error)
 	packetID := binary.BigEndian.Uint32(packetIDBytes)
 	tag := packet[headerSize+4 : headerSize+4+DataChannelTagSize]
 	ciphertext := packet[headerSize+4+DataChannelTagSize:]
-	combined := make([]byte, 0, len(ciphertext)+DataChannelTagSize)
-	combined = append(combined, ciphertext...)
+
+	d.recvScratchMu.Lock()
+	defer d.recvScratchMu.Unlock()
+
+	combinedLen := len(ciphertext) + DataChannelTagSize
+	if cap(d.recvCombined) < combinedLen {
+		d.recvCombined = make([]byte, 0, combinedLen)
+	}
+	combined := append(d.recvCombined[:0], ciphertext...)
 	combined = append(combined, tag...)
-	ad := aeadAdditionalData(header, packetIDBytes)
+	ad := appendAEADAdditionalData(d.recvAD[:0], header, packetIDBytes)
 
 	nonce := d.nonce(packetID, d.recvImplicitIV)
 	plain, err := d.recvAEAD.Open(nil, nonce[:], combined, ad)
+	d.recvCombined = combined[:0]
 	if err != nil {
 		return nil, err
 	}
@@ -406,7 +434,12 @@ func (d *DataChannel) acceptPacketID(packetID uint32) error {
 // for P_DATA_V1 but not for P_DATA_V2. Servers that only speak P_DATA_V1 (e.g.
 // SoftEther) reject packets whose additional data includes the opcode.
 func aeadAdditionalData(header, packetID []byte) []byte {
-	ad := make([]byte, 0, len(header)+len(packetID))
+	return appendAEADAdditionalData(nil, header, packetID)
+}
+
+// appendAEADAdditionalData appends the AEAD additional data to dst so hot
+// paths can build it in a fixed per-epoch scratch buffer without allocating.
+func appendAEADAdditionalData(ad, header, packetID []byte) []byte {
 	if len(header) > 0 {
 		if opcode, _ := parseOpcodeKeyID(header[0]); opcode == PDataV2 {
 			ad = append(ad, header...)

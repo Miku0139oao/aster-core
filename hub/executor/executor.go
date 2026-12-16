@@ -53,6 +53,10 @@ import (
 // could roll back another request's applied settings.
 var mux sync.Mutex
 
+// reCreateTun is a test seam for asserting the rule-provider snapshot is
+// published before TUN route-address-set setup.
+var reCreateTun = listener.ReCreateTun
+
 // ParseError reports a configuration that could not be read or parsed. Callers
 // use it to distinguish invalid input from a failure to apply a valid config.
 type ParseError struct {
@@ -159,11 +163,10 @@ func applyConfigLocked(cfg *config.Config, force bool) error {
 	updateExperimental(cfg.Experimental)
 	updateUsers(cfg.Users)
 	updateProxies(cfg.Proxies, cfg.Providers)
-	updateRules(cfg.Rules, cfg.SubRules, cfg.RuleProviders)
 	// Traffic-control Configure is transactional internally, so a failure keeps
-	// its old runtime. It must not abort the rest of the apply: updateProxies
-	// and updateRules already published the new maps, and skipping the rest
-	// would leave providers uninitialized and listeners/TUN/DNS on the old config.
+	// its old runtime. It must not abort the rest of the apply: skipping the
+	// rest would leave providers uninitialized and listeners/TUN/DNS on the old
+	// config.
 	var trafficControlErr error
 	if err := trafficControl.Default.Configure(cfg.TrafficControl); err != nil {
 		trafficControlErr = fmt.Errorf("apply traffic-control configuration: %w", err)
@@ -178,7 +181,6 @@ func applyConfigLocked(cfg *config.Config, force bool) error {
 	// must still be applied: skipping it leaves proxy providers unloaded and the
 	// tun, tunnel and inner listeners bound to the retired configuration.
 	inboundErr := updateInbounds(cfg, force)
-	tunErr := updateTun(cfg.General) // tun should not care "force"
 	updateIPTables(cfg)
 	updateTunnels(cfg.Tunnels)
 
@@ -188,6 +190,16 @@ func applyConfigLocked(cfg *config.Config, force bool) error {
 	loadProvider(cfg.Providers)
 	updateProfile(cfg)
 	loadProvider(cfg.RuleProviders)
+	// Publish the new rules snapshot only after its rule providers have been
+	// initialized (and after the inner tunnel used to fetch them is ready).
+	// Publishing earlier exposed empty RULE-SET strategies while providers
+	// were still loading; the previous rule snapshot stays consistent until
+	// the atomic swap here.
+	updateRules(cfg.Rules, cfg.SubRules, cfg.RuleProviders)
+	// TUN creation resolves route-address-set names against the published
+	// rule-provider snapshot and reads their initialized strategies, so it must
+	// run after updateRules (yet before OnRunning starts handling traffic).
+	tunErr := updateTun(cfg.General) // tun should not care "force"
 	runtime.GC()
 	tunnel.OnRunning()
 	resumed = true
@@ -336,7 +348,7 @@ func updateListeners(general *config.General, listeners map[string]C.InboundList
 }
 
 func updateTun(general *config.General) error {
-	return listener.ReCreateTun(general.Tun, tunnel.Tunnel)
+	return reCreateTun(general.Tun, tunnel.Tunnel)
 }
 
 func updateExperimental(c *config.Experimental) {

@@ -12,6 +12,7 @@ import (
 	N "github.com/Miku0139oao/aster-core/common/net"
 	"github.com/Miku0139oao/aster-core/component/resolver"
 	C "github.com/Miku0139oao/aster-core/constant"
+	"github.com/Miku0139oao/aster-core/constant/features"
 	"github.com/Miku0139oao/aster-core/log"
 )
 
@@ -19,6 +20,10 @@ type packetSender struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 	ch     chan C.PacketAdapter
+
+	// droppedFull counts packets dropped because the non-blocking Send found
+	// the per-flow queue full while Process was busy.
+	droppedFull atomic.Uint64
 
 	// destination NAT mapping
 	// Origin state is owned by the single Process goroutine (and the dial
@@ -68,11 +73,19 @@ func metadataDestinationKey(metadata *C.Metadata) destinationKey {
 	return destinationKey{ip: metadata.DstIP.Unmap(), port: metadata.DstPort}
 }
 
+// packetSenderCapacity returns the per-flow PacketSender queue capacity.
+func packetSenderCapacity() int {
+	if features.WithLowMemory {
+		return senderCapacityLowMemory
+	}
+	return senderCapacity
+}
+
 // newPacketSender return a chan based C.PacketSender
 // It ensures that packets can be sent sequentially and without blocking
 func newPacketSender() C.PacketSender {
 	ctx, cancel := context.WithCancel(context.Background())
-	ch := make(chan C.PacketAdapter, senderCapacity)
+	ch := make(chan C.PacketAdapter, packetSenderCapacity())
 	return &packetSender{
 		ctx:    ctx,
 		cancel: cancel,
@@ -456,6 +469,7 @@ func (s *packetSender) Send(packet C.PacketAdapter) {
 	case <-s.ctx.Done():
 		packet.Drop() // sender closed when putting data to chan
 	default:
+		s.droppedFull.Add(1)
 		packet.Drop() // chan is full
 	}
 }
@@ -553,7 +567,7 @@ func handleUDPToLocal(writeBack C.WriteBack, pc C.PacketConn, sender C.PacketSen
 }
 
 func closeAllLocalCoon(flow C.UDPNatKey) {
-	natTable.RangeForLocalConn(flow, func(key string, value *net.UDPConn) bool {
+	natTable.RangeForLocalConn(flow, func(key netip.AddrPort, value *net.UDPConn) bool {
 		conn := value
 
 		conn.Close()

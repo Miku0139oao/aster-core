@@ -724,28 +724,20 @@ func getLogs(w http.ResponseWriter, r *http.Request) {
 		render.Status(r, http.StatusOK)
 	}
 
-	ch := make(chan log.Event, 1024)
 	sub := log.SubscribeLevel(level)
 	defer log.UnSubscribe(sub)
 	buf := &bytes.Buffer{}
 
-	go func() {
-		for logM := range sub {
-			select {
-			case ch <- logM:
-			default:
-			}
-		}
-		close(ch)
-	}()
-
+	// The observable already filters by this subscriber's level and drops
+	// non-blockingly when its buffer is full, so select on the subscription
+	// directly instead of adding a forwarding goroutine and second buffer.
 	for {
 		select {
 		case <-r.Context().Done():
 			return
 		case <-wsDone:
 			return
-		case logM, ok := <-ch:
+		case logM, ok := <-sub:
 			if !ok {
 				return
 			}

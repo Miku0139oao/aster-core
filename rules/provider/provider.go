@@ -108,15 +108,35 @@ func (bp *baseProvider) Strategy() any {
 type ruleSetProvider struct {
 	baseProvider
 	*resource.Fetcher[ruleStrategy]
-	format P.RuleFormat
+	format      P.RuleFormat
+	initialized atomic.Bool
 }
 
 type RuleSetProvider struct {
 	*ruleSetProvider
+	closed atomic.Bool
 }
 
 func (rp *ruleSetProvider) Initial() error {
+	if rp.Fetcher.Started() {
+		// Reused across config reloads: skip the second full read once an
+		// initial fetch has succeeded. A provider whose initial fetch failed
+		// normally recovers through its file watcher or pull loop; when no
+		// automatic refresher exists (one-shot HTTP provider), retry Update so
+		// it is not stuck with an empty strategy across reloads.
+		if rp.initialized.Load() || rp.Fetcher.Refreshing() {
+			return nil
+		}
+		_, _, err := rp.Fetcher.Update()
+		if err == nil {
+			rp.initialized.Store(true)
+		}
+		return err
+	}
 	_, err := rp.Fetcher.Initial()
+	if err == nil {
+		rp.initialized.Store(true)
+	}
 	return err
 }
 
@@ -139,7 +159,9 @@ func (rp *ruleSetProvider) MarshalJSON() ([]byte, error) {
 }
 
 func (rp *RuleSetProvider) Close() error {
+	rp.closed.Store(true)
 	runtime.SetFinalizer(rp, nil)
+	releaseReusableRuleProvider(rp)
 	return rp.ruleSetProvider.Close()
 }
 
@@ -165,9 +187,7 @@ func NewRuleSetProvider(name string, behavior P.RuleBehavior, format P.RuleForma
 		return rulesParse(bytes, newStrategy(behavior, parse), format)
 	}, onUpdate)
 
-	wrapper := &RuleSetProvider{
-		rp,
-	}
+	wrapper := &RuleSetProvider{ruleSetProvider: rp}
 
 	runtime.SetFinalizer(wrapper, (*RuleSetProvider).Close)
 	return wrapper

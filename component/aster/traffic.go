@@ -97,7 +97,7 @@ func (m *Manager) Flush() error {
 		return nil
 	}
 	m.syncTrafficLocked()
-	if err := m.persistStore(m.storePath, m.store); err != nil {
+	if err := m.persistLocked(m.storePath, m.store, persistTraffic); err != nil {
 		m.dirty.Store(true)
 		return fmt.Errorf("persist Aster traffic: %w", err)
 	}

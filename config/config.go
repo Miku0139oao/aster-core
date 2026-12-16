@@ -1156,6 +1156,9 @@ func parseRuleProviders(cfg *RawConfig) (ruleProviders map[string]P.RuleProvider
 
 		ruleProviders[name] = rp
 	}
+	// Release removed/replaced providers from the cross-reload reuse registry
+	// once parsing succeeds so they can be finalized and closed.
+	RP.RetainReusableRuleProviders(ruleProviders)
 	return
 }
 
