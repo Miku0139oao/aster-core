@@ -14,6 +14,7 @@ import (
 	"github.com/Miku0139oao/aster-core/component/ca"
 	"github.com/Miku0139oao/aster-core/component/resolver"
 	C "github.com/Miku0139oao/aster-core/constant"
+	"github.com/Miku0139oao/aster-core/constant/features"
 	"github.com/Miku0139oao/aster-core/log"
 	"github.com/Miku0139oao/aster-core/transport/tuic/common"
 
@@ -128,6 +129,42 @@ func (h *Hysteria2) ProxyInfo() C.ProxyInfo {
 	return info
 }
 
+const (
+	// Low-memory defaults matching the TUIC/ShadowQUIC/Hysteria v1 receive
+	// windows. Standard builds leave these fields zero so sing-quic applies
+	// its usual 8 MiB stream / 20 MiB connection defaults.
+	hysteria2LowMemoryStreamReceiveWindow     = 2 << 20 // 2 MiB
+	hysteria2LowMemoryConnectionReceiveWindow = 8 << 20 // 8 MiB
+)
+
+// hysteria2QUICConfig builds the QUIC config from explicit user options.
+// On with_low_memory builds, zero-valued window options are filled with the
+// low-memory defaults; explicit initial/max-*-receive-window settings still
+// override them.
+func hysteria2QUICConfig(option Hysteria2Option) *quic.Config {
+	quicConfig := &quic.Config{
+		InitialStreamReceiveWindow:     option.InitialStreamReceiveWindow,
+		MaxStreamReceiveWindow:         option.MaxStreamReceiveWindow,
+		InitialConnectionReceiveWindow: option.InitialConnectionReceiveWindow,
+		MaxConnectionReceiveWindow:     option.MaxConnectionReceiveWindow,
+	}
+	if features.WithLowMemory {
+		if quicConfig.InitialStreamReceiveWindow == 0 {
+			quicConfig.InitialStreamReceiveWindow = hysteria2LowMemoryStreamReceiveWindow
+		}
+		if quicConfig.MaxStreamReceiveWindow == 0 {
+			quicConfig.MaxStreamReceiveWindow = hysteria2LowMemoryStreamReceiveWindow
+		}
+		if quicConfig.InitialConnectionReceiveWindow == 0 {
+			quicConfig.InitialConnectionReceiveWindow = hysteria2LowMemoryConnectionReceiveWindow
+		}
+		if quicConfig.MaxConnectionReceiveWindow == 0 {
+			quicConfig.MaxConnectionReceiveWindow = hysteria2LowMemoryConnectionReceiveWindow
+		}
+	}
+	return quicConfig
+}
+
 func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
 	if option.HandshakeTimeout < 0 {
 		return nil, errors.New("hysteria2 handshake timeout must be non-negative")
@@ -203,12 +240,7 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
 		option.UdpMTU = 1200 - 3
 	}
 
-	quicConfig := &quic.Config{
-		InitialStreamReceiveWindow:     option.InitialStreamReceiveWindow,
-		MaxStreamReceiveWindow:         option.MaxStreamReceiveWindow,
-		InitialConnectionReceiveWindow: option.InitialConnectionReceiveWindow,
-		MaxConnectionReceiveWindow:     option.MaxConnectionReceiveWindow,
-	}
+	quicConfig := hysteria2QUICConfig(option)
 
 	clientOptions := hysteria2.ClientOptions{
 		Context:            context.TODO(),

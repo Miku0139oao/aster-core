@@ -5,6 +5,8 @@ import (
 	"crypto/aes"
 	"crypto/sha1"
 	"encoding/binary"
+	"fmt"
+	"sync"
 	"testing"
 )
 
@@ -178,6 +180,80 @@ func TestDataChannelChaCha20Poly1305V2RoundTrip(t *testing.T) {
 	encrypted[len(encrypted)-1] ^= 0xff
 	if _, err := server.Decrypt(encrypted); err == nil {
 		t.Fatal("expected authentication failure")
+	}
+}
+
+func TestDataChannelAEADScratchReuseConcurrent(t *testing.T) {
+	clientKeys := &KeyMaterial{
+		SendCipherKey: bytes.Repeat([]byte{0x11}, 16),
+		SendHMACKey:   bytes.Repeat([]byte{0x22}, maxHMACKeyLength),
+		RecvCipherKey: bytes.Repeat([]byte{0x33}, 16),
+		RecvHMACKey:   bytes.Repeat([]byte{0x44}, maxHMACKeyLength),
+	}
+	serverKeys := &KeyMaterial{
+		SendCipherKey: clientKeys.RecvCipherKey,
+		SendHMACKey:   clientKeys.RecvHMACKey,
+		RecvCipherKey: clientKeys.SendCipherKey,
+		RecvHMACKey:   clientKeys.SendHMACKey,
+	}
+	client, err := NewDataChannel(clientKeys, CipherAES128GCM, AuthSHA256, 7, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server, err := NewDataChannel(serverKeys, CipherAES128GCM, AuthSHA256, 7, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const count = 16
+	packets := make([][]byte, count)
+	for i := range packets {
+		packets[i] = bytes.Repeat([]byte{byte(i + 1)}, 32+i)
+	}
+	encrypted := make([][]byte, count)
+	errCh := make(chan error, count)
+	var wg sync.WaitGroup
+	for i := 0; i < count; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			out, err := client.Encrypt(packets[i])
+			if err != nil {
+				errCh <- fmt.Errorf("encrypt %d: %w", i, err)
+				return
+			}
+			encrypted[i] = out
+		}(i)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+
+	plain := make([][]byte, count)
+	errCh = make(chan error, count)
+	for i := 0; i < count; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			out, err := server.Decrypt(encrypted[i])
+			if err != nil {
+				errCh <- fmt.Errorf("decrypt %d: %w", i, err)
+				return
+			}
+			plain[i] = out
+		}(i)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+	for i := range packets {
+		if !bytes.Equal(plain[i], packets[i]) {
+			t.Fatalf("packet %d plaintext changed: got %x want %x", i, plain[i], packets[i])
+		}
 	}
 }
 

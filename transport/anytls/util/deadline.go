@@ -5,21 +5,26 @@ import (
 	"time"
 )
 
+// NewDeadlineWatcher runs timeOut after ddl unless the returned done function
+// is called first. It uses time.AfterFunc so no goroutine exists until the
+// deadline actually fires.
 func NewDeadlineWatcher(ddl time.Duration, timeOut func()) (done func()) {
-	t := time.NewTimer(ddl)
-	closeCh := make(chan struct{})
-	go func() {
-		defer t.Stop()
-		select {
-		case <-closeCh:
-		case <-t.C:
-			timeOut()
+	var mu sync.Mutex
+	armed := true
+	timer := time.AfterFunc(ddl, func() {
+		mu.Lock()
+		if !armed {
+			mu.Unlock()
+			return
 		}
-	}()
-	var once sync.Once
+		armed = false
+		mu.Unlock()
+		timeOut()
+	})
 	return func() {
-		once.Do(func() {
-			close(closeCh)
-		})
+		mu.Lock()
+		armed = false
+		timer.Stop()
+		mu.Unlock()
 	}
 }
