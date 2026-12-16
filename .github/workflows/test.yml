@@ -136,6 +136,7 @@ jobs:
           ./listener/sing_tun
           ./listener/sing_vless
           ./listener/sing_vmess
+          ./listener/socks
           ./listener/tproxy
           ./listener/trojan
           ./log

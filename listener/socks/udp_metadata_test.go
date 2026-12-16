@@ -187,8 +187,8 @@ func TestSocksUDPMetadataMatchesNewPacket(t *testing.T) {
 			if gotPkt.metadata != got {
 				t.Fatal("metadata not stored on packet")
 			}
-			if raw, ok := got.RawDstAddr.(*net.UDPAddr); ok && raw != nil && raw != &gotPkt.rawDst {
-				t.Fatal("RawDstAddr is not packet-owned")
+			if got.RawDstAddr != nil {
+				t.Fatalf("RawDstAddr = %v, want nil (matches inbound.NewPacket)", got.RawDstAddr)
 			}
 			assertMetadataMatch(t, got, want)
 		})
