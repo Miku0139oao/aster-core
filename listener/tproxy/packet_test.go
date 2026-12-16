@@ -28,6 +28,8 @@ func (t *packetTestNatTable) GetOrCreateLocalConn(C.UDPNatKey, string, func() (*
 func (t *packetTestNatTable) RangeForLocalConn(C.UDPNatKey, func(string, *net.UDPConn) bool) {
 }
 
+func (t *packetTestNatTable) TouchLocalConn(C.UDPNatKey, string) {}
+
 type packetTestTunnel struct {
 	nat C.NatTable
 }

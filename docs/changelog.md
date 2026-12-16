@@ -22,7 +22,7 @@ Aster Core 目前尚未發布正式的 Aster `v*` 版本。GitHub 上的 `Prerel
 - **Traffic Control 與 Aster：** 孤兒 report series 在超過 `orphan-retention` 後清除、series 超過 4096 上限時淘汰最舊者；`Configure` 改為語意相同時只 bump revision，不重寫 store，且先 flush 再以 `recordGate` 僅保護指標交換，不再讓所有 `Session.Record` 等整個 rollup／bbolt save；Store.Save 只編碼 dirty policy／series 並直接新增或刪除 key，重複 checkpoints 不再重寫全部歷史；rollup 改逐 series 加鎖；quota prune 以 `nextCutoff` 跳過未到期掃描；Aster 移除 managed listener 時會刪除其 listener state 與對應 subscription token、`buildRuntimeState` 忽略未管理項目、`Configure` 在設定相同且 listener 實例未變時不重新寫入 store。
 - **DNS：** DoT 連線池加入 30 秒閒置淘汰與 2 秒重用逾時，重用連線失敗後強制重新 dial（不再依序嘗試其他池中舊連線）；取消／逾時的 resolver 查詢不再於背景另外展開重試，`LookupIP` 在 `ipv6Timeout` 後取消尚未完成的 AAAA 查詢；DoQ 呼叫端取消只中止自己的 stream，不再關閉共享 QUIC 連線，且錯誤只會關閉實際觀察到故障的那條連線。
 - **Fake-IP／cachefile：** `PurgeOutOfRange` 先唯讀掃描，乾淨時不提交寫入交易；4／16 位元組 hostname 不再被誤判為 IP 而刪除，`DelByIP` 只刪仍指向該 IP 的 forward mapping；Pool 分配改單一 `PutPair` 交易合併三筆寫入並移除 bbolt Batch 的固定等待；cachefile 無法開啟時退回記憶體 store，避免每次查詢重新配發並重複記錄寫入失敗。
-- **Tunnel／NAT／統計：** UDP NAT 目的地映射加入 5 分鐘閒置 TTL、每分鐘清理與上限 4096 的最舊淘汰（同步清理 reverse map）；`ResolveUDP` 加上 DNS timeout 避免卡住整個關聯的送出迴圈；tracker `reapOnce` 在 reaper 與關閉競爭時不再殘留項目；`log` 訂閱者改記錄最低需求等級，error-only 的 `/logs` 不再讓全域 `Enabled(DEBUG)` 為 true，`logCh` 加上緩衝。
+- **Tunnel／NAT／統計：** UDP NAT 目的地映射加入 5 分鐘閒置 TTL、每分鐘清理與上限 4096 的最舊淘汰（同步清理 reverse map）；TPROXY 每個 flow 的透明本地 UDP socket 改為上限 256 個的 LRU、閒置 2 分鐘回收，讀取封包與寫回時更新活躍時間，淘汰或 flow 結束時立即關閉 socket 讓讀取 goroutine 與緩衝區退出，不再隨目的地位址數量無界累積；`ResolveUDP` 加上 DNS timeout 避免卡住整個關聯的送出迴圈；tracker `reapOnce` 在 reaper 與關閉競爭時不再殘留項目；`log` 訂閱者改記錄最低需求等級，error-only 的 `/logs` 不再讓全域 `Enabled(DEBUG)` 為 true，`logCh` 加上緩衝。
 - **API：** `/connections` 以共享 snapshot hub 每個 tick 只建構一次 JSON，慢客戶端只保留最新快照，最短 interval 限制為 250ms；`extra` delay history 改為最多 8 筆的 LRU；`ReCreateServer` 會關閉被 hijack 的 WebSocket 連線，使 traffic／memory／logs／connections handler 與訂閱在 reload 後結束；`/logs` 依請求等級訂閱。
 - **出站與 listener：** MASQUE 的 TUN reader 改為每個 outbound 一個長駐 goroutine，重連不再累積被阻塞的 reader 與 pooled buffer；`h3-l4proxy` 在 header 交換失敗、逾時或被拒絕的 CONNECT 時取消並釋放 HTTP/3 stream；`handleContextListener` 對暫時性 Accept 錯誤改為指數退避重試，terminal 錯誤一律回傳包裹 `net.ErrClosed` 的錯誤；SOCKS／HTTP／mixed／Shadowsocks／Snell／AnyTLS／sing 系列／redir／tproxy／Sudoku／tunnel 等 accept 迴圈及 sing-shadowsocks UDP 讀取改用共用退避 helper，不再在持續錯誤下空轉 CPU；OpenVPN control channel 驗證 session 與 key epoch，並把 out-of-order `recvPending` 限制在 64 筆視窗內。
 
@@ -32,6 +32,7 @@ Aster Core 目前尚未發布正式的 Aster `v*` 版本。GitHub 上的 `Prerel
 - OpenVPN control channel 會丟棄 session ID 或 key epoch 不符的封包，以及超出預期 MessageID 64 筆視窗的封包；正常重排與重傳不受影響。
 - `handleContextListener` 與各 listener accept 迴圈遇到非 `net.ErrClosed` 錯誤會退避重試（5ms 起倍增到 1 秒），不再永久停止接受連線。
 - 無效或無變更的 Aster `Configure` 不再重寫 store；待持久化流量仍會在下次 checkpoint 或 `Flush` 寫入。移除 managed listener 會刪除其使用者與訂閱 token 的持久化狀態。
+- TPROXY 單一 UDP flow 超過 256 個同時使用中的目的地位址時，會淘汰最久未使用的透明本地 socket；後續封包仍可由一般 TPROXY 路徑重新建立。
 
 ## 未發布｜2026-12-16 可靠性、效能與資源邊界修正
 

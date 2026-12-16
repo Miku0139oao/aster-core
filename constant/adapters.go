@@ -429,5 +429,7 @@ type NatTable interface {
 
 	GetOrCreateLocalConn(flow UDPNatKey, remote string, maker func() (*net.UDPConn, error)) (*net.UDPConn, error)
 
+	TouchLocalConn(flow UDPNatKey, remote string)
+
 	RangeForLocalConn(flow UDPNatKey, f func(key string, value *net.UDPConn) bool)
 }
