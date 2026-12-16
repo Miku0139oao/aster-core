@@ -225,13 +225,15 @@ func TestInvariantsRandomized(t *testing.T) {
 		cache := New[int, int](WithSize[int, int](capacity))
 		for i := 0; i < 3000; i++ {
 			key := r.Intn(8)
-			switch r.Intn(4) {
+			switch r.Intn(5) {
 			case 0:
 				cache.Set(key, i)
 			case 1:
 				cache.Get(key)
 			case 2:
 				cache.GetWithExpire(key)
+			case 3:
+				cache.Delete(key)
 			default:
 				cache.SetWithExpire(key, i, time.Unix(int64(i), 0))
 			}

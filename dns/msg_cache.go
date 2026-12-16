@@ -37,6 +37,7 @@ type msgCache struct {
 	inner interface {
 		GetWithExpire(key dnsCacheKey) (*cacheEntry, time.Time, bool)
 		SetWithExpire(key dnsCacheKey, value *cacheEntry, expire time.Time)
+		Delete(key dnsCacheKey)
 		Clear()
 	}
 }
@@ -70,9 +71,17 @@ func (c *msgCache) getForCaller(key dnsCacheKey) (*D.Msg, time.Time, bool) {
 func (c *msgCache) SetWithExpire(key dnsCacheKey, value *D.Msg, expire time.Time) {
 	entry := encodeCacheEntry(key, value)
 	if entry.size > maxCacheEntryBytes {
+		// Drop an older cached answer for this key: leaving an expired small
+		// entry in place would keep serving it forever while every oversized
+		// refresh is discarded.
+		c.inner.Delete(key)
 		return
 	}
 	c.inner.SetWithExpire(key, entry, expire)
+}
+
+func (c *msgCache) Delete(key dnsCacheKey) {
+	c.inner.Delete(key)
 }
 
 func (c *msgCache) Clear() {

@@ -44,6 +44,9 @@ type Table struct {
 	localConnIdleTTL       time.Duration
 	localConnPruneInterval time.Duration
 	now                    func() time.Time
+	clockEpoch             time.Time
+	localSweepMu           sync.Mutex
+	lastLocalSweep         time.Time
 }
 
 type lastHit struct {
@@ -61,15 +64,22 @@ type entry struct {
 }
 
 // localConn owns a transparent reply socket for one flow destination. lastUsed
-// is atomic (UnixNano) so the socket's reader goroutine can refresh it through
-// the touch callback without taking entry.localMu or looking the entry up.
+// is an atomic table-relative time reading (derived from time.Time.Sub, which
+// preserves Go's monotonic clock in production) so the socket's reader
+// goroutine can refresh it through the touch callback without taking
+// entry.localMu or looking the entry up, and wall-clock steps cannot reorder
+// idle/LRU decisions.
 type localConn struct {
 	conn     *net.UDPConn
 	lastUsed atomic.Int64
 }
 
-func (lc *localConn) touch(now time.Time) {
-	lc.lastUsed.Store(now.UnixNano())
+func (lc *localConn) touch(nowTicks int64) {
+	lc.lastUsed.Store(nowTicks)
+}
+
+func (t *Table) localTicks(now time.Time) int64 {
+	return int64(now.Sub(t.clockEpoch))
 }
 
 type localConnPromise struct {
@@ -209,79 +219,47 @@ func (t *Table) reserveLocalConn() bool {
 // created socket, letting the socket's reader refresh lastUsed without a table
 // lookup or lock.
 func (t *Table) GetOrCreateLocalConn(flow C.UDPNatKey, remote netip.AddrPort, maker C.LocalConnMaker) (*net.UDPConn, error) {
-	entry, exists := t.getEntry(flow)
-	if !exists {
-		return nil, errors.New("UDP NAT entry no longer exists")
-	}
-	now := t.now()
-	var closeList []*net.UDPConn
-	entry.localMu.Lock()
-	if entry.dead.Load() {
-		entry.localMu.Unlock()
-		return nil, errors.New("UDP NAT entry no longer exists")
-	}
-	if lc, loaded := entry.localConns[remote]; loaded {
-		lc.touch(now)
-		closeList = entry.pruneLocalLocked(now, t.localConnIdleTTL, t.localConnPruneInterval)
-		if n := len(closeList); n > 0 {
+	for {
+		entry, exists := t.getEntry(flow)
+		if !exists {
+			return nil, errors.New("UDP NAT entry no longer exists")
+		}
+		now := t.now()
+		nowTicks := t.localTicks(now)
+		var closeList []*net.UDPConn
+		entry.localMu.Lock()
+		if entry.dead.Load() {
+			entry.localMu.Unlock()
+			return nil, errors.New("UDP NAT entry no longer exists")
+		}
+		if lc, loaded := entry.localConns[remote]; loaded {
+			lc.touch(nowTicks)
+			pruned := entry.pruneLocalLocked(now, nowTicks, t.localConnIdleTTL, t.localConnPruneInterval)
+			if n := len(pruned); n > 0 {
+				t.localConns.Add(-int64(n))
+			}
+			conn := lc.conn
+			entry.localMu.Unlock()
+			closeLocalConns(pruned)
+			return conn, nil
+		}
+		if promise, loaded := entry.localPending[remote]; loaded {
+			entry.localMu.Unlock()
+			<-promise.done
+			return promise.conn, promise.err
+		}
+		// Reclaim idle sockets on this flow before asking for a global slot;
+		// misses used to reserve first and reject at the cap without pruning.
+		pruned := entry.pruneLocalLocked(now, nowTicks, t.localConnIdleTTL, t.localConnPruneInterval)
+		closeList = append(closeList, pruned...)
+		if n := len(pruned); n > 0 {
 			t.localConns.Add(-int64(n))
 		}
-		conn := lc.conn
-		entry.localMu.Unlock()
-		closeLocalConns(closeList)
-		return conn, nil
-	}
-	if promise, loaded := entry.localPending[remote]; loaded {
-		entry.localMu.Unlock()
-		<-promise.done
-		return promise.conn, promise.err
-	}
-	if !t.reserveLocalConn() {
-		entry.localMu.Unlock()
-		t.localConnRejected.Add(1)
-		return nil, C.ErrLocalConnLimit
-	}
-	if entry.localPending == nil {
-		entry.localPending = make(map[netip.AddrPort]*localConnPromise)
-	}
-	promise := &localConnPromise{done: make(chan struct{})}
-	entry.localPending[remote] = promise
-	lc := &localConn{}
-	touch := func() { lc.touch(t.now()) }
-	// The reservation above accounts for this pending socket; it becomes the
-	// stored entry's reservation once maker succeeds, or is released on error.
-	entry.localMu.Unlock()
-
-	conn, err := maker.MakeLocalConn(remote, touch)
-	if err == nil {
-		if current, active := t.getEntry(flow); !active || current != entry {
-			_ = conn.Close()
-			conn = nil
-			err = errors.New("UDP NAT entry closed while creating local connection")
-		}
-	}
-
-	entry.localMu.Lock()
-	if err == nil && entry.dead.Load() {
-		_ = conn.Close()
-		conn = nil
-		err = errors.New("UDP NAT entry closed while creating local connection")
-	}
-	if err == nil {
-		// No concurrent creator exists for this remote: it is guarded by the
-		// pending promise above. Update the time again so a slow dial does not
-		// start already near its idle expiry.
-		now = t.now()
-		if entry.localConns == nil {
-			entry.localConns = make(map[netip.AddrPort]*localConn)
-		}
-		lc.conn = conn
-		lc.touch(now)
-		entry.localConns[remote] = lc
-		pruned := entry.pruneLocalLocked(now, t.localConnIdleTTL, t.localConnPruneInterval)
-		closeList = append(closeList, pruned...)
+		// A new destination replaces the flow's LRU socket when the flow is
+		// already at its per-flow cap, so release that reservation before the
+		// global admission check instead of failing it first.
 		evicted := 0
-		for t.localConnMaxPerFlow > 0 && len(entry.localConns) > t.localConnMaxPerFlow {
+		for t.localConnMaxPerFlow > 0 && len(entry.localConns) >= t.localConnMaxPerFlow {
 			c := entry.removeOldestLocalLocked()
 			if c == nil {
 				break
@@ -289,18 +267,82 @@ func (t *Table) GetOrCreateLocalConn(flow C.UDPNatKey, remote netip.AddrPort, ma
 			closeList = append(closeList, c)
 			evicted++
 		}
-		if n := len(pruned) + evicted; n > 0 {
-			t.localConns.Add(-int64(n))
+		if evicted > 0 {
+			t.localConns.Add(-int64(evicted))
 		}
-	} else {
-		t.localConns.Add(-1)
+		if !t.reserveLocalConn() {
+			entry.localMu.Unlock()
+			closeLocalConns(closeList)
+			// The table-wide cap may be held by expired sockets on flows that
+			// receive no existing-destination hits to trigger their own prune.
+			if t.reclaimIdleLocalConns(now) {
+				continue
+			}
+			t.localConnRejected.Add(1)
+			return nil, C.ErrLocalConnLimit
+		}
+		if entry.localPending == nil {
+			entry.localPending = make(map[netip.AddrPort]*localConnPromise)
+		}
+		promise := &localConnPromise{done: make(chan struct{})}
+		entry.localPending[remote] = promise
+		lc := &localConn{}
+		touch := func() { lc.touch(t.localTicks(t.now())) }
+		// The reservation above accounts for this pending socket; it becomes the
+		// stored entry's reservation once maker succeeds, or is released on error.
+		entry.localMu.Unlock()
+
+		conn, err := maker.MakeLocalConn(remote, touch)
+		if err == nil {
+			if current, active := t.getEntry(flow); !active || current != entry {
+				_ = conn.Close()
+				conn = nil
+				err = errors.New("UDP NAT entry closed while creating local connection")
+			}
+		}
+
+		entry.localMu.Lock()
+		if err == nil && entry.dead.Load() {
+			_ = conn.Close()
+			conn = nil
+			err = errors.New("UDP NAT entry closed while creating local connection")
+		}
+		if err == nil {
+			// No concurrent creator exists for this remote: it is guarded by the
+			// pending promise above. Update the time again so a slow dial does not
+			// start already near its idle expiry.
+			now = t.now()
+			nowTicks = t.localTicks(now)
+			if entry.localConns == nil {
+				entry.localConns = make(map[netip.AddrPort]*localConn)
+			}
+			lc.conn = conn
+			lc.touch(nowTicks)
+			entry.localConns[remote] = lc
+			pruned := entry.pruneLocalLocked(now, nowTicks, t.localConnIdleTTL, t.localConnPruneInterval)
+			closeList = append(closeList, pruned...)
+			evicted := 0
+			for t.localConnMaxPerFlow > 0 && len(entry.localConns) > t.localConnMaxPerFlow {
+				c := entry.removeOldestLocalLocked()
+				if c == nil {
+					break
+				}
+				closeList = append(closeList, c)
+				evicted++
+			}
+			if n := len(pruned) + evicted; n > 0 {
+				t.localConns.Add(-int64(n))
+			}
+		} else {
+			t.localConns.Add(-1)
+		}
+		promise.conn, promise.err = conn, err
+		delete(entry.localPending, remote)
+		close(promise.done)
+		entry.localMu.Unlock()
+		closeLocalConns(closeList)
+		return conn, err
 	}
-	promise.conn, promise.err = conn, err
-	delete(entry.localPending, remote)
-	close(promise.done)
-	entry.localMu.Unlock()
-	closeLocalConns(closeList)
-	return conn, err
 }
 
 func (t *Table) RangeForLocalConn(flow C.UDPNatKey, f func(key netip.AddrPort, value *net.UDPConn) bool) {
@@ -341,15 +383,21 @@ func (t *Table) getEntry(key C.UDPNatKey) (*entry, bool) {
 
 // pruneLocalLocked drops local sockets idle beyond idleTTL. It is rate limited
 // by interval because it is invoked from the per-packet local lookup path.
-func (e *entry) pruneLocalLocked(now time.Time, idleTTL, interval time.Duration) []*net.UDPConn {
+func (e *entry) pruneLocalLocked(now time.Time, nowTicks int64, idleTTL, interval time.Duration) []*net.UDPConn {
 	if !e.lastLocalPrune.IsZero() && interval > 0 && now.Sub(e.lastLocalPrune) < interval {
 		return nil
 	}
+	return e.pruneLocalNowLocked(now, nowTicks, idleTTL)
+}
+
+// pruneLocalNowLocked prunes idle sockets without the per-entry rate limit;
+// table-wide reclamation uses it when admission pressure stalls at the cap.
+func (e *entry) pruneLocalNowLocked(now time.Time, nowTicks int64, idleTTL time.Duration) []*net.UDPConn {
 	e.lastLocalPrune = now
 	if idleTTL <= 0 || len(e.localConns) == 0 {
 		return nil
 	}
-	nowNano := now.UnixNano()
+	nowNano := nowTicks
 	ttl := idleTTL.Nanoseconds()
 	var evicted []*net.UDPConn
 	for remote, lc := range e.localConns {
@@ -359,6 +407,43 @@ func (e *entry) pruneLocalLocked(now time.Time, idleTTL, interval time.Duration)
 		}
 	}
 	return evicted
+}
+
+// reclaimIdleLocalConns scans all NAT flows for sockets idle beyond the TTL
+// when a reservation is refused at the table-wide cap. It is serialized and
+// throttled by localConnPruneInterval so saturated-but-active tables do not
+// scan on every rejected datagram. Returns true when at least one socket was
+// released.
+func (t *Table) reclaimIdleLocalConns(now time.Time) bool {
+	t.localSweepMu.Lock()
+	defer t.localSweepMu.Unlock()
+	if !t.lastLocalSweep.IsZero() && t.localConnPruneInterval > 0 && now.Sub(t.lastLocalSweep) < t.localConnPruneInterval {
+		return false
+	}
+	t.lastLocalSweep = now
+	nowTicks := t.localTicks(now)
+	freed := 0
+	var closeList []*net.UDPConn
+	t.mapping.Range(func(_ C.UDPNatKey, entry *entry) bool {
+		if entry == nil {
+			return true
+		}
+		entry.localMu.Lock()
+		if entry.dead.Load() {
+			entry.localMu.Unlock()
+			return true
+		}
+		conns := entry.pruneLocalNowLocked(now, nowTicks, t.localConnIdleTTL)
+		entry.localMu.Unlock()
+		if len(conns) > 0 {
+			freed += len(conns)
+			t.localConns.Add(-int64(len(conns)))
+			closeList = append(closeList, conns...)
+		}
+		return true
+	})
+	closeLocalConns(closeList)
+	return freed > 0
 }
 
 func (e *entry) removeOldestLocalLocked() *net.UDPConn {
@@ -424,5 +509,6 @@ func New(limit ...int) *Table {
 		localConnIdleTTL:       defaultLocalConnIdleTTL,
 		localConnPruneInterval: defaultLocalConnPruneEvery,
 		now:                    time.Now,
+		clockEpoch:             time.Now(),
 	}
 }

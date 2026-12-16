@@ -6,7 +6,7 @@ description: Aster Core 自 Mihomo v1.19.29 基準點以來的繁體中文變更
 # 更新紀錄
 
 > [!NOTE]
-> 本頁是 Aster Core 的 rolling snapshot changelog，最新補充為 `2026-12-16`。內容只涵蓋基準提交 `e26714a1`（Mihomo `v1.19.29`）之後的 Aster 時代變更；日期依提交／review 日期整理，不代表正式版本號。最上方的「未發布」項目在合併進 `main` 且 Prerelease-main 更新前，不應視為已下載版本。
+> 本頁是 Aster Core 的 rolling snapshot changelog，最新補充為 `2026-12-17`。內容只涵蓋基準提交 `e26714a1`（Mihomo `v1.19.29`）之後的 Aster 時代變更；日期依提交／review 日期整理，不代表正式版本號。最上方的「未發布」項目在合併進 `main` 且 Prerelease-main 更新前，不應視為已下載版本。
 
 Aster Core 目前尚未發布正式的 Aster `v*` 版本。GitHub 上的 `Prerelease-main` 是持續更新中的預發布版本，使用前請留意它可能隨 `main` 改變。
 
@@ -15,6 +15,25 @@ Aster Core 目前尚未發布正式的 Aster `v*` 版本。GitHub 上的 `Prerel
 - [English version](/en/changelog)
 
 完整的功能差異與相容性說明，請看[Aster 與 Mihomo 的差異](/reference/mihomo-differences)；本頁只整理有日期的 Aster 變更重點。
+
+## 未發布｜2026-12-17 熱路徑、快取與資源上限最佳化
+
+- **Fake-IP／DNS：** 持久化 fake-IP store 加入有界（每池 1024–65536 筆）記憶體 read-through 索引、反向查詢快取與負向快取，常用查詢不再每次進 bbolt；mapping 寫入改為約 10ms write-behind 佇列並以單一 bbolt 交易 `ApplyBatch` 批次提交，關機（`StoreState`）、重載 `CloneTo` 與 `Sync` 前會同步 flush。`Pool` 常用 `Lookup`／`LookBack`／`Exist` 改共享鎖；UDP NAT 已建立的 flow 不再逐封包重做 fake-IP mapping 前檢，只在建立 flow 時檢查，拒收時關閉 sender 並刪除 NAT 項目。DoH client reset 改以實際出錯的 client 為準並合併重設，使用 detached 有界 timeout context，舊查詢的失敗不再關掉其他查詢剛建立的新 client；DNS message cache 以估計大小限制單筆（超過約 4 KiB 不快取），保留 stale-cache 語意；memconservative geodata loader 移除逐清單 `runtime.GC()`；負向快取清除時會壓縮 FIFO 順序避免無界成長，root 查詢不再配置空 host 的 fake-IP，批次寫入略過空 key 等無效操作避免單筆壞資料回滾整批，超過大小上限的刷新會移除同 key 的舊 stale 條目。
+- **Rule provider／重載順序：** 相同設定指紋的 file／http rule provider 在重載間重用（最多 256 個；指紋涵蓋 type、behavior、format、解析後 path、url、proxy、header、interval、size-limit、payload、bundle path 與 parse callback），重用時不重啟 watcher、不重讀檔案或 URL；`updateRules` 延後至所有 provider `Initial()` 完成後才原子替換，避免新規則暫時看到空的 RULE-SET provider；TUN 建立也延後至新規則與 rule provider 發布後，讓 route-address-set 能解析已初始化的 provider。重載成功後會從重用登錄移除已不在作用集合中的 provider，避免已移除／替換者連同 watcher／strategy 被保留；一次性的 HTTP provider 初次抓取失敗時會在後續重載重試。
+- **TPROXY／UDP NAT：** 以單次無配置走訪 control messages 同時取出 original destination 與 DSCP（IPv4／IPv6，直接讀 sockaddr），移除每封包 DSCP addition、已失效的 `RawDstAddr` 查詢與每封包 `lAddr` 位址配置；透明本地回覆 socket 改透過 `RawConn` 讀取，空閒等待時才不佔用 16 KiB 緩衝區（可讀時取得 pooled buffer，EAGAIN 時歸還），回覆資料較大時才放大 buffer；本地回覆連線 key 改 `netip.AddrPort`，touch callback 直接綁定 socket 而不查找 NAT table；NAT hit slot 改以完整 flow key 雜湊，避免共用來源埠的 client 碰撞。每 flow `PacketSender` 佇列由 128 降為 32（`with_low_memory` 16）並記錄滿佇列丟棄；新增全表透明本地 UDP socket 上限 2048（低記憶體 1024，含 pending 預留），保留每 flow 256 LRU 與 2 分鐘 idle TTL，超限時丟棄該回覆封包但保留 flow；全域滿載時會先回收此 flow 及其他 flow 的 idle socket，flow 已達每 flow 上限時先在預約前淘汰 LRU，不再先拒絕；idle／LRU 時間改以 table-relative、保留 monotonic 的讀數比較，避免牆鐘校時造成誤淘汰。
+- **Kernel DIRECT：** production tunnel 實作 `RuleProviderReferenced`，修正 TUN guard 的型別斷言，未被任何作用中規則引用的 rule-provider 更新不再 flush 已學習狀態；controller 以 decision delta 記錄 DIRECT／PROXY 變化，`IPSet` 建構、排序與比較移到 publishLoop 在 `c.mu` 外執行（合併過期 generation，保留 snapshot fallback）；production TUN 啟用 `ConcurrentClassifier` 讓觀察可並行分類，Close 仍等待所有進行中的 classifier；每個位址 host 上限 256，避免大量 host 共用 CDN／anycast 位址造成無界掃描；eBPF LPM 重用 scratch map、無實際變更不翻 generation，listener 快取上次 DIRECT ranges 避免重複 `Ranges()`。
+- **Traffic Control／Aster／API／log：** Traffic Control record admission 改 16 個 shard 計數搭配 retire／resume barrier，不再讓所有 `Session.Record` 共用一個 cache line；report series 依 binding 快取指標並以 detached 標記驗證，quota bucket 快取於 policy state，單一 policy 的 `AllowPacket` 改用 `AllowN`（多 policy 保留 rollback），無 limiter／quota-only 綁定跳過不必要工作；Store.Save 以增量 key／raw length 追蹤取代整桶掃描，快取 store size／uncompressed 計數，週期 `.bak` 快照改在背景以 bbolt 快照執行；Aster 流量 checkpoint 跳過重複 load／validate，primary 每次原子寫入、`.bak` 於首次及每 12 次刷新，結構變更仍驗證並雙寫；Proxy JSON 直接附加 extras 而不 map round-trip，空歷史共用空值；log observable 新增 `SubscribeFiltered`，等級在進入緩衝前過濾，`/logs` 直接讀 subscription，不再多一層 goroutine／channel；flush 後即失效 quota bucket 快取避免重複扣減 rolling，報表淘汰以 dirtySeq 重新驗證掃描後的 candidate 避免丟失並行寫入，log 訂閱先更新等級快門再向 observable 註冊。
+- **出站／OpenWrt：** OpenVPN UDP 讀取共用 64 KiB scratch、封包改由 mux 消費者釋放的 pooled buffer，TCP frame payload 改 pooled，AEAD per-epoch 重用 Seal／Open scratch 與 AD（CBC 在回收輸入前 detach，含零長度 plaintext 切片）；AnyTLS SYNACK watchdog 改 `time.AfterFunc`；XHTTP packet-up 直接切分上傳 slice、flush 後釋放超過 64 KiB 的長大緩衝，`with_low_memory` 下 session／global／default upload queue 改 8／32／8 MiB（標準 32／128／32）；Hysteria2 在 `with_low_memory` 且選項為 0 時套用 stream／connection receive window 2／8 MiB 預設（明確選項保留）；MASQUE h2 DATAGRAM 重用 varint reader、接收與傳送緩衝；OpenWrt Makefile 新增 `ASTER_CORE_GO_TAGS`、`ASTER_CORE_LOW_MEMORY`、`ASTER_CORE_UPX` 可覆寫選項（預設 `with_gvisor` 與 UPX）。
+- **CI：** race job 納入本次新增並行測試的套件（adapter、fakeip、cachefile、trafficcontrol、tunnel、outbound transports、sing_tun 等）。
+
+### 相容性注意
+
+- 持久化 fake-IP 寫入為 write-behind（約 10ms 合併）；正常關機、重載與 `Sync` 會 flush，但行程在窗內被強制終止可能遺失最後少數新配置。記憶體索引只是快取，冷查詢仍由 bbolt read-through。
+- 指紋相同的 rule provider 會跨重載重用，不重新建立 watcher 或重讀檔案／URL；檔案內容或遠端 URL 的後續變更仍由既有 watcher／pull loop 更新。
+- 估計超過約 4 KiB 的 DNS 回應不進入 message cache。
+- TPROXY 已建立 UDP flow 不逐封包檢查 fake-IP mapping（建立時已檢查且 NAT mapping 固定）；每 flow 送出佇列滿時（預設 32，低記憶體 16）在 dial／處理跟上之前會丟棄新封包並計入 `droppedFull`。透明本地 UDP socket 超過全表 2048（低記憶體 1024）時，新目的地的回覆封包會暫時丟棄直到有 socket 釋放；每 flow 仍限制 256 個。
+- Traffic Control 與 Aster 的 `.bak` 不再於每個 checkpoint 同步刷新：Aster 流量 checkpoint 於首次及每 12 次更新 `.bak`（primary 仍每次更新），結構或設定變更仍同步雙寫；Traffic Control 週期備份改為背景執行。
+- Hysteria2 低記憶體 receive window 預設只套用於對應選項為 0 時；`with_low_memory` 下 XHTTP 上傳佇列與 NAT／PacketSender 上限較低。
 
 ## 未發布｜2026-12-16 長時間執行延遲與記憶體成長修正
 

@@ -108,7 +108,8 @@ func (bp *baseProvider) Strategy() any {
 type ruleSetProvider struct {
 	baseProvider
 	*resource.Fetcher[ruleStrategy]
-	format P.RuleFormat
+	format      P.RuleFormat
+	initialized atomic.Bool
 }
 
 type RuleSetProvider struct {
@@ -118,11 +119,24 @@ type RuleSetProvider struct {
 
 func (rp *ruleSetProvider) Initial() error {
 	if rp.Fetcher.Started() {
-		// Reused across config reloads: the file watcher or pull loop is
-		// already running and the parsed strategy is current.
-		return nil
+		// Reused across config reloads: skip the second full read once an
+		// initial fetch has succeeded. A provider whose initial fetch failed
+		// normally recovers through its file watcher or pull loop; when no
+		// automatic refresher exists (one-shot HTTP provider), retry Update so
+		// it is not stuck with an empty strategy across reloads.
+		if rp.initialized.Load() || rp.Fetcher.Refreshing() {
+			return nil
+		}
+		_, _, err := rp.Fetcher.Update()
+		if err == nil {
+			rp.initialized.Store(true)
+		}
+		return err
 	}
 	_, err := rp.Fetcher.Initial()
+	if err == nil {
+		rp.initialized.Store(true)
+	}
 	return err
 }
 

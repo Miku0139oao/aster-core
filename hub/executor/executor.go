@@ -53,6 +53,10 @@ import (
 // could roll back another request's applied settings.
 var mux sync.Mutex
 
+// reCreateTun is a test seam for asserting the rule-provider snapshot is
+// published before TUN route-address-set setup.
+var reCreateTun = listener.ReCreateTun
+
 // ParseError reports a configuration that could not be read or parsed. Callers
 // use it to distinguish invalid input from a failure to apply a valid config.
 type ParseError struct {
@@ -177,7 +181,6 @@ func applyConfigLocked(cfg *config.Config, force bool) error {
 	// must still be applied: skipping it leaves proxy providers unloaded and the
 	// tun, tunnel and inner listeners bound to the retired configuration.
 	inboundErr := updateInbounds(cfg, force)
-	tunErr := updateTun(cfg.General) // tun should not care "force"
 	updateIPTables(cfg)
 	updateTunnels(cfg.Tunnels)
 
@@ -193,6 +196,10 @@ func applyConfigLocked(cfg *config.Config, force bool) error {
 	// were still loading; the previous rule snapshot stays consistent until
 	// the atomic swap here.
 	updateRules(cfg.Rules, cfg.SubRules, cfg.RuleProviders)
+	// TUN creation resolves route-address-set names against the published
+	// rule-provider snapshot and reads their initialized strategies, so it must
+	// run after updateRules (yet before OnRunning starts handling traffic).
+	tunErr := updateTun(cfg.General) // tun should not care "force"
 	runtime.GC()
 	tunnel.OnRunning()
 	resumed = true
@@ -341,7 +348,7 @@ func updateListeners(general *config.General, listeners map[string]C.InboundList
 }
 
 func updateTun(general *config.General) error {
-	return listener.ReCreateTun(general.Tun, tunnel.Tunnel)
+	return reCreateTun(general.Tun, tunnel.Tunnel)
 }
 
 func updateExperimental(c *config.Experimental) {

@@ -141,3 +141,16 @@ func TestFakeIPDisableMapping(t *testing.T) {
 		})
 	}
 }
+
+func TestFakeIPRootQueryReturnsEmptyAnswer(t *testing.T) {
+	h, _ := newFakeIPMappingHandler(t, false)
+	request := new(D.Msg)
+	request.SetQuestion(".", D.TypeA)
+	response, err := h(icontext.NewDNSContext(context.Background()), request)
+	if err != nil {
+		t.Fatalf("root query: %v", err)
+	}
+	if response == nil || len(response.Answer) != 0 {
+		t.Fatalf("root query answer = %v, want empty answer", response)
+	}
+}

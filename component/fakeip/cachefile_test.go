@@ -206,3 +206,50 @@ func TestCachefileStoreFlushDropsPendingAndResetsIndex(t *testing.T) {
 		t.Fatalf("flushed reverse mapping resurrected in bbolt as %q", host)
 	}
 }
+
+func TestCachefileStoreClearsNegativeEntriesWithoutUnboundedOrderGrowth(t *testing.T) {
+	_, store, _ := newStatsCachefileStore(t, "198.18.0.0/16")
+	t.Cleanup(func() { _ = store.Sync() })
+
+	for i := 0; i < 5000; i++ {
+		host := fmt.Sprintf("neg-%d.example.com", i)
+		ip := netip.AddrFrom4([4]byte{198, 18, byte(i >> 8), byte(i)})
+		if _, ok := store.GetByHost(host); ok {
+			t.Fatalf("unexpected host hit for %s", host)
+		}
+		if _, ok := store.GetByIP(ip); ok {
+			t.Fatalf("unexpected IP hit for %s", ip)
+		}
+		store.PutPair(host, ip)
+	}
+
+	store.mu.RLock()
+	hostOrder := len(store.negHostList) - store.negHostHead
+	ipOrder := len(store.negOrder) - store.negHead
+	hostNeg, ipNeg := len(store.negHost), len(store.negativeIP)
+	store.mu.RUnlock()
+	assert.Zero(t, hostNeg)
+	assert.Zero(t, ipNeg)
+	assert.LessOrEqual(t, hostOrder, 2*hostNeg+64, "cleared negative host order must stay bounded")
+	assert.LessOrEqual(t, ipOrder, 2*ipNeg+64, "cleared negative IP order must stay bounded")
+}
+
+func TestCachefileStoreEmptyHostDoesNotPoisonWriteBehindBatch(t *testing.T) {
+	_, store, cache := newStatsCachefileStore(t, "198.18.0.0/16")
+	store.flushDelay = time.Hour
+
+	emptyIP := netip.MustParseAddr("198.18.0.4")
+	validIP := netip.MustParseAddr("198.18.0.5")
+	store.PutPair("", emptyIP)
+	store.PutPair("batch.example.com", validIP)
+	if err := store.Sync(); err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+	raw := cache.FakeIpStore()
+	if got, ok := raw.GetByHost("batch.example.com"); !ok || got != validIP {
+		t.Fatalf("persisted mapping after empty-host batch = %v,%v; want %v", got, ok, validIP)
+	}
+	if host, ok := raw.GetByIP(validIP); !ok || host != "batch.example.com" {
+		t.Fatalf("persisted reverse mapping = %q,%v", host, ok)
+	}
+}

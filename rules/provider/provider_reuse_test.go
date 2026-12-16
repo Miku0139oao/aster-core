@@ -1,6 +1,8 @@
 package provider
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -95,4 +97,104 @@ func TestParseRuleProviderReusesUnchangedProvider(t *testing.T) {
 	require.NotSame(t, p1, p4)
 	require.NoError(t, p4.Initial())
 	require.Equal(t, P.Rule, p4.Type())
+}
+
+func TestReusableRuleProviderRetainsOnlyActiveProviders(t *testing.T) {
+	SetTunnel(tunnelPkg.Tunnel)
+	t.Cleanup(func() { SetTunnel(nil) })
+
+	oldHome := C.Path.HomeDir()
+	home := t.TempDir()
+	C.SetHomeDir(home)
+	t.Cleanup(func() { C.SetHomeDir(oldHome) })
+
+	if err := os.WriteFile(filepath.Join(home, "retain-rules.yaml"), []byte(
+		"payload:\n  - IP-CIDR,12.0.0.0/8,DIRECT\n",
+	), 0o600); err != nil {
+		t.Fatalf("write retain-rules.yaml: %v", err)
+	}
+
+	noBundle := func(string) resource.BundleFile { return nil }
+	parse := func(tp, payload, target string, params []string, subRules map[string][]C.Rule) (C.Rule, error) {
+		return reuseTestRule{payload: payload}, nil
+	}
+	mapping := map[string]any{
+		"type":     "file",
+		"behavior": "classical",
+		"format":   "yaml",
+		"path":     "retain-rules.yaml",
+	}
+	name := "retain-" + strings.ReplaceAll(t.Name(), "/", "-")
+
+	p1Raw, err := ParseRuleProvider(name, mapping, parse, noBundle)
+	require.NoError(t, err)
+	p1 := p1Raw.(*RuleSetProvider)
+	require.NoError(t, p1.Initial())
+	t.Cleanup(func() { _ = p1.Close() })
+
+	// Re-parsing before pruning still reuses the active provider.
+	p2Raw, err := ParseRuleProvider(name, mapping, parse, noBundle)
+	require.NoError(t, err)
+	require.Same(t, p1, p2Raw.(*RuleSetProvider))
+
+	// Retaining a new active set that no longer contains p1 releases the
+	// registry reference, so a later parse builds a fresh provider.
+	RetainReusableRuleProviders(map[string]P.RuleProvider{})
+	p3Raw, err := ParseRuleProvider(name, mapping, parse, noBundle)
+	require.NoError(t, err)
+	p3 := p3Raw.(*RuleSetProvider)
+	t.Cleanup(func() { _ = p3.Close() })
+	require.NotSame(t, p1, p3)
+	require.NoError(t, p3.Initial())
+	require.Equal(t, 1, p3.Count())
+}
+
+func TestReusedRuleProviderRetriesFailedInitial(t *testing.T) {
+	SetTunnel(tunnelPkg.Tunnel)
+	t.Cleanup(func() { SetTunnel(nil) })
+
+	oldHome := C.Path.HomeDir()
+	home := t.TempDir()
+	C.SetHomeDir(home)
+	t.Cleanup(func() { C.SetHomeDir(oldHome) })
+
+	var serveValid atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !serveValid.Load() {
+			_, _ = w.Write([]byte("not-a-rule-provider"))
+			return
+		}
+		_, _ = w.Write([]byte("payload:\n  - IP-CIDR,13.0.0.0/8,DIRECT\n"))
+	}))
+	t.Cleanup(server.Close)
+
+	noBundle := func(string) resource.BundleFile { return nil }
+	parse := func(tp, payload, target string, params []string, subRules map[string][]C.Rule) (C.Rule, error) {
+		return reuseTestRule{payload: payload}, nil
+	}
+	name := "retry-" + strings.ReplaceAll(t.Name(), "/", "-")
+	mapping := map[string]any{
+		"type":     "http",
+		"behavior": "classical",
+		"format":   "yaml",
+		"url":      server.URL + "/rules.yaml",
+		"interval": 0,
+	}
+	p1Raw, err := ParseRuleProvider(name, mapping, parse, noBundle)
+	require.NoError(t, err)
+	p1 := p1Raw.(*RuleSetProvider)
+	t.Cleanup(func() { _ = p1.Close() })
+
+	require.Error(t, p1.Initial())
+	require.Equal(t, 0, p1.Count())
+
+	serveValid.Store(true)
+	// A reused one-shot provider whose first Initial failed retries one
+	// Update instead of reporting success with an empty strategy.
+	p2Raw, err := ParseRuleProvider(name, mapping, parse, noBundle)
+	require.NoError(t, err)
+	p2 := p2Raw.(*RuleSetProvider)
+	require.Same(t, p1, p2)
+	require.NoError(t, p2.Initial())
+	require.Equal(t, 1, p2.Count())
 }

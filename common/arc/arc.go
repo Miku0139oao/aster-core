@@ -97,6 +97,36 @@ func (a *ARC[K, V]) setWithExpire(key K, value V, expires time.Time) {
 	a.req(ent)
 }
 
+// Delete removes key from the cache. Ghost history is cleared as well: the
+// standard ARC request cases assume ghost lists were built while the resident
+// set was full, and explicit deletion can leave ghosts with too few live
+// entries to evict, which would trip replace() on an empty list.
+func (a *ARC[K, V]) Delete(key K) {
+	a.mutex.Lock()
+	defer a.mutex.Unlock()
+
+	ent, ok := a.cache[key]
+	if !ok {
+		return
+	}
+	if !ent.ghost {
+		a.len--
+	}
+	ent.detach()
+	ent.ll = nil
+	ent.el = nil
+	delete(a.cache, key)
+
+	for e := a.b1.Front(); e != nil; e = e.Next() {
+		delete(a.cache, e.Value.key)
+	}
+	for e := a.b2.Front(); e != nil; e = e.Next() {
+		delete(a.cache, e.Value.key)
+	}
+	a.b1 = list.New[*entry[K, V]]()
+	a.b2 = list.New[*entry[K, V]]()
+}
+
 // Get retrieves a previously via Set inserted entry.
 // This optimizes future access to this entry (side effect).
 func (a *ARC[K, V]) Get(key K) (value V, ok bool) {

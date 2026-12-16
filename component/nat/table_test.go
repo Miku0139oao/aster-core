@@ -759,3 +759,96 @@ func TestLocalConnGlobalCapConcurrentAdmission(t *testing.T) {
 		t.Fatalf("local conn count after deletes = %d, want 0", got)
 	}
 }
+
+func TestLocalConnsAtGlobalCapReclaimIdleSockets(t *testing.T) {
+	table := New()
+	table.localConnMaxTotal = 1
+	table.localConnIdleTTL = time.Minute
+	table.localConnPruneInterval = 10 * time.Second
+	clock := time.Unix(3000, 0)
+	table.now = func() time.Time { return clock }
+
+	flowA := newLocalConnTestFlow(t, table)
+	flowB := C.UDPNatKey{AddrPort: netip.MustParseAddrPort("192.0.2.13:40003")}
+	if _, _, admitted := table.GetOrCreate(flowB, func() C.PacketSender { return nil }); !admitted {
+		t.Fatal("failed to create second NAT entry")
+	}
+	maker := localConnMaker(func(func()) (*net.UDPConn, error) { return newLoopbackUDP(t), nil })
+	first, err := table.GetOrCreateLocalConn(flowA, netip.MustParseAddrPort("198.51.100.1:53"), maker)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Flow A's socket is idle beyond the TTL while the table is at its global
+	// cap. A new destination on flow B must prune that idle socket instead of
+	// rejecting before any prune runs.
+	clock = clock.Add(61 * time.Second)
+	second, err := table.GetOrCreateLocalConn(flowB, netip.MustParseAddrPort("198.51.100.2:53"), maker)
+	if err != nil {
+		t.Fatalf("new destination at global cap with idle sockets: %v", err)
+	}
+	if !localConnClosed(t, first) {
+		t.Fatal("idle socket on another flow was not reclaimed")
+	}
+	if localConnClosed(t, second) {
+		t.Fatal("newly created socket was closed")
+	}
+	if got := table.LocalConnCount(); got != 1 {
+		t.Fatalf("local conn count = %d, want 1", got)
+	}
+	if got := table.LocalConnRejected(); got != 0 {
+		t.Fatalf("local conn rejected = %d, want 0", got)
+	}
+	table.Delete(flowA)
+	table.Delete(flowB)
+}
+
+func TestLocalConnsPerFlowLRUEvictsBeforeGlobalReservation(t *testing.T) {
+	table := New()
+	table.localConnMaxTotal = 2
+	table.localConnMaxPerFlow = 1
+	table.localConnIdleTTL = time.Hour
+	clock := time.Unix(4000, 0)
+	table.now = func() time.Time { return clock }
+
+	flowA := newLocalConnTestFlow(t, table)
+	flowB := C.UDPNatKey{AddrPort: netip.MustParseAddrPort("192.0.2.14:40004")}
+	if _, _, admitted := table.GetOrCreate(flowB, func() C.PacketSender { return nil }); !admitted {
+		t.Fatal("failed to create second NAT entry")
+	}
+	maker := localConnMaker(func(func()) (*net.UDPConn, error) { return newLoopbackUDP(t), nil })
+	connA, err := table.GetOrCreateLocalConn(flowA, netip.MustParseAddrPort("198.51.100.1:53"), maker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	connB, err := table.GetOrCreateLocalConn(flowB, netip.MustParseAddrPort("198.51.100.2:53"), maker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := table.LocalConnCount(); got != 2 {
+		t.Fatalf("local conn count = %d, want 2", got)
+	}
+
+	// Both the table-wide and flow A's per-flow caps are full. Replacing flow
+	// A's LRU destination must free its own reservation before the global
+	// admission check rather than failing with ErrLocalConnLimit.
+	clock = clock.Add(time.Second)
+	replacement, err := table.GetOrCreateLocalConn(flowA, netip.MustParseAddrPort("198.51.100.3:53"), maker)
+	if err != nil {
+		t.Fatalf("replacement at per-flow and global cap: %v", err)
+	}
+	if !localConnClosed(t, connA) {
+		t.Fatal("LRU socket on flow A was not evicted")
+	}
+	if localConnClosed(t, replacement) || localConnClosed(t, connB) {
+		t.Fatal("live socket was closed during replacement")
+	}
+	if got := table.LocalConnCount(); got != 2 {
+		t.Fatalf("local conn count after replacement = %d, want 2", got)
+	}
+	if got := table.LocalConnRejected(); got != 0 {
+		t.Fatalf("local conn rejected = %d, want 0", got)
+	}
+	table.Delete(flowA)
+	table.Delete(flowB)
+}

@@ -98,10 +98,38 @@ func delByIPBucket(bucket *bbolt.Bucket, ip netip.Addr) error {
 	return err
 }
 
-// ApplyBatch applies all ops in one bbolt update transaction. It returns nil
-// without touching the DB when the cache file is unavailable or ops is empty.
+// validFakeIPOp reports whether op has the keys bbolt requires. A single
+// invalid op used to make bucket.Put return ErrKeyRequired and roll back the
+// whole coalesced batch, losing unrelated mappings queued in the same flush.
+func validFakeIPOp(op FakeIPOp) bool {
+	if !op.IP.IsValid() {
+		return false
+	}
+	switch op.Kind {
+	case FakeIPPutHost, FakeIPPutIP, FakeIPPutPair:
+		return op.Host != ""
+	case FakeIPDelIP:
+		return true
+	default:
+		return false
+	}
+}
+
+// ApplyBatch applies all valid ops in one bbolt update transaction. It returns
+// nil without touching the DB when the cache file is unavailable or no op is
+// valid.
 func (c *FakeIpStore) ApplyBatch(ops []FakeIPOp) error {
 	if c == nil || c.DB == nil || len(ops) == 0 {
+		return nil
+	}
+	hasValid := false
+	for _, op := range ops {
+		if validFakeIPOp(op) {
+			hasValid = true
+			break
+		}
+	}
+	if !hasValid {
 		return nil
 	}
 	err := c.DB.Update(func(t *bbolt.Tx) error {
@@ -110,6 +138,10 @@ func (c *FakeIpStore) ApplyBatch(ops []FakeIPOp) error {
 			return err
 		}
 		for _, op := range ops {
+			if !validFakeIPOp(op) {
+				log.Debugln("[CacheFile] skip invalid fake-ip cache op kind=%d host=%q ip=%v", op.Kind, op.Host, op.IP)
+				continue
+			}
 			switch op.Kind {
 			case FakeIPPutHost:
 				err = putHostBucket(bucket, op.Host, op.IP)
@@ -119,8 +151,6 @@ func (c *FakeIpStore) ApplyBatch(ops []FakeIPOp) error {
 				err = putPairBucket(bucket, op.Host, op.IP)
 			case FakeIPDelIP:
 				err = delByIPBucket(bucket, op.IP)
-			default:
-				continue
 			}
 			if err != nil {
 				return err

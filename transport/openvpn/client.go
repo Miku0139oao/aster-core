@@ -282,8 +282,10 @@ func (c *Client) ReadIPPacket(ctx context.Context) ([]byte, error) {
 		}
 		// AEAD decryption allocates a fresh plaintext buffer, so the pooled
 		// input can be recycled immediately. CBC decryption (and pass-through
-		// LZO) return a slice aliasing the input; detach it before recycling.
-		if pooled && data.recvAEAD == nil && len(plain) > 0 {
+		// LZO) return a slice aliasing the input; detach it before recycling,
+		// including the zero-length plaintext case (len==0, cap>0) whose slice
+		// still references the pooled backing array.
+		if pooled && data.recvAEAD == nil {
 			plain = append([]byte(nil), plain...)
 		}
 		releasePooledPacket(packet, pooled)

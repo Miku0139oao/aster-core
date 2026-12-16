@@ -231,3 +231,66 @@ func TestQuotaOnlyWaitAndAllowAvoidLimiterWork(t *testing.T) {
 	require.NoError(t, session.Wait(context.Background(), Upload, 1500))
 	require.True(t, session.AllowPacket(Upload, 1500))
 }
+
+func TestQuotaPruneInvalidatesCachedBucketBeforeNextRecord(t *testing.T) {
+	manager := NewManager()
+	now := time.Date(2026, time.August, 6, 12, 0, 0, 0, time.UTC)
+	manager.now = func() time.Time { return now }
+	policy := newRuntimePolicy(Policy{
+		ID: "q", Kind: PolicyGlobal, Enabled: true,
+		Quota: QuotaConfig{TotalBytes: 100, Window: time.Hour},
+	}, &policyState{})
+	policy.record(Upload, 90, time.Date(2026, time.August, 6, 12, 0, 0, 0, time.UTC))
+
+	// Move past the rolling window so refreshQuota prunes the 12:00 bucket
+	// that is still held in the cached-bucket fields.
+	now = time.Date(2026, time.August, 6, 13, 1, 30, 0, time.UTC)
+	policy.refreshQuota(now)
+	policy.state.mu.Lock()
+	require.Zero(t, policy.state.rolling.UploadBytes, "pruned bucket must leave rolling at zero")
+	policy.state.mu.Unlock()
+	require.False(t, policy.state.OverQuota.Load())
+
+	// A record in a later bucket must not flush/subtract the deleted bucket a
+	// second time (which previously yielded rolling=-70 for 20 new bytes).
+	now = time.Date(2026, time.August, 6, 13, 5, 0, 0, time.UTC)
+	policy.record(Upload, 20, now)
+	policy.state.mu.Lock()
+	require.Equal(t, int64(20), policy.state.rolling.UploadBytes)
+	_, oldBucket := policy.state.Buckets[time.Date(2026, time.August, 6, 12, 0, 0, 0, time.UTC).Unix()]
+	require.False(t, oldBucket, "pruned bucket was resurrected by the cache flush")
+	policy.state.mu.Unlock()
+	require.False(t, policy.state.OverQuota.Load())
+
+	policy.record(Upload, 150, now)
+	policy.state.mu.Lock()
+	require.Equal(t, int64(170), policy.state.rolling.UploadBytes)
+	policy.state.mu.Unlock()
+	require.True(t, policy.state.OverQuota.Load(), "quota must trigger after the pruned window roll-forward")
+}
+
+func TestReportEvictionSkipsSeriesUpdatedAfterScan(t *testing.T) {
+	manager := NewManager()
+	oldSeries := &reportSeries{Key: "old", Updated: 10, Hourly: map[int64]Counters{}, Daily: map[int64]Counters{}, Monthly: map[int64]Counters{}, Rolled: map[int64]bool{}}
+	newerSeries := &reportSeries{Key: "newer", Updated: 15, Hourly: map[int64]Counters{}, Daily: map[int64]Counters{}, Monthly: map[int64]Counters{}, Rolled: map[int64]bool{}}
+	manager.reports = map[string]*reportSeries{"old": oldSeries, "newer": newerSeries}
+
+	candidates := manager.reportSeriesCandidatesLocked()
+	require.Len(t, candidates, 2)
+	require.Equal(t, "old", candidates[0].key)
+
+	// Simulate a cached report writer updating the scanned oldest candidate
+	// after the scan but before the evictor detaches it.
+	oldSeries.mu.Lock()
+	oldSeries.Hourly[1] = Counters{UploadBytes: 7}
+	oldSeries.Updated = 20
+	oldSeries.dirtySeq++
+	oldSeries.mu.Unlock()
+
+	require.False(t, manager.detachScannedReportSeriesLocked(candidates[0]), "stale candidate must not be detached")
+	require.Contains(t, manager.reports, "old")
+
+	require.True(t, manager.evictOldestReportSeriesLocked())
+	require.Contains(t, manager.reports, "old", "freshly updated series must survive eviction")
+	require.NotContains(t, manager.reports, "newer")
+}

@@ -13,6 +13,7 @@ import (
 
 	"github.com/Miku0139oao/aster-core/component/profile/cachefile"
 	C "github.com/Miku0139oao/aster-core/constant"
+	LC "github.com/Miku0139oao/aster-core/listener/config"
 	RC "github.com/Miku0139oao/aster-core/rules/common"
 	"github.com/Miku0139oao/aster-core/tunnel"
 
@@ -181,4 +182,72 @@ rules:
 	require.Equal(t, 1, provider.Count(), "published rule provider must already have its strategy")
 	matches := provider.Match(&C.Metadata{Host: "slow.example.com"}, C.RuleMatchHelper{})
 	require.True(t, matches, "RULE-SET must match immediately after the new rules are published")
+}
+
+// TestApplyConfigCreatesTunAfterRuleProvidersPublished pins that TUN
+// route-address-set setup sees the new initialized rule-provider snapshot:
+// sing_tun.New fails with "rule-set not found" when updateTun runs first.
+func TestApplyConfigCreatesTunAfterRuleProvidersPublished(t *testing.T) {
+	home := t.TempDir()
+	originalHome := C.Path.HomeDir()
+	C.SetHomeDir(home)
+	t.Cleanup(func() { C.SetHomeDir(originalHome) })
+
+	require.NoError(t, os.WriteFile(filepath.Join(home, "tun-routes.yaml"), []byte(
+		"payload:\n  - 10.42.0.0/16\n",
+	), 0o600))
+
+	previousMode := tunnel.Mode()
+	previousProxies := tunnel.Proxies()
+	previousProviders := tunnel.Providers()
+	previousRules := tunnel.Rules()
+	previousRuleProviders := tunnel.RuleProviders()
+	previousReCreateTun := reCreateTun
+	t.Cleanup(func() {
+		reCreateTun = previousReCreateTun
+		tunnel.UpdateProxies(previousProxies, previousProviders)
+		tunnel.UpdateRules(previousRules, nil, previousRuleProviders)
+		tunnel.SetMode(previousMode)
+	})
+
+	cfg, err := ParseWithBytes([]byte(`mode: rule
+log-level: warning
+profile:
+  store-selected: false
+dns:
+  enable: false
+rule-providers:
+  tun-routes:
+    type: file
+    behavior: ipcidr
+    format: yaml
+    path: tun-routes.yaml
+tun:
+  enable: true
+  auto-route: true
+  auto-redirect: true
+  route-address-set:
+    - tun-routes
+rules:
+  - RULE-SET,tun-routes,DIRECT
+  - MATCH,DIRECT
+`))
+	require.NoError(t, err)
+
+	tunCalls := 0
+	reCreateTun = func(tunConfig LC.Tun, _ C.Tunnel) error {
+		tunCalls++
+		require.True(t, tunConfig.Enable)
+		require.Equal(t, []string{"tun-routes"}, tunConfig.RouteAddressSet)
+		providers := tunnel.RuleProviders()
+		provider, loaded := providers["tun-routes"]
+		require.True(t, loaded, "TUN creation must see the published rule providers")
+		require.NotNil(t, provider)
+		require.Equal(t, 1, provider.Count(), "route-address-set provider must already be initialized")
+		require.Len(t, tunnel.Rules(), 2, "TUN creation must see the new rules snapshot")
+		return nil
+	}
+
+	require.NoError(t, ApplyConfig(cfg, true))
+	require.Equal(t, 1, tunCalls)
 }

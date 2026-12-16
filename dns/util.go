@@ -337,6 +337,10 @@ func putMsgToCache(c dnsCache, q D.Question, msg *D.Msg) {
 
 	key := cacheKey(q)
 	if !compactibleMessage(key.name, &tmp) && cacheEntryOverhead+len(key.name)+tmp.Len() > maxCacheEntryBytes {
+		// An expired small answer may still occupy this key; a successful
+		// oversized refresh must invalidate it instead of leaving stale data
+		// served indefinitely.
+		c.Delete(key)
 		if log.Enabled(log.DEBUG) {
 			log.Debugln("[DNS] skip caching large response for %s (%d bytes)", q.Name, tmp.Len())
 		}

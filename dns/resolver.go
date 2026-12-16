@@ -34,6 +34,7 @@ type dnsCacheKey struct {
 type dnsCache interface {
 	GetWithExpire(key dnsCacheKey) (*D.Msg, time.Time, bool)
 	SetWithExpire(key dnsCacheKey, value *D.Msg, expire time.Time)
+	Delete(key dnsCacheKey)
 	Clear()
 }
 

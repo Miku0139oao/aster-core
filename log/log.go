@@ -85,13 +85,24 @@ func SubscribeLevel(minLevel LogLevel) observable.Subscription[Event] {
 	if minLevel > SILENT {
 		minLevel = SILENT
 	}
+	subscriberMu.Lock()
+	// Lower the dispatch gate before registering with the observable. Once
+	// SubscribeFiltered adds the subscriber, HasSubscribers() becomes true, so
+	// an event emitted before the final minimum is stored must already see a
+	// minimum that includes this subscriber or it would be dropped from logCh
+	// even though the subscriber's filter accepts it.
+	previousMin := LogLevel(subscriberMinLevel.Load())
+	if minLevel < previousMin {
+		subscriberMinLevel.Store(int32(minLevel))
+	}
 	sub, err := source.SubscribeFiltered(func(event Event) bool {
 		return event.LogLevel >= minLevel
 	})
 	if err != nil {
+		subscriberMinLevel.Store(int32(previousMin))
+		subscriberMu.Unlock()
 		return nil
 	}
-	subscriberMu.Lock()
 	subscriberLevels[sub] = minLevel
 	subscriberCounts[minLevel]++
 	subscriberMinLevel.Store(int32(minSubscriberLevelLocked()))

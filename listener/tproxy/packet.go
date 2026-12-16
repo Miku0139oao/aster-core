@@ -19,6 +19,7 @@ type packet struct {
 	buf       []byte
 	tunnel    C.Tunnel
 	additions []inbound.Addition
+	dscp      uint8
 	natKey    C.UDPNatKey
 }
 
@@ -102,7 +103,7 @@ func createOrGetLocalConn(c *packet, rAddr netip.AddrPort) (*net.UDPConn, error)
 // MakeLocalConn implements C.LocalConnMaker. The packet itself is the maker so
 // the reply path does not allocate a closure per datagram.
 func (c *packet) MakeLocalConn(rAddr netip.AddrPort, touch func()) (*net.UDPConn, error) {
-	conn, err := listenLocalConnWithTouch(rAddr, c.lAddr, c.tunnel, touch, c.additions...)
+	conn, err := listenLocalConnWithTouch(rAddr, c.lAddr, c.tunnel, touch, c.dscp, c.additions...)
 	if err != nil {
 		// rAddr and lAddr format identically to rAddr.String()/lAddr.String().
 		log.Errorln("listenLocalConn failed with error: %s, packet loss (rAddr[%T]=%s lAddr[%T]=%s)", err.Error(), rAddr, rAddr, c.lAddr, c.lAddr)
@@ -113,7 +114,7 @@ func (c *packet) MakeLocalConn(rAddr netip.AddrPort, touch func()) (*net.UDPConn
 // this function listen at rAddr
 // and send what received to program itself, then send to real remote
 func listenLocalConn(rAddr, lAddr netip.AddrPort, tunnel C.Tunnel, additions ...inbound.Addition) (*net.UDPConn, error) {
-	return listenLocalConnWithTouch(rAddr, lAddr, tunnel, nil, additions...)
+	return listenLocalConnWithTouch(rAddr, lAddr, tunnel, nil, 0, additions...)
 }
 
 func acquireLocalReadBuf() []byte {
@@ -124,7 +125,7 @@ func releaseLocalReadBuf(buf []byte) {
 	_ = pool.Put(buf)
 }
 
-func listenLocalConnWithTouch(rAddr, lAddr netip.AddrPort, tunnel C.Tunnel, onRead func(), additions ...inbound.Addition) (*net.UDPConn, error) {
+func listenLocalConnWithTouch(rAddr, lAddr netip.AddrPort, tunnel C.Tunnel, onRead func(), dscp uint8, additions ...inbound.Addition) (*net.UDPConn, error) {
 	lc, err := dialUDP("udp", rAddr, lAddr)
 	if err != nil {
 		return nil, err
@@ -150,7 +151,7 @@ func listenLocalConnWithTouch(rAddr, lAddr netip.AddrPort, tunnel C.Tunnel, onRe
 			}
 			// since following localPackets are pass through this socket which listen rAddr
 			// I choose current listener as packet's packet conn
-			handlePacketConn(lc, tunnel, buf, lAddr, rAddr, 0, additions...)
+			handlePacketConn(lc, tunnel, buf, lAddr, rAddr, dscp, additions...)
 		}
 	}()
 	return lc, nil

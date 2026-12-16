@@ -150,17 +150,21 @@ func TestHandleUDPConnLoadedFlowSkipsFakeIPLookup(t *testing.T) {
 	setupPrecheckUDPTest(t, adapter, mapper)
 
 	const packets = 50
+	deadline := time.Now().Add(2 * time.Second)
 	for i := 0; i < packets; i++ {
 		metadata := newPrecheckMetadata(55231, fakeIP, 5353)
 		handleUDPConn(C.NewPacketAdapter(&precheckPacket{
 			data:  []byte{1},
 			local: net.UDPAddrFromAddrPort(netip.MustParseAddrPort("192.168.1.128:55231")),
 		}, metadata))
-	}
-
-	deadline := time.Now().Add(2 * time.Second)
-	for pc.writes.Load() < packets && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
+		// The sender queue is deliberately small and non-blocking (drops when
+		// full), so drain each packet before enqueueing the next one.
+		for pc.writes.Load() < int64(i+1) && time.Now().Before(deadline) {
+			time.Sleep(time.Millisecond)
+		}
+		if pc.writes.Load() < int64(i+1) {
+			break
+		}
 	}
 	key := C.NewPacketAdapter(&precheckPacket{
 		data:  []byte{1},

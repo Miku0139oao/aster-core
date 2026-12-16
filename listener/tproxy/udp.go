@@ -109,6 +109,7 @@ func handlePacketConn(pc net.PacketConn, tunnel C.Tunnel, buf []byte, lAddr, rAd
 		buf:       buf,
 		tunnel:    tunnel,
 		additions: additions,
+		dscp:      dscp,
 	}
 	pkt.setLocalAddr(lAddr)
 	packet, metadata := inbound.NewPacket(target, pkt, C.TPROXY, additions...)

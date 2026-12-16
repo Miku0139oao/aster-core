@@ -94,3 +94,42 @@ func TestMsgCacheKeepsStaleSemanticsForSmallEntries(t *testing.T) {
 		})
 	}
 }
+
+func TestMsgCacheOversizedRefreshInvalidatesOldEntry(t *testing.T) {
+	for _, algorithm := range []string{"lru", "arc"} {
+		t.Run(algorithm, func(t *testing.T) {
+			cache := Config{CacheAlgorithm: algorithm}.newCache()
+			mc := cache.(*msgCache)
+
+			q := D.Question{Name: "grow.example.", Qtype: D.TypeTXT, Qclass: D.ClassINET}
+			putMsgToCache(cache, q, newTXTAnswerMsg(q.Name, []string{"small"}))
+			entry, _, hit := mc.inner.GetWithExpire(cacheKey(q))
+			if !hit || entry == nil {
+				t.Fatal("small response was not cached")
+			}
+			// Age the entry like an expired stale answer waiting for refresh.
+			mc.inner.SetWithExpire(cacheKey(q), entry, time.Now().Add(-time.Hour))
+
+			largeChunks := make([]string, 40)
+			for i := range largeChunks {
+				largeChunks[i] = strings.Repeat("a", 250)
+			}
+			putMsgToCache(cache, q, newTXTAnswerMsg(q.Name, largeChunks))
+
+			if _, _, hit := getMsgFromCache(cache, q); hit {
+				t.Fatal("oversized refresh left the expired cached answer readable")
+			}
+			if _, _, hit := mc.inner.GetWithExpire(cacheKey(q)); hit {
+				t.Fatal("oversized refresh left the old entry in the inner cache")
+			}
+
+			// The direct SetWithExpire path must also invalidate a prior entry.
+			q2 := D.Question{Name: "direct-grow.example.", Qtype: D.TypeTXT, Qclass: D.ClassINET}
+			putMsgToCache(cache, q2, newTXTAnswerMsg(q2.Name, []string{"small"}))
+			cache.SetWithExpire(cacheKey(q2), newTXTAnswerMsg(q2.Name, largeChunks), time.Now().Add(time.Minute))
+			if _, _, hit := getMsgFromCache(cache, q2); hit {
+				t.Fatal("direct oversized SetWithExpire left the old entry cached")
+			}
+		})
+	}
+}

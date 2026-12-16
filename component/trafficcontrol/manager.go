@@ -1064,6 +1064,12 @@ func flushPolicyBucketCache(state *policyState) {
 		state.Buckets = make(map[int64]Counters)
 	}
 	state.Buckets[state.cachedBucketStart] = state.cachedBucket
+	// The cached bucket has been committed to the map. Keeping the cache
+	// valid would let a later pruneFlush write the same bucket back after it
+	// was deleted and subtract its bytes from rolling a second time.
+	state.cachedBucketValid = false
+	state.cachedBucketStart = 0
+	state.cachedBucket = Counters{}
 }
 
 func sumBuckets(buckets map[int64]Counters) Counters {
@@ -1263,37 +1269,83 @@ func (m *Manager) trimReportsToStoreLimitLocked(checkpoint int64) error {
 	}
 }
 
+type reportSeriesCandidate struct {
+	key     string
+	updated int64
+	seq     uint64
+}
+
+// reportSeriesCandidatesLocked snapshots every series' Updated/dirtySeq under
+// its own mutex. Callers hold reportsMu for writing while they scan and evict.
+func (m *Manager) reportSeriesCandidatesLocked() []reportSeriesCandidate {
+	candidates := make([]reportSeriesCandidate, 0, len(m.reports))
+	for key, series := range m.reports {
+		series.mu.Lock()
+		updated, seq := series.Updated, series.dirtySeq
+		series.mu.Unlock()
+		candidates = append(candidates, reportSeriesCandidate{key: key, updated: updated, seq: seq})
+	}
+	sort.Slice(candidates, func(i, j int) bool {
+		if candidates[i].updated != candidates[j].updated {
+			return candidates[i].updated < candidates[j].updated
+		}
+		return candidates[i].key < candidates[j].key
+	})
+	return candidates
+}
+
+// detachScannedReportSeriesLocked removes candidate only if no cached write
+// changed its dirtySeq since the scan. Cached report writes take only
+// series.mu, so without this recheck a write racing an eviction/drop scan could
+// be applied to a series that is then detached and deleted as "oldest".
+// The caller must hold reportsMu for writing.
+func (m *Manager) detachScannedReportSeriesLocked(candidate reportSeriesCandidate) bool {
+	series := m.reports[candidate.key]
+	if series == nil {
+		return false
+	}
+	series.mu.Lock()
+	if series.dirtySeq != candidate.seq {
+		series.mu.Unlock()
+		return false
+	}
+	series.detached = true
+	series.mu.Unlock()
+	delete(m.reports, candidate.key)
+	return true
+}
+
 func (m *Manager) dropOldestReportSeries() bool {
 	m.reportsMu.Lock()
 	defer m.reportsMu.Unlock()
 	if len(m.reports) == 0 {
 		return false
 	}
-	type candidate struct {
-		key     string
-		updated int64
-	}
-	candidates := make([]candidate, 0, len(m.reports))
-	for key, series := range m.reports {
-		series.mu.Lock()
-		updated := series.Updated
-		series.mu.Unlock()
-		candidates = append(candidates, candidate{key: key, updated: updated})
-	}
-	sort.Slice(candidates, func(i, j int) bool { return candidates[i].updated < candidates[j].updated })
-	count := (len(candidates) + 9) / 10
+	count := (len(m.reports) + 9) / 10
 	if count < 1 {
 		count = 1
 	}
-	for _, item := range candidates[:count] {
-		if series := m.reports[item.key]; series != nil {
-			series.mu.Lock()
-			series.detached = true
-			series.mu.Unlock()
+	removed := 0
+	for removed < count {
+		candidates := m.reportSeriesCandidatesLocked()
+		if len(candidates) == 0 {
+			break
 		}
-		delete(m.reports, item.key)
+		progress := false
+		for _, candidate := range candidates {
+			if removed >= count {
+				break
+			}
+			if m.detachScannedReportSeriesLocked(candidate) {
+				removed++
+				progress = true
+			}
+		}
+		if !progress {
+			break
+		}
 	}
-	return true
+	return removed > 0
 }
 
 func (m *Manager) cleanupOrphansLocked(retention time.Duration, now int64, keep map[string]struct{}) {
@@ -1405,32 +1457,24 @@ func (m *Manager) reportSeries(key string) *reportSeries {
 // stream of stale auto-generated dimension keys cannot permanently exhaust the
 // series budget and silently stop recording active policies.
 func (m *Manager) evictOldestReportSeriesLocked() bool {
-	if len(m.reports) == 0 {
-		return false
-	}
-	var oldestKey string
-	oldestUpdated := int64(math.MaxInt64)
-	found := false
-	for key, series := range m.reports {
-		series.mu.Lock()
-		updated := series.Updated
-		series.mu.Unlock()
-		if !found || updated < oldestUpdated || (updated == oldestUpdated && key < oldestKey) {
-			oldestKey = key
-			oldestUpdated = updated
-			found = true
+	for {
+		if len(m.reports) == 0 {
+			return false
 		}
+		candidates := m.reportSeriesCandidatesLocked()
+		if len(candidates) == 0 {
+			return false
+		}
+		for _, candidate := range candidates {
+			if m.detachScannedReportSeriesLocked(candidate) {
+				return true
+			}
+		}
+		// Every candidate was updated between the scan and detach (cached
+		// report writes do not hold reportsMu). Rescan instead of evicting a
+		// series that may have just received traffic.
+		goruntime.Gosched()
 	}
-	if !found {
-		return false
-	}
-	if series := m.reports[oldestKey]; series != nil {
-		series.mu.Lock()
-		series.detached = true
-		series.mu.Unlock()
-	}
-	delete(m.reports, oldestKey)
-	return true
 }
 
 // updateReportHourly applies one hourly increment for every key while holding

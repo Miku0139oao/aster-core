@@ -587,7 +587,30 @@ func (c *cachefileStore) addNegativeIPLocked(ip netip.Addr) {
 }
 
 func (c *cachefileStore) clearNegativeIPLocked(ip netip.Addr) {
+	if _, ok := c.negativeIP[ip]; !ok {
+		return
+	}
 	delete(c.negativeIP, ip)
+	c.compactNegativeIPOrderLocked()
+}
+
+// compactNegativeIPOrderLocked drops order entries that no longer reference a
+// live negative-cache entry. Clearing on Put and evicting at the cap keep the
+// map bounded, but the FIFO order slice would otherwise retain one stale entry
+// per cleared miss forever when the map itself stays small.
+func (c *cachefileStore) compactNegativeIPOrderLocked() {
+	live := len(c.negOrder) - c.negHead
+	if live <= 2*len(c.negativeIP)+64 {
+		return
+	}
+	dst := c.negOrder[:0]
+	for _, item := range c.negOrder[c.negHead:] {
+		if gen, ok := c.negativeIP[item.ip]; ok && gen == item.gen {
+			dst = append(dst, item)
+		}
+	}
+	c.negOrder = dst
+	c.negHead = 0
 }
 
 func (c *cachefileStore) addNegativeHostLocked(host string) {
@@ -615,7 +638,26 @@ func (c *cachefileStore) addNegativeHostLocked(host string) {
 }
 
 func (c *cachefileStore) clearNegativeHostLocked(host string) {
+	if _, ok := c.negHost[host]; !ok {
+		return
+	}
 	delete(c.negHost, host)
+	c.compactNegativeHostOrderLocked()
+}
+
+func (c *cachefileStore) compactNegativeHostOrderLocked() {
+	live := len(c.negHostList) - c.negHostHead
+	if live <= 2*len(c.negHost)+64 {
+		return
+	}
+	dst := c.negHostList[:0]
+	for _, item := range c.negHostList[c.negHostHead:] {
+		if gen, ok := c.negHost[item.host]; ok && gen == item.gen {
+			dst = append(dst, item)
+		}
+	}
+	c.negHostList = dst
+	c.negHostHead = 0
 }
 
 func (c *cachefileStore) resetIndexLocked() {

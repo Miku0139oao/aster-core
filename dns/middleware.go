@@ -401,6 +401,11 @@ func withFakeIP(skipper *fakeip.Skipper, fakePool *fakeip.Pool, fakePool6 *fakei
 			q := r.Question[0]
 
 			host := trimDots(q.Name)
+			if host == "" {
+				// Root queries have no hostname to map; allocating a fake IP
+				// would produce an unpersistable empty-key mapping.
+				return handleMsgWithEmptyAnswer(r), nil
+			}
 			if skipper.ShouldSkipped(host) {
 				return next(ctx, r)
 			}

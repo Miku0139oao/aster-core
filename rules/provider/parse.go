@@ -116,6 +116,26 @@ func registerReusableRuleProvider(fp ruleProviderFingerprint, provider P.RulePro
 	}
 }
 
+// RetainReusableRuleProviders drops registry entries for providers that are no
+// longer part of the active rule-provider configuration, so removed or replaced
+// providers are not kept alive (with their watchers and parsed strategies)
+// until LRU eviction. Providers still present in providers are kept.
+func RetainReusableRuleProviders(providers map[string]P.RuleProvider) {
+	live := make(map[*RuleSetProvider]struct{}, len(providers))
+	for _, provider := range providers {
+		if rp, ok := provider.(*RuleSetProvider); ok && rp != nil {
+			live[rp] = struct{}{}
+		}
+	}
+	reusableRuleProvidersMu.Lock()
+	for key, entry := range reusableRuleProviders {
+		if _, ok := live[entry.provider]; !ok {
+			delete(reusableRuleProviders, key)
+		}
+	}
+	reusableRuleProvidersMu.Unlock()
+}
+
 func releaseReusableRuleProvider(rp *RuleSetProvider) {
 	reusableRuleProvidersMu.Lock()
 	defer reusableRuleProvidersMu.Unlock()
