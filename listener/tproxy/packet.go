@@ -69,8 +69,12 @@ func (c *packet) InAddr() net.Addr {
 // lAddr is the ip/port client opened
 func createOrGetLocalConn(flow C.UDPNatKey, rAddr, lAddr netip.AddrPort, tunnel C.Tunnel, additions ...inbound.Addition) (*net.UDPConn, error) {
 	remote := rAddr.String()
-	return tunnel.NatTable().GetOrCreateLocalConn(flow, remote, func() (*net.UDPConn, error) {
-		conn, err := listenLocalConn(rAddr, lAddr, tunnel, additions...)
+	natTable := tunnel.NatTable()
+	touch := func() {
+		natTable.TouchLocalConn(flow, remote)
+	}
+	return natTable.GetOrCreateLocalConn(flow, remote, func() (*net.UDPConn, error) {
+		conn, err := listenLocalConnWithTouch(rAddr, lAddr, tunnel, touch, additions...)
 		if err != nil {
 			// lAddr formats identically to lAddr.String(); only pay for it on error.
 			log.Errorln("listenLocalConn failed with error: %s, packet loss (rAddr[%T]=%s lAddr[%T]=%s)", err.Error(), rAddr, remote, lAddr, lAddr)
@@ -82,6 +86,10 @@ func createOrGetLocalConn(flow C.UDPNatKey, rAddr, lAddr netip.AddrPort, tunnel 
 // this function listen at rAddr
 // and send what received to program itself, then send to real remote
 func listenLocalConn(rAddr, lAddr netip.AddrPort, tunnel C.Tunnel, additions ...inbound.Addition) (*net.UDPConn, error) {
+	return listenLocalConnWithTouch(rAddr, lAddr, tunnel, nil, additions...)
+}
+
+func listenLocalConnWithTouch(rAddr, lAddr netip.AddrPort, tunnel C.Tunnel, onRead func(), additions ...inbound.Addition) (*net.UDPConn, error) {
 	lc, err := dialUDP("udp", rAddr, lAddr)
 	if err != nil {
 		return nil, err
@@ -98,6 +106,9 @@ func listenLocalConn(rAddr, lAddr netip.AddrPort, tunnel C.Tunnel, additions ...
 					return
 				}
 				continue
+			}
+			if onRead != nil {
+				onRead()
 			}
 			// since following localPackets are pass through this socket which listen rAddr
 			// I choose current listener as packet's packet conn

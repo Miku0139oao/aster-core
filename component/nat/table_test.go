@@ -348,3 +348,160 @@ func TestGetOrCreateLocalConnRetriesAfterFailure(t *testing.T) {
 		t.Fatalf("retry failed: conn=%v err=%v", conn, err)
 	}
 }
+
+func newLoopbackUDP(t *testing.T) *net.UDPConn {
+	t.Helper()
+	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	return conn
+}
+
+func localConnClosed(t *testing.T, conn *net.UDPConn) bool {
+	t.Helper()
+	_ = conn.SetReadDeadline(time.Now())
+	_, err := conn.Read(make([]byte, 1))
+	return errors.Is(err, net.ErrClosed)
+}
+
+func newLocalConnTestFlow(t *testing.T, table *Table) C.UDPNatKey {
+	t.Helper()
+	flow := C.UDPNatKey{AddrPort: netip.MustParseAddrPort("192.0.2.10:40000")}
+	if _, _, admitted := table.GetOrCreate(flow, func() C.PacketSender { return nil }); !admitted {
+		t.Fatal("failed to create test NAT entry")
+	}
+	return flow
+}
+
+func countLocalConns(table *Table, flow C.UDPNatKey) int {
+	count := 0
+	table.RangeForLocalConn(flow, func(string, *net.UDPConn) bool {
+		count++
+		return true
+	})
+	return count
+}
+
+func TestLocalConnsAreBoundedPerFlowWithLRU(t *testing.T) {
+	table := New()
+	table.localConnMaxPerFlow = 3
+	table.localConnIdleTTL = time.Hour
+	clock := time.Unix(1000, 0)
+	table.now = func() time.Time { return clock }
+	flow := newLocalConnTestFlow(t, table)
+	maker := func() (*net.UDPConn, error) { return newLoopbackUDP(t), nil }
+
+	var conns []*net.UDPConn
+	for i := 1; i <= 4; i++ {
+		clock = clock.Add(time.Second)
+		conn, err := table.GetOrCreateLocalConn(flow, fmt.Sprintf("198.51.100.%d:53", i), maker)
+		if err != nil {
+			t.Fatal(err)
+		}
+		conns = append(conns, conn)
+	}
+	if !localConnClosed(t, conns[0]) {
+		t.Fatal("oldest local conn was not evicted at the per-flow cap")
+	}
+	for i := 1; i < 4; i++ {
+		if localConnClosed(t, conns[i]) {
+			t.Fatalf("local conn %d was evicted prematurely", i+1)
+		}
+	}
+
+	// Refresh the oldest surviving destination; adding another entry must then
+	// evict .3 rather than .2.
+	clock = clock.Add(time.Second)
+	touched, err := table.GetOrCreateLocalConn(flow, "198.51.100.2:53", maker)
+	if err != nil || touched != conns[1] {
+		t.Fatalf("lookup of live local conn failed: conn=%v err=%v", touched, err)
+	}
+	clock = clock.Add(time.Second)
+	fifth, err := table.GetOrCreateLocalConn(flow, "198.51.100.5:53", maker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !localConnClosed(t, conns[2]) {
+		t.Fatal("least recently used local conn was not evicted")
+	}
+	if localConnClosed(t, conns[1]) || localConnClosed(t, conns[3]) || localConnClosed(t, fifth) {
+		t.Fatal("recently used local conn was evicted")
+	}
+	if got := countLocalConns(table, flow); got != 3 {
+		t.Fatalf("local conn count = %d, want 3", got)
+	}
+
+	table.Delete(flow)
+	for _, conn := range []*net.UDPConn{conns[1], conns[3], fifth} {
+		if !localConnClosed(t, conn) {
+			t.Fatal("Delete left a local conn open")
+		}
+	}
+	if got := countLocalConns(table, flow); got != 0 {
+		t.Fatalf("local conn count after Delete = %d, want 0", got)
+	}
+}
+
+func TestLocalConnsPruneIdleAndTouchExtendsLife(t *testing.T) {
+	table := New()
+	table.localConnMaxPerFlow = 10
+	table.localConnIdleTTL = time.Minute
+	table.localConnPruneInterval = 10 * time.Second
+	clock := time.Unix(2000, 0)
+	table.now = func() time.Time { return clock }
+	flow := newLocalConnTestFlow(t, table)
+	maker := func() (*net.UDPConn, error) { return newLoopbackUDP(t), nil }
+
+	first, err := table.GetOrCreateLocalConn(flow, "198.51.100.1:53", maker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clock = clock.Add(40 * time.Second)
+	table.TouchLocalConn(flow, "198.51.100.1:53")
+	clock = clock.Add(31 * time.Second)
+	second, err := table.GetOrCreateLocalConn(flow, "198.51.100.2:53", maker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if localConnClosed(t, first) || localConnClosed(t, second) {
+		t.Fatal("touch did not keep the local conn alive")
+	}
+	clock = clock.Add(30 * time.Second)
+	third, err := table.GetOrCreateLocalConn(flow, "198.51.100.3:53", maker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !localConnClosed(t, first) {
+		t.Fatal("idle local conn was not pruned")
+	}
+	if localConnClosed(t, second) || localConnClosed(t, third) {
+		t.Fatal("active local conn was pruned")
+	}
+	if got := countLocalConns(table, flow); got != 2 {
+		t.Fatalf("local conn count = %d, want 2", got)
+	}
+	table.Delete(flow)
+}
+
+func TestGetOrCreateLocalConnRejectsDeletedFlowAndDeleteClosesConns(t *testing.T) {
+	table := New()
+	flow := newLocalConnTestFlow(t, table)
+	conn, err := table.GetOrCreateLocalConn(flow, "198.51.100.9:53", func() (*net.UDPConn, error) {
+		return newLoopbackUDP(t), nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	table.Delete(flow)
+	if !localConnClosed(t, conn) {
+		t.Fatal("Delete did not close the local conn")
+	}
+	if _, err := table.GetOrCreateLocalConn(flow, "198.51.100.9:53", func() (*net.UDPConn, error) {
+		t.Fatal("maker must not run for a deleted flow")
+		return nil, nil
+	}); err == nil {
+		t.Fatal("GetOrCreateLocalConn succeeded for a deleted flow")
+	}
+}

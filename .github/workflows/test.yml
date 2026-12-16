@@ -118,6 +118,7 @@ jobs:
           ./dns
           ./common/net
           ./component/kerneldirect
+          ./component/nat
           ./component/aster
           ./hub/route
           ./listener
@@ -126,6 +127,7 @@ jobs:
           ./listener/sing_vless
           ./listener/sing_vmess
           ./listener/trojan
+          ./listener/tproxy
           ./transport/snell
           ./transport/vless
           ./tunnel/statistic
