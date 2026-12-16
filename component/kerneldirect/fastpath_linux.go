@@ -122,6 +122,10 @@ type tcFastPath struct {
 	filters                []attachedFilter
 	entries4               map[lpmKey4]uint32
 	entries6               map[lpmKey6]uint32
+	scratch4               map[lpmKey4]uint32
+	scratch6               map[lpmKey6]uint32
+	lastSets               DecisionSets
+	setsBuilt              bool
 	generationValue        uint32
 	updatedAt              time.Time
 	lastError              string
@@ -221,6 +225,8 @@ func NewFastPath(options FastPathOptions) (FastPath, error) {
 		staticBypass:           staticBypass,
 		entries4:               make(map[lpmKey4]uint32),
 		entries6:               make(map[lpmKey6]uint32),
+		scratch4:               make(map[lpmKey4]uint32),
+		scratch6:               make(map[lpmKey6]uint32),
 	}
 	if err := f.open(); err != nil {
 		cleanupErr := f.Close()
@@ -943,16 +949,56 @@ func (f *tcFastPath) Replace(sets DecisionSets) error {
 	return nil
 }
 
+// lpmSetsUnchanged reports whether sets cannot alter any LPM key compared with
+// the last accepted sets. When proxy steering is disabled the PROXY set is not
+// represented in the LPM maps at all, so PROXY-only publishes are skipped
+// without rebuilding or comparing the full entry maps.
+func (f *tcFastPath) lpmSetsUnchanged(sets DecisionSets) bool {
+	if !f.setsBuilt {
+		return false
+	}
+	if !decisionSetEqual(sets.Direct, f.lastSets.Direct) {
+		return false
+	}
+	if f.proxySteering && !decisionSetEqual(sets.Proxy, f.lastSets.Proxy) {
+		return false
+	}
+	return true
+}
+
+func decisionSetEqual(a, b *netipx.IPSet) bool {
+	if a == nil {
+		a = &netipx.IPSet{}
+	}
+	if b == nil {
+		b = &netipx.IPSet{}
+	}
+	return a.Equal(b)
+}
+
+func (f *tcFastPath) rememberSets(sets DecisionSets) {
+	f.lastSets = DecisionSets{Direct: sets.Direct, Proxy: sets.Proxy}
+	f.setsBuilt = true
+}
+
 func (f *tcFastPath) replaceLocked(sets DecisionSets) error {
-	next4, next6, err := buildLPMEntries(sets, f.staticDirect, f.staticProxy, f.staticBypass, f.proxySteering, f.maxEntries)
-	if err != nil {
+	if f.lpmSetsUnchanged(sets) {
+		f.rememberSets(sets)
+		f.lastError = ""
+		return nil
+	}
+	// Reuse scratch maps instead of allocating full copies of every static and
+	// learned prefix on each publish; buildLPMEntriesInto clears them first.
+	next4, next6 := f.scratch4, f.scratch6
+	if err := buildLPMEntriesInto(next4, next6, sets, f.staticDirect, f.staticProxy, f.staticBypass, f.proxySteering, f.maxEntries); err != nil {
 		return err
 	}
-	// A publish can carry only PROXY changes while steering is off, or an
-	// expiry can cancel out an earlier learning. Flipping the generation for
-	// identical LPM contents would throw away the whole 5-tuple flow cache, so
-	// leave generation and maps untouched unless a decision actually differs.
+	// A publish can carry changes that cancel each other or PROXY changes on
+	// prefixes the maps do not hold. Flipping the generation for identical LPM
+	// contents would throw away the whole 5-tuple flow cache, so leave
+	// generation and maps untouched unless a decision actually differs.
 	if lpmMapsEqual(f.entries4, next4) && lpmMapsEqual(f.entries6, next6) {
+		f.rememberSets(sets)
 		f.lastError = ""
 		return nil
 	}
@@ -976,12 +1022,31 @@ func (f *tcFastPath) replaceLocked(sets DecisionSets) error {
 		return fmt.Errorf("publish even decision generation: %w", err)
 	}
 	f.generationValue = even
+	// replaceDecisionMap made the old tracked maps mirror the kernel contents
+	// of next4/next6, so recycle them as the next scratch pair.
+	old4, old6 := f.entries4, f.entries6
+	f.entries4, f.scratch4 = next4, old4
+	f.entries6, f.scratch6 = next6, old6
+	f.rememberSets(sets)
 	f.updatedAt = time.Now()
 	f.lastError = ""
 	return nil
 }
 
 func buildLPMEntries(sets DecisionSets, staticDirect, staticProxy, staticBypass []netip.Prefix, proxySteering bool, maxEntries uint32) (map[lpmKey4]uint32, map[lpmKey6]uint32, error) {
+	entries4 := make(map[lpmKey4]uint32)
+	entries6 := make(map[lpmKey6]uint32)
+	if err := buildLPMEntriesInto(entries4, entries6, sets, staticDirect, staticProxy, staticBypass, proxySteering, maxEntries); err != nil {
+		return nil, nil, err
+	}
+	return entries4, entries6, nil
+}
+
+// buildLPMEntriesInto replaces entries4/entries6 (which may be reused scratch
+// maps) with the complete LPM key map for sets.
+func buildLPMEntriesInto(entries4 map[lpmKey4]uint32, entries6 map[lpmKey6]uint32, sets DecisionSets, staticDirect, staticProxy, staticBypass []netip.Prefix, proxySteering bool, maxEntries uint32) error {
+	clear(entries4)
+	clear(entries6)
 	// FastPathOverhead counts whatever slices it is given, including static
 	// PROXY prefixes when steering is off. Only reserve prefixes this packer
 	// will actually write so learned destinations are not dropped extra.
@@ -991,28 +1056,25 @@ func buildLPMEntries(sets DecisionSets, staticDirect, staticProxy, staticBypass 
 	}
 	overhead := FastPathOverhead(proxySteering, staticDirect, reservedProxy, staticBypass)
 	if overhead > maxEntries {
-		return nil, nil, fmt.Errorf("decision LPM maps exceed %d prefixes", maxEntries)
+		return fmt.Errorf("decision LPM maps exceed %d prefixes", maxEntries)
 	}
 	learnedBudget := maxEntries - overhead
-	entries4 := make(map[lpmKey4]uint32)
-	entries6 := make(map[lpmKey6]uint32)
 	learned := uint32(0)
-	add := func(prefix netip.Prefix, decision uint32) {
-		prefix, ok := normalizePrefix(prefix)
-		if !ok {
-			return
-		}
+	addNormalized := func(prefix netip.Prefix, decision uint32) {
 		if prefix.Addr().Is4() {
 			entries4[lpmKey4{PrefixLen: uint32(prefix.Bits()), Address: prefix.Addr().As4()}] = decision
 		} else {
 			entries6[lpmKey6{PrefixLen: uint32(prefix.Bits()), Address: prefix.Addr().As16()}] = decision
 		}
 	}
-	decisionFor := func(prefix netip.Prefix) (uint32, bool) {
+	add := func(prefix netip.Prefix, decision uint32) {
 		prefix, ok := normalizePrefix(prefix)
 		if !ok {
-			return 0, false
+			return
 		}
+		addNormalized(prefix, decision)
+	}
+	decisionFor := func(prefix netip.Prefix) (uint32, bool) {
 		if prefix.Addr().Is4() {
 			decision, exists := entries4[lpmKey4{PrefixLen: uint32(prefix.Bits()), Address: prefix.Addr().As4()}]
 			return decision, exists
@@ -1034,7 +1096,7 @@ func buildLPMEntries(sets DecisionSets, staticDirect, staticProxy, staticBypass 
 		if !exists && learned >= learnedBudget {
 			return
 		}
-		add(normalized, decision)
+		addNormalized(normalized, decision)
 		if !exists {
 			learned++
 		}
@@ -1068,9 +1130,9 @@ func buildLPMEntries(sets DecisionSets, staticDirect, staticProxy, staticBypass 
 		add(prefix, decisionBypass)
 	}
 	if uint64(len(entries4))+uint64(len(entries6)) > uint64(maxEntries) {
-		return nil, nil, fmt.Errorf("decision LPM maps exceed %d prefixes", maxEntries)
+		return fmt.Errorf("decision LPM maps exceed %d prefixes", maxEntries)
 	}
-	return entries4, entries6, nil
+	return nil
 }
 
 func normalizePrefixes(prefixes []netip.Prefix) []netip.Prefix {

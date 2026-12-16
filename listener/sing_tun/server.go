@@ -66,6 +66,7 @@ type Listener struct {
 	kernelDirectCloser       io.Closer
 	kernelDirectFastPath     kerneldirect.FastPath
 	kernelDirectDirectSet    *netipx.IPSet
+	kernelDirectDirectRanges []netipx.IPRange
 	kernelDirectUpdateTimer  *time.Timer
 	ruleUpdateMutex          sync.Mutex
 	routeAddressMap          map[string]*netipx.IPSet
@@ -691,7 +692,10 @@ func New(options LC.Tun, tunnel C.Tunnel, additions ...inbound.Addition) (l *Lis
 			}
 			l.kernelDirectCloser = kerneldirect.Register(func(host string, addr netip.Addr) bool {
 				return directClassifier.ClassifyKernelDirect(kernelDirectMetadata, host, addr)
-			}, l.updateKernelDirectSet, kerneldirect.ControllerOptions{MaxEntries: options.KernelDirectMaxEntries})
+			}, l.updateKernelDirectSet, kerneldirect.ControllerOptions{
+				MaxEntries:           options.KernelDirectMaxEntries,
+				ConcurrentClassifier: true,
+			})
 		}
 	}
 
@@ -773,16 +777,27 @@ func (l *Listener) updateKernelDirectSet(sets kerneldirect.DecisionSets) {
 	}
 	if !direct.Equal(previous) {
 		l.kernelDirectDirectSet = direct
+		// sing-tun's AutoRedirect only exposes UpdateRouteAddressSet (a full
+		// set rewrite), so the previous set's canonical ranges are cached here
+		// instead of copying them through IPSet.Ranges() again on every
+		// change; the current set is enumerated once.
+		currentRanges := direct.Ranges()
+		previousRanges := l.kernelDirectDirectRanges
+		if len(previousRanges) == 0 {
+			// Fixtures may seed kernelDirectDirectSet without the range cache.
+			previousRanges = previous.Ranges()
+		}
+		l.kernelDirectDirectRanges = currentRanges
 		l.routeExcludeAddressMap[kernelDirectRuleSetName] = direct
 		l.routeExcludeAddressSet = maps.Values(l.routeExcludeAddressMap)
-		if direct.Equal(&netipx.IPSet{}) {
+		if len(currentRanges) == 0 {
 			// Flushes and routing changes must revoke stale bypasses immediately.
 			if l.kernelDirectUpdateTimer != nil {
 				l.kernelDirectUpdateTimer.Stop()
 				l.kernelDirectUpdateTimer = nil
 			}
 			l.autoRedirect.UpdateRouteAddressSet()
-		} else if kernelDirectRemovesAddresses(previous, direct) {
+		} else if kernelDirectRemovesRanges(previousRanges, currentRanges) {
 			// Shrinking the DIRECT set (expiry, proxy-wins revocation, mixed
 			// add/remove) must take effect immediately: keeping a stale bypass
 			// in the kernel set for even the debounce window would route
@@ -799,20 +814,24 @@ func (l *Listener) updateKernelDirectSet(sets kerneldirect.DecisionSets) {
 }
 
 // kernelDirectRemovesAddresses reports whether current drops any address that
-// was present in previous. Both sets expose canonical sorted ranges, so a
-// single merge walk answers it in O(ranges) without per-prefix lookups.
+// was present in previous.
 func kernelDirectRemovesAddresses(previous, current *netipx.IPSet) bool {
-	prevRanges := previous.Ranges()
-	curRanges := current.Ranges()
+	return kernelDirectRemovesRanges(previous.Ranges(), current.Ranges())
+}
+
+// kernelDirectRemovesRanges reports whether current drops any address that
+// was present in previous. Both slices are canonical sorted ranges, so a
+// single merge walk answers it in O(ranges) without per-prefix lookups.
+func kernelDirectRemovesRanges(previous, current []netipx.IPRange) bool {
 	j := 0
-	for _, prev := range prevRanges {
-		for j < len(curRanges) && curRanges[j].To().Less(prev.From()) {
+	for _, prev := range previous {
+		for j < len(current) && current[j].To().Less(prev.From()) {
 			j++
 		}
-		if j == len(curRanges) {
+		if j == len(current) {
 			return true
 		}
-		cur := curRanges[j]
+		cur := current[j]
 		if prev.From().Less(cur.From()) || cur.To().Less(prev.To()) {
 			return true
 		}

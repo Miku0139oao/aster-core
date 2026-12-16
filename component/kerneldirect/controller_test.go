@@ -13,8 +13,6 @@ import (
 	"time"
 
 	"github.com/Miku0139oao/aster-core/component/resolver"
-
-	"go4.org/netipx"
 )
 
 func TestControllerProxyWinsAndFlushes(t *testing.T) {
@@ -607,7 +605,6 @@ func TestControllerPublishLoopSkipsStaleGeneration(t *testing.T) {
 
 	done := make(chan struct{})
 	c.publishReqs <- publishRequest{
-		sets:       DecisionSets{Direct: &netipx.IPSet{}, Proxy: &netipx.IPSet{}},
 		generation: staleGeneration,
 		done:       done,
 	}

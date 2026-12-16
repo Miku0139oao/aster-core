@@ -198,4 +198,46 @@ func TestKernelDirectRemovesAddresses(t *testing.T) {
 	require.True(t, removes(ipPrefixSetForTest(t, "203.0.113.8/29"), ipSetForTest(t, netip.MustParseAddr("203.0.113.10"))))
 }
 
+func TestKernelDirectRemovesRangesHandlesGaps(t *testing.T) {
+	previous := ipPrefixSetForTest(t, "203.0.113.8/29").Ranges()
+	current := ipSetForTest(t, netip.MustParseAddr("203.0.113.8"), netip.MustParseAddr("203.0.113.10")).Ranges()
+	require.True(t, kernelDirectRemovesRanges(previous, current),
+		"a hole inside a previous range is a removal even when both endpoints remain")
+	require.False(t, kernelDirectRemovesRanges(ipSetForTest(t).Ranges(), previous))
+	require.True(t, kernelDirectRemovesRanges(previous, nil))
+}
+
+func TestUpdateKernelDirectSetCachesPreviousRanges(t *testing.T) {
+	originalDebounce := kernelDirectUpdateDebounce
+	kernelDirectUpdateDebounce = time.Hour
+	t.Cleanup(func() { kernelDirectUpdateDebounce = originalDebounce })
+
+	redirect := &countingAutoRedirect{}
+	listener := &Listener{
+		autoRedirect:           redirect,
+		routeExcludeAddressMap: map[string]*netipx.IPSet{kernelDirectRuleSetName: ipSetForTest(t)},
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+	listener.routeExcludeAddressSet = []*netipx.IPSet{listener.routeExcludeAddressMap[kernelDirectRuleSetName]}
+
+	addrA := netip.MustParseAddr("203.0.113.10")
+	addrB := netip.MustParseAddr("203.0.113.11")
+	first := kerneldirect.DecisionSets{
+		Direct: ipSetForTest(t, addrA, addrB),
+		Proxy:  ipSetForTest(t),
+	}
+	listener.updateKernelDirectSet(first)
+	require.Equal(t, first.Direct.Ranges(), listener.kernelDirectDirectRanges)
+	require.Zero(t, redirect.updates.Load(), "pure additions stay debounced")
+
+	// Removing addrB must apply synchronously using the cached previous ranges.
+	second := kerneldirect.DecisionSets{
+		Direct: ipSetForTest(t, addrA),
+		Proxy:  ipSetForTest(t),
+	}
+	listener.updateKernelDirectSet(second)
+	require.Equal(t, second.Direct.Ranges(), listener.kernelDirectDirectRanges)
+	require.Equal(t, int64(1), redirect.updates.Load())
+}
+
 var _ tun.AutoRedirect = (*countingAutoRedirect)(nil)
