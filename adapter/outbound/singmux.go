@@ -2,6 +2,7 @@ package outbound
 
 import (
 	"context"
+	"math"
 
 	N "github.com/Miku0139oao/aster-core/common/net"
 	"github.com/Miku0139oao/aster-core/common/utils"
@@ -13,6 +14,40 @@ import (
 	E "github.com/metacubex/sing/common/exceptions"
 	M "github.com/metacubex/sing/common/metadata"
 )
+
+const (
+	// defaultSingMuxMinStreams mirrors sing-mux's default reuse threshold when
+	// neither max-connections nor max-streams is configured.
+	defaultSingMuxMinStreams = 8
+
+	// singMuxUnlimitedConnections is a max-connections value large enough that
+	// the session-count cap never triggers; see normalizeSingMuxOption.
+	singMuxUnlimitedConnections = math.MaxInt
+)
+
+// normalizeSingMuxOption mirrors sing-mux's upstream fix
+// "Fix min_streams ignored without max_connections" on top of
+// metacubex/sing-mux v0.3.12, which predates that fix (latest release
+// 2026-09-26). There, Client.offer only consults minStreams when
+// maxConnections > 0, and the constructor overrides minStreams with 8 whenever
+// both maxConnections and maxStreams are unset. As a result `min-streams`
+// alone does nothing and every concurrent stream opens a new connection.
+//
+// When max-connections is set, or max-streams is set without max-connections,
+// v0.3.12 already behaves like the fixed upstream. Only the remaining case
+// needs a workaround: an effectively unlimited max-connections makes the client
+// take the branch that honours min-streams, defaulting min-streams to
+// upstream's fallback of 8.
+func normalizeSingMuxOption(option SingMuxOption) SingMuxOption {
+	if option.MaxConnections > 0 || option.MaxStreams > 0 {
+		return option
+	}
+	if option.MinStreams == 0 {
+		option.MinStreams = defaultSingMuxMinStreams
+	}
+	option.MaxConnections = singMuxUnlimitedConnections
+	return option
+}
 
 type SingMux struct {
 	ProxyAdapter
@@ -94,6 +129,8 @@ func (s *SingMux) Close() error {
 func NewSingMux(option SingMuxOption, proxy ProxyAdapter) (ProxyAdapter, error) {
 	// TODO
 	// "TCP Brutal is only supported on Linux-based systems"
+
+	option = normalizeSingMuxOption(option)
 
 	singDialer := proxydialer.NewSingDialer(proxydialer.New(proxy, option.Statistic))
 	client, err := mux.NewClient(mux.Options{
