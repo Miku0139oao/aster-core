@@ -642,7 +642,9 @@ func TestControllerIgnoresSharedAndFakeIPRange(t *testing.T) {
 }
 
 func TestControllerCloseUnblocksQueuedPublish(t *testing.T) {
-	firstStarted := make(chan struct{})
+	// Buffered so the callback's non-blocking send cannot be lost if the sink
+	// runs before the test reaches its receive.
+	firstStarted := make(chan struct{}, 1)
 	blockFirst := make(chan struct{})
 	c := Register(func(string, netip.Addr) bool { return true }, func(DecisionSets) {
 		select {
@@ -897,7 +899,9 @@ func TestControllerDoesNotLearnObservationExpiredDuringClassification(t *testing
 func TestControllerFlushDiscardsInFlightClassification(t *testing.T) {
 	var mu sync.Mutex
 	var current DecisionSets
-	inClassifier := make(chan struct{})
+	// Buffered so the classifier's non-blocking send always succeeds and it
+	// blocks on release even if the test has not reached its receive yet.
+	inClassifier := make(chan struct{}, 1)
 	release := make(chan struct{})
 	c := Register(func(string, netip.Addr) bool {
 		select {
@@ -977,7 +981,9 @@ func TestControllerHealsDriftedRecordCount(t *testing.T) {
 }
 
 func TestControllerClassifierCanCallStatuses(t *testing.T) {
-	started := make(chan struct{})
+	// Buffered so the classifier's non-blocking send cannot be lost if it runs
+	// before the test reaches its receive; a lost signal times out below.
+	started := make(chan struct{}, 1)
 	c := Register(func(string, netip.Addr) bool {
 		select {
 		case started <- struct{}{}:
