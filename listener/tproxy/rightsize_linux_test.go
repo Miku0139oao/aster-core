@@ -4,6 +4,7 @@ package tproxy
 
 import (
 	"bytes"
+	"fmt"
 	"net"
 	"net/netip"
 	"sync/atomic"
@@ -131,6 +132,26 @@ func TestReadLocalUDPIdleAndLargeDatagram(t *testing.T) {
 		outstanding.Add(-1)
 		_ = pool.Put(buf)
 	}
+	// waitReaderIdle waits for the reader to settle back into its poll wait.
+	// Each readLocalUDP attempt acquires a pooled buffer inside the RawConn
+	// callback and releases it again on EAGAIN before returning to wait, so
+	// outstanding is transiently 1 while that callback runs; a single sample
+	// right after the previous result was released can catch the next attempt
+	// mid-cycle.
+	waitReaderIdle := func(what string) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			got := outstanding.Load()
+			if got == 0 {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("%s: outstanding buffers = %d, want 0", what, got)
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
 	results := make(chan readLocalResult, 8)
 	go func() {
 		for {
@@ -144,9 +165,7 @@ func TestReadLocalUDPIdleAndLargeDatagram(t *testing.T) {
 
 	// Let the reader reach its wait with no queued data.
 	time.Sleep(100 * time.Millisecond)
-	if got := outstanding.Load(); got != 0 {
-		t.Fatalf("idle local reader pinned %d pooled buffers, want 0", got)
-	}
+	waitReaderIdle("idle local reader")
 	if got := acquires.Load(); got > 2 {
 		t.Fatalf("idle local reader acquired %d buffers while waiting, want at most 2", got)
 	}
@@ -179,8 +198,6 @@ func TestReadLocalUDPIdleAndLargeDatagram(t *testing.T) {
 			t.Fatalf("size=%d: cap=%d, want %d", size, cap(res.data), wantCap)
 		}
 		release(res.data)
-		if got := outstanding.Load(); got != 0 {
-			t.Fatalf("size=%d: outstanding buffers = %d, want 0", size, got)
-		}
+		waitReaderIdle(fmt.Sprintf("size=%d", size))
 	}
 }
