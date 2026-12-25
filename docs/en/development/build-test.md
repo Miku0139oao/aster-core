@@ -38,6 +38,7 @@ A plain `go build` therefore prints the development default version. Do not trea
 | `with_gvisor` | gVisor TUN stack and full Tailscale |
 | `with_low_memory` | Lower-memory buffer strategy |
 | `no_tailscale` | Exclude Tailscale |
+| `no_tsubasa` | Exclude the Tsubasa outbound |
 | `no_fake_tcp` | Exclude Hysteria fake TCP |
 | `cmfa` | CMFA integration mode |
 

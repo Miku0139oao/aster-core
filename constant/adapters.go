@@ -53,6 +53,7 @@ const (
 	OpenVPN
 	Tailscale
 	GostRelay
+	Tsubasa
 )
 
 const (
@@ -242,6 +243,8 @@ func (at AdapterType) String() string {
 		return "Tailscale"
 	case GostRelay:
 		return "GostRelay"
+	case Tsubasa:
+		return "Tsubasa"
 	case Relay:
 		return "Relay"
 	case Selector:
