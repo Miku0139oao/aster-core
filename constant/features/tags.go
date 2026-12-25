@@ -13,6 +13,9 @@ func Tags() (tags []string) {
 	if NoTailscale {
 		tags = append(tags, "no_tailscale")
 	}
+	if NoTsubasa {
+		tags = append(tags, "no_tsubasa")
+	}
 	if WithGVisor {
 		tags = append(tags, "with_gvisor")
 	}

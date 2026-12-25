@@ -59,11 +59,12 @@ The current upstream baseline is Mihomo `v1.19.29` at commit `e26714a181ac0e2fa8
 - Client-first operation for desktop, mobile, router, gateway, and TUN use cases.
 - Mihomo-compatible YAML, rule engine, proxy providers, rule providers, and Clash-compatible REST API.
 - HTTP, SOCKS5, mixed, transparent proxy, and TUN local inbounds.
-- Broad outbound protocol support, including VLESS/XHTTP, VMess, Shadowsocks, Trojan, AnyTLS, Hysteria, TUIC, WireGuard, OpenVPN, Tailscale, and more.
+- Broad outbound protocol support, including VLESS/XHTTP, VMess, Shadowsocks, Trojan, AnyTLS, Hysteria, TUIC, WireGuard, OpenVPN, Tailscale, Tsubasa v2, and more.
 - Integrated DNS server with fake-IP, hosts, policy routing, cache, and DoH/DoT/DoQ/DHCP upstream support.
 - `select`, `url-test`, `fallback`, and `load-balance` proxy groups with health checks.
 - Domain, GeoIP, GeoSite, IP/CIDR, ASN, process, port, inbound, user, network, and logical routing rules.
 - AnyTLS + REALITY outbound support, including `anytls://` REALITY link import.
+- Tsubasa v2 UDP outbound with TCP streams, UDP datagrams, FEC, obfuscation, and `tsubasa://` link import.
 - Optional AnyTLS + REALITY server listeners and live VLESS/AnyTLS user CRUD for advanced deployments.
 - Per-principal upload, download, and active-connection accounting.
 - Persistent global, device, rule, proxy, and proxy-group traffic governance with rolling quotas and compressed reports.
@@ -77,6 +78,7 @@ The current upstream baseline is Mihomo `v1.19.29` at commit `e26714a181ac0e2fa8
 Aster keeps Mihomo configuration and most Mihomo features, then adds:
 
 - AnyTLS + REALITY client support and share-link import.
+- Tsubasa v2 outbound support and direct `tsubasa://` share-link import.
 - Fixes for reloads, reconnects, UDP, DNS, and core updates.
 - Lower unnecessary CPU, memory, and disk work under busy workloads.
 - Optional VLESS and AnyTLS server-user management.
@@ -111,13 +113,34 @@ anytls://<password>@proxy.example.com:443?security=reality&sni=www.microsoft.com
 
 Do not copy Xray or sing-box JSON fields directly into this YAML; use the connection values delivered by the server. Aster can also host its own AnyTLS + REALITY listener for testing, an all-Aster environment, or specialized deployments. That optional path supports live passwords and managed subscriptions. See the [client-first tutorial](docs/tutorials/anytls-reality.md) and [field reference](docs/reference/anytls-reality.md).
 
+## Tsubasa v2
+
+Aster includes a built-in Tsubasa v2 client for the [Tsubasa](https://github.com/AFK-in-RL/tsubasa) UDP tunnel and VPN. A `tsubasa` outbound carries TCP connections as reliable streams and UDP datagrams over a shared UDP session, with the handshake's Argon2id/X25519/ML-KEM exchange, optional stream FEC and `obfs` masking:
+
+```yaml
+proxies:
+  - name: tsubasa
+    type: tsubasa
+    server: proxy.example.com
+    port: 15300
+    password: "replace-with-the-server-password"
+    udp: true
+    paths: 1
+    mtu: 1452
+    fec: false
+    obfs: false
+    obfs-prefix: none
+```
+
+The server must run `tsubasa-tun -streams`. UDP forwarding also requires server datagram support, and each UDP datagram must fit in one tunnel packet. Only the UDP wire transport is implemented; relay chains (`via`), QUIC/TLS looks, fake TCP, and extra addresses (`also`) are not supported. Proxy providers accept direct UDP `tsubasa://` links in plain text or Base64 lists and skip links using those unsupported fields. Build with `no_tsubasa` to exclude the outbound.
+
 ## Supported capabilities
 
 | Area | Included |
 | --- | --- |
 | Local and transparent inbounds | HTTP, SOCKS5, mixed, tunnel, TUN, redir, TProxy |
 | Protocol inbounds | Shadowsocks, Snell, VMess, VLESS, Trojan, Hysteria 2, Hysteria 2 Realm, TUIC, ShadowQUIC, AnyTLS, Mieru, Sudoku, TrustTunnel |
-| Outbounds | Shadowsocks, ShadowsocksR, SOCKS5, HTTP, VMess, VLESS, Snell, Trojan, Hysteria 1/2, WireGuard, TUIC, ShadowQUIC, SSH, Mieru, AnyTLS, Sudoku, MASQUE, TrustTunnel, OpenVPN, Tailscale, Gost Relay |
+| Outbounds | Shadowsocks, ShadowsocksR, SOCKS5, HTTP, VMess, VLESS, Snell, Trojan, Hysteria 1/2, WireGuard, TUIC, ShadowQUIC, SSH, Mieru, AnyTLS, Sudoku, MASQUE, TrustTunnel, OpenVPN, Tailscale, Gost Relay, Tsubasa |
 | Built-in outbounds | `DIRECT`, `REJECT`, `DNS`, `REMATCH` |
 | Proxy groups | `select`, `url-test`, `fallback`, `load-balance` |
 | DNS | UDP/TCP DNS, DoH, DoT, DoQ, DHCP, fake-IP, fallback, nameserver policy, hosts, cache |
@@ -461,6 +484,7 @@ Available feature tags include:
 | `with_gvisor` | Include the gVisor TUN stack and full Tailscale integration |
 | `with_low_memory` | Select lower-memory buffer behavior |
 | `no_tailscale` | Exclude Tailscale support |
+| `no_tsubasa` | Exclude Tsubasa outbound support |
 | `no_fake_tcp` | Exclude Hysteria fake-TCP support |
 | `cmfa` | Build for the CMFA integration mode |
 
@@ -469,7 +493,7 @@ Available feature tags include:
 ```sh
 SKIP_INTEROP_TEST=1 go test ./... -count=1
 SKIP_INTEROP_TEST=1 go test ./... -count=1 -tags with_gvisor
-CGO_ENABLED=1 SKIP_INTEROP_TEST=1 go test -race ./common/net ./component/aster ./hub/route ./listener/anytls ./listener/sing_vless ./tunnel/statistic
+CGO_ENABLED=1 SKIP_INTEROP_TEST=1 go test -race ./common/net ./component/aster ./hub/route ./listener/anytls ./listener/sing_vless ./transport/tsubasa ./tunnel/statistic
 golangci-lint run --timeout=10m
 ```
 

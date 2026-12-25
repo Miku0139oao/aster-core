@@ -6,7 +6,7 @@ description: Aster Core changes since the Mihomo v1.19.29 baseline
 # Changelog
 
 > [!NOTE]
-> This is the Aster Core rolling snapshot changelog, with its latest addendum dated `2026-12-17`. It covers only Aster-era changes after baseline commit `e26714a1` (Mihomo `v1.19.29`). Dates follow commit/review dates and do not represent release versions. The Unreleased section is not a downloadable release until it lands on `main` and Prerelease-main is refreshed.
+> This is the Aster Core rolling snapshot changelog, with its latest addendum dated `2026-12-26`. It covers only Aster-era changes after baseline commit `e26714a1` (Mihomo `v1.19.29`). Dates follow commit/review dates and do not represent release versions. The Unreleased section is not a downloadable release until it lands on `main` and Prerelease-main is refreshed.
 
 Aster Core does not have an official Aster `v*` release yet. GitHub's `Prerelease-main` is a continuously updated prerelease, so its contents may change with `main`.
 
@@ -15,6 +15,11 @@ Aster Core does not have an official Aster `v*` release yet. GitHub's `Prereleas
 - [繁體中文版](/changelog)
 
 For the full feature and compatibility overview, see [Aster vs. Mihomo](/en/reference/mihomo-differences). This page keeps the dated Aster highlights without reproducing the upstream Mihomo history.
+
+## Unreleased | 2026-12-26 Tsubasa v2 outbound support
+
+- **Tsubasa v2 outbound:** adds the `type: tsubasa` proxy (built in by default, excluded by the `no_tsubasa` build tag). A shared UDP session carries TCP streams and per-destination UDP datagrams, implementing the v2 handshake and packet protection (Argon2id PSK, X25519, AES-256-GCM, ML-KEM-768 key phase, replay windows), stream flow control, retransmission and FEC recovery, per-destination UDP flows, optional `obfs`/`obfs-prefix`, and multipath `paths` (1–16). The server must run `tsubasa-tun -streams`; only the UDP transport is supported, without relay chains (`via`), QUIC/TLS looks, fake TCP, or extra addresses (`also`).
+- **Share links and docs:** proxy subscription conversion accepts direct UDP `tsubasa://` links in plain text or Base64 lists and skips links with unsupported fields; `docs/config.yaml`, the README, and build-tag docs include the example and limitations.
 
 ## Unreleased | 2026-12-17 hot-path, cache, and resource-bound optimizations
 

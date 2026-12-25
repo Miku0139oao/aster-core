@@ -6,7 +6,7 @@ description: Aster Core 自 Mihomo v1.19.29 基準點以來的繁體中文變更
 # 更新紀錄
 
 > [!NOTE]
-> 本頁是 Aster Core 的 rolling snapshot changelog，最新補充為 `2026-12-17`。內容只涵蓋基準提交 `e26714a1`（Mihomo `v1.19.29`）之後的 Aster 時代變更；日期依提交／review 日期整理，不代表正式版本號。最上方的「未發布」項目在合併進 `main` 且 Prerelease-main 更新前，不應視為已下載版本。
+> 本頁是 Aster Core 的 rolling snapshot changelog，最新補充為 `2026-12-26`。內容只涵蓋基準提交 `e26714a1`（Mihomo `v1.19.29`）之後的 Aster 時代變更；日期依提交／review 日期整理，不代表正式版本號。最上方的「未發布」項目在合併進 `main` 且 Prerelease-main 更新前，不應視為已下載版本。
 
 Aster Core 目前尚未發布正式的 Aster `v*` 版本。GitHub 上的 `Prerelease-main` 是持續更新中的預發布版本，使用前請留意它可能隨 `main` 改變。
 
@@ -15,6 +15,11 @@ Aster Core 目前尚未發布正式的 Aster `v*` 版本。GitHub 上的 `Prerel
 - [English version](/en/changelog)
 
 完整的功能差異與相容性說明，請看[Aster 與 Mihomo 的差異](/reference/mihomo-differences)；本頁只整理有日期的 Aster 變更重點。
+
+## 未發布｜2026-12-26 Tsubasa v2 outbound 支援
+
+- **Tsubasa v2 outbound：** 新增 `type: tsubasa` 代理（預設內建，可用 `no_tsubasa` build tag 排除），以共用的 UDP session 同時承載 TCP stream 與各目的地位的 UDP datagram；實作 v2 握手與資料封包保護（Argon2id PSK、X25519、AES-256-GCM、ML-KEM-768 金鑰階段、重播視窗）、stream 視窗／重傳／FEC 修復、UDP per-destination flow、可選 `obfs`／`obfs-prefix` 與多路徑 `paths`（1–16）。伺服器需執行 `tsubasa-tun -streams`；目前僅支援 UDP 傳輸，不支援 relay 鏈 `via`、QUIC/TLS look、fake TCP 與額外地址 `also`。
+- **分享連結與文件：** 代理訂閱轉換接受直接 UDP 的 `tsubasa://` 連結（明文或 Base64 清單），略過含不支援欄位的節點；`docs/config.yaml`、README 與 build tag 文件補上設定範例與限制說明。
 
 ## 未發布｜2026-12-17 熱路徑、快取與資源上限最佳化
 

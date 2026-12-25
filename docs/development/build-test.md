@@ -38,6 +38,7 @@ CGO_ENABLED=0 go build \
 | `with_gvisor` | gVisor TUN stack 與完整 Tailscale |
 | `with_low_memory` | 低記憶體 buffer 策略 |
 | `no_tailscale` | 排除 Tailscale |
+| `no_tsubasa` | 排除 Tsubasa outbound |
 | `no_fake_tcp` | 排除 Hysteria fake TCP |
 | `cmfa` | CMFA integration mode |
 

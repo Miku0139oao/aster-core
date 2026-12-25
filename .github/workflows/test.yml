@@ -66,6 +66,10 @@ jobs:
         if: ${{ matrix.gvisor }}
         run: go test ./... -count=1 -tags "with_gvisor"
 
+      - name: Test without Tsubasa
+        if: ${{ matrix.gvisor }}
+        run: go test ./adapter ./common/convert ./transport/tsubasa -run Tsubasa -count=1 -tags "with_gvisor,no_tsubasa"
+
   lint:
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -145,6 +149,7 @@ jobs:
           ./transport/masque
           ./transport/openvpn
           ./transport/snell
+          ./transport/tsubasa
           ./transport/vless
           ./transport/xhttp
           ./tunnel
