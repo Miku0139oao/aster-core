@@ -14,6 +14,8 @@ const (
 	retryBatch     = 16
 	stripeSize     = 8
 	stripeWait     = 10 * time.Millisecond
+	// initialRTT 是尚未量到往返样本时使用的往返估计（与上游 InitialRTT 一致）。
+	initialRTT = 300 * time.Millisecond
 
 	// 每个恢复期最多缩窗一次，乘性减少系数与 CUBIC 常数（RFC 9438）。
 	lossBeta      = 0.7
@@ -65,7 +67,7 @@ type sender struct {
 }
 
 func (s *sender) init() {
-	*s = sender{next: 1, acked: 1, window: 32, ssthresh: sendWindow, rto: 300 * time.Millisecond}
+	*s = sender{next: 1, acked: 1, window: 32, ssthresh: sendWindow, rto: initialRTT}
 }
 
 func (s *sender) path(n int) byte {

@@ -443,6 +443,8 @@ type Client struct {
 	ackEvery      int
 	ackDelay      time.Duration
 	ackSeq        uint64
+	settleAgain   int       // 到期报告剩余重发次数
+	settleAt      time.Time // 下次重发时刻
 	lastRecv      time.Time
 	stats         [16]pathStats
 	reportEvery   time.Duration
@@ -640,7 +642,23 @@ const (
 	defaultAckDelay = 5 * time.Millisecond
 	maxAckDelay     = 5 * time.Millisecond
 	ackTick         = 5 * time.Millisecond
+	// settleRepeats 是到期报告之后的重发次数：报告是空载链路最后说的话，
+	// 丢一份没有后续数据包的报告兜底，对端只能等它的探针超时。
+	settleRepeats = 2
 )
+
+// roundTrip 返回对端往返估计；发送端尚未采到样时用初始值（与上游 c.rtt() 一致）。
+func (c *Client) roundTrip() time.Duration {
+	if c.sender.rtt > 0 {
+		return c.sender.rtt
+	}
+	return initialRTT
+}
+
+// reportGap 是重发同一份报告的间隔：往返的十六分之一，2 到 20ms（与上游一致）。
+func (c *Client) reportGap() time.Duration {
+	return min(max(c.roundTrip()/16, 2*time.Millisecond), 20*time.Millisecond)
+}
 
 func (c *Client) ackThreshold() int {
 	if c.ackEvery <= 0 {
@@ -665,6 +683,17 @@ func (c *Client) maintenance() {
 				} else {
 					if c.pendingAck > 0 && now.Sub(c.ackSince) >= c.ackDelay {
 						c.sendAck()
+					} else if c.settleAgain > 0 && !now.Before(c.settleAt) {
+						// 到期报告和“首次得知”的消息一样会多发几份：之后没有别的
+						// 包到达时，丢一份就得等对端的探针超时。
+						c.sendAck()
+						c.settleAgain--
+						c.settleAt = now.Add(c.reportGap())
+					} else if c.receiver.settleTick(now, c.roundTrip()) {
+						// 等待期满把缺口判丢时没有新包触发回执：按时告诉对端，
+						// 否则它会把已放弃的包当成仍在途中，尾部丢失要等它的 PTO。
+						c.sendAck()
+						c.settleAgain, c.settleAt = settleRepeats, now.Add(c.reportGap())
 					}
 					for i := range c.paths {
 						c.tryReport(byte(i), now, false)
@@ -684,7 +713,7 @@ func (c *Client) maintenance() {
 }
 
 func (c *Client) sendAck() {
-	report := appendStreamFrame(nil, streamFrame{kind: frameTally, tally: c.receiver.report(time.Now(), c.sender.rtt)})
+	report := appendStreamFrame(nil, streamFrame{kind: frameTally, tally: c.receiver.report(time.Now(), c.roundTrip())})
 	c.emit(append(binary.AppendUvarint([]byte{0}, uint64(len(report))), report...))
 	c.pendingAck = 0
 	c.ackSince = time.Time{}
@@ -744,6 +773,8 @@ func (c *Client) handle(path byte, counter uint64, frame []byte, now time.Time) 
 	if pn == 0 {
 		return
 	}
+	// 新包自己触发的报告会带上最新结算，不必再重发到期报告。
+	c.settleAgain = 0
 	c.receiver.accept(path, pn, back, frames, own, now, c.deliver)
 	if c.pendingAck == 0 {
 		c.ackSince = now

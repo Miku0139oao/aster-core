@@ -35,7 +35,8 @@ type receiver struct {
 	largest, settled, floor, next uint64
 	seen                          map[uint64]bool // 已到达或已重建、且不低于 floor 的包号
 	stripes                       []*receiveStripe
-	buffered                      int
+	buffered                      int // 条带保留的成员与修复字节总数
+	held                          int // 其中成员包的字节数（受 receiveBytes 限制）
 
 	// 到达顺序的估计：largest 为真实到达（不含重建）的最大包号，
 	// settled 为不再等待乱序的界线。
@@ -68,10 +69,18 @@ type receiveStripe struct {
 	stripeStatus
 	last     uint64 // 已知 k 时为 first+span
 	k, width int
-	members  map[int][]byte
+	members  map[int]receiveMember
 	codes    map[uint32][]byte
-	buffered int
+	buffered int // 成员与修复符号共占的字节数
+	held     int // 其中成员包占的字节数
 	fails    int // 重建失败（修复方程线性相关）的次数
+}
+
+// receiveMember 是留给重建用的成员包：数据与它自己的包号（用来在 k 已知
+// 后剔除不属于条带跨度的帧）。
+type receiveMember struct {
+	pn   uint64
+	data []byte
 }
 
 // report 生成回执。trip 为到对端的往返估计：多条路径同时有到达时，
@@ -191,6 +200,27 @@ func (r *receiver) settle(now time.Time, trip time.Duration) {
 	r.settleTo(r.below)
 }
 
+// settleTick 在报告之外按当前时间推进乱序等待：没有新包到达时，等待期
+// 到期的标记也要按时判给 settled。只在 settled 越过尚未到达的包号（对端
+// 等待的缺口被判丢）时返回 true；只越过已到达的包号时 next 与条带报告
+// 已经说明，不必单独发一份报告。
+func (r *receiver) settleTick(now time.Time, trip time.Duration) bool {
+	if r.settled == 0 {
+		return false
+	}
+	before := r.settled
+	r.settle(now, trip)
+	if r.settled <= before {
+		return false
+	}
+	for pn := before; pn < r.settled; pn++ {
+		if !r.got(pn) {
+			return true
+		}
+	}
+	return false
+}
+
 func (r *receiver) lateness() time.Duration { return max(r.late, r.lateWas) }
 
 func (r *receiver) settleTo(w uint64) {
@@ -257,6 +287,7 @@ func (r *receiver) advance(w uint64) {
 	r.floor = w
 	for len(r.stripes) != 0 && r.stripes[0].first < w {
 		r.buffered -= r.stripes[0].buffered
+		r.held -= r.stripes[0].held
 		r.stripes[0] = nil
 		r.stripes = r.stripes[1:]
 	}
@@ -362,20 +393,24 @@ func (r *receiver) accept(path byte, pn, back uint64, frames []streamFrame, own 
 	if r.got(pn) {
 		return
 	}
-	if pn-r.floor >= receiveSpan {
-		return // 超出可追踪范围：不保留也不确认，由发送端修复
-	}
+	beyond := pn-r.floor >= receiveSpan
 	first, index, isMember := memberFrame(pn, frames, own)
 	if isMember {
-		if r.buffered > receiveBytes || !r.setFits(first, pn) {
+		if beyond || r.held > receiveBytes || !r.setFits(first, pn) {
 			return
 		}
 	} else if f, ok := repairFrameOf(frames); ok {
+		// 修复符号由它所属的条带判定能否保留，与载体的包号无关（与上游一致）：
+		// 超出可追踪范围的修复包照收，否则水位卡住时老条带永远补不齐。
 		if !r.setFits(f.id, f.id+f.offset) {
 			return
 		}
+	} else if beyond {
+		return // 超出可追踪范围：不保留也不确认，由发送端修复
 	}
-	r.seen[pn] = true
+	if !beyond {
+		r.seen[pn] = true
+	}
 	r.arrive(path, pn, now)
 	r.advanceNext()
 	var s *receiveStripe
@@ -388,7 +423,9 @@ func (r *receiver) accept(path byte, pn, back uint64, frames []streamFrame, own 
 		}
 	}
 	for _, f := range frames {
-		if f.kind == frameRepair {
+		// first 在载体包号之上的修复帧是坏帧：保留会让条带排到 largest 之前，
+		// 使之后每份报告都被对端拒绝。
+		if f.kind == frameRepair && f.id <= pn {
 			r.onRepair(f, now, deliver)
 		}
 	}
@@ -408,19 +445,21 @@ func deliverFrames(frames []streamFrame, deliver func(streamFrame)) {
 
 // addMember 保存一个成员包，供重建使用。与已知条带不一致的帧被忽略。
 func (r *receiver) addMember(s *receiveStripe, pn uint64, index int, own []byte) {
-	if s.members[index] != nil {
+	if _, ok := s.members[index]; ok {
 		return
 	}
 	if s.k != 0 && (index >= s.k || pn > s.last || (len(own)+1)/2+2 > s.width) {
 		return
 	}
 	if s.members == nil {
-		s.members = make(map[int][]byte)
+		s.members = make(map[int]receiveMember)
 	}
-	s.members[index] = own
+	s.members[index] = receiveMember{pn: pn, data: own}
 	s.packets++
 	s.buffered += len(own)
+	s.held += len(own)
 	r.buffered += len(own)
+	r.held += len(own)
 }
 
 // onRepair 处理一个修复符号。不合规、与条带不符或超出上限的修复被忽略。
@@ -472,16 +511,20 @@ func (r *receiver) onRepair(f streamFrame, now time.Time, deliver func(streamFra
 // 之不符的现有成员，免得它们妨碍重建。
 func (r *receiver) learnStripe(s *receiveStripe, k int, last uint64, width int) {
 	s.k, s.last, s.width = k, last, width
-	for i, p := range s.members {
-		if i >= s.k || (len(p)+1)/2+2 > s.width {
+	for i, m := range s.members {
+		// 首个修复到来前收到的成员帧只凭 (first, index) 关联；包号在条带
+		// 跨度外或下标的帧不属于它，留着会被当成已有成员误报完整。
+		if i >= s.k || m.pn > s.last || (len(m.data)+1)/2+2 > s.width {
 			delete(s.members, i)
 			s.packets--
-			s.buffered -= len(p)
-			r.buffered -= len(p)
+			s.buffered -= len(m.data)
+			s.held -= len(m.data)
+			r.buffered -= len(m.data)
+			r.held -= len(m.data)
 		}
 	}
 	if s.members == nil {
-		s.members = make(map[int][]byte)
+		s.members = make(map[int]receiveMember)
 	}
 }
 
@@ -513,7 +556,8 @@ func (r *receiver) wholeStripe(s *receiveStripe) {
 	}
 	s.whole, s.packets = true, s.k
 	r.buffered -= s.buffered
-	s.buffered, s.members, s.codes = 0, nil, nil
+	r.held -= s.held
+	s.buffered, s.held, s.members, s.codes = 0, 0, nil, nil
 }
 
 // recover 用修复符号重建缺失的成员并交付其帧。修复符号线性相关时返回
@@ -521,15 +565,15 @@ func (r *receiver) wholeStripe(s *receiveStripe) {
 func (r *receiver) recover(s *receiveStripe, missing int, deliver func(streamFrame)) bool {
 	var missingIdx []int
 	sources := make([][]byte, 2*s.k)
-	for i, raw := range s.members {
+	for i, m := range s.members {
 		if i >= s.k {
 			continue
 		}
-		mid := (len(raw) + 1) / 2
-		sources[2*i], sources[2*i+1] = raw[:mid], raw[mid:]
+		mid := (len(m.data) + 1) / 2
+		sources[2*i], sources[2*i+1] = m.data[:mid], m.data[mid:]
 	}
 	for i := 0; i < s.k; i++ {
-		if s.members[i] == nil {
+		if _, ok := s.members[i]; !ok {
 			missingIdx = append(missingIdx, i)
 		}
 	}
