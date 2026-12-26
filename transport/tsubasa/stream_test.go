@@ -118,6 +118,28 @@ func TestAckFrequencyFrame(t *testing.T) {
 	}
 }
 
+func TestEmitPacingSkipsReportPacket(t *testing.T) {
+	c := &Client{budget: 1200, done: make(chan struct{}), wake: make(chan struct{}), out: make(chan outgoing, 4)}
+	c.sender.init()
+	now := time.Now()
+	c.sender.paceGap = time.Millisecond
+	c.sender.paceNext = now
+	// sendAck 的纯报告/回执包（own 首字节 0）不经过 stream.Write 的节流等待，
+	// 不能占用节奏额度，否则下载时 ACK 会一路推高 paceNext。
+	if err := c.emit([]byte{0, frameTally}); err != nil {
+		t.Fatal(err)
+	}
+	if !c.sender.paceNext.Equal(now) {
+		t.Fatalf("report-only emit advanced pacing to %v", c.sender.paceNext.Sub(now))
+	}
+	if err := c.emit([]byte{1, framePing}); err != nil {
+		t.Fatal(err)
+	}
+	if c.sender.paceNext.Sub(now) != time.Millisecond {
+		t.Fatalf("data emit pacing advance %v", c.sender.paceNext.Sub(now))
+	}
+}
+
 func TestStreamAckIncludesPathReport(t *testing.T) {
 	c, _ := testPacketConn(t)
 	c.paths = []net.Conn{nil, nil}

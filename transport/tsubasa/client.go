@@ -547,7 +547,12 @@ func (c *Client) emit(own []byte) error {
 	if len(own) == 0 || len(own) > c.budget {
 		return errors.New("tsubasa: stream packet too large")
 	}
-	c.sender.paceAccount(time.Now())
+	// 只有携带流数据的包（pn 开头，首字节非 0）才计入流写节流额度；sendAck 的
+	// 纯报告/回执包不经过 stream.Write 节流，计入会单方向推高 paceNext，
+	// 下载时把 TLS/请求等少量写入挡在后面。
+	if own[0] != 0 {
+		c.sender.paceAccount(time.Now())
+	}
 	frame := make([]byte, 7+len(own))
 	frame[0] = 0x0f
 	binary.BigEndian.PutUint16(frame[1:], uint16(len(own)))
