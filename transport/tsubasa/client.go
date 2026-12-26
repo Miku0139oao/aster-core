@@ -293,7 +293,7 @@ func (cfg *Config) dialWith(ctx context.Context, npaths int, targets []string, d
 		budget: cfg.MTU - 28 - 7, fec: cfg.FEC,
 		done: make(chan struct{}), wake: make(chan struct{}), out: make(chan outgoing, 1024),
 		flows: make(map[uint64]*stream), initialMax: streamWindow, connMax: connWindow,
-		lastRecv: time.Now(),
+		lastRecv: time.Now(), ackEvery: defaultAckEvery, ackDelay: defaultAckDelay,
 	}
 	if cfg.Obfs {
 		c.budget -= 17
@@ -439,6 +439,10 @@ type Client struct {
 	sender        sender
 	receiver      receiver
 	pendingAck    int
+	ackSince      time.Time
+	ackEvery      int
+	ackDelay      time.Duration
+	ackSeq        uint64
 	lastRecv      time.Time
 	stats         [16]pathStats
 	reportEvery   time.Duration
@@ -600,8 +604,24 @@ func (c *Client) readLoop(conn net.Conn) {
 	}
 }
 
+// 对端可经 frameAckFrequency 指定每 1..8 个流封包、至多 5ms 内回一次 tally。
+const (
+	defaultAckEvery = 8
+	maxAckEvery     = 8
+	defaultAckDelay = 5 * time.Millisecond
+	maxAckDelay     = 5 * time.Millisecond
+	ackTick         = 5 * time.Millisecond
+)
+
+func (c *Client) ackThreshold() int {
+	if c.ackEvery <= 0 {
+		return defaultAckEvery
+	}
+	return c.ackEvery
+}
+
 func (c *Client) maintenance() {
-	t := time.NewTicker(10 * time.Millisecond)
+	t := time.NewTicker(ackTick)
 	defer t.Stop()
 	lastPing := time.Now()
 	for {
@@ -614,7 +634,7 @@ func (c *Client) maintenance() {
 				if now.Sub(c.lastRecv) > 50*time.Second || !c.retry(now) {
 					c.fail(os.ErrDeadlineExceeded)
 				} else {
-					if c.pendingAck > 0 {
+					if c.pendingAck > 0 && now.Sub(c.ackSince) >= c.ackDelay {
 						c.sendAck()
 					}
 					for i := range c.paths {
@@ -638,6 +658,7 @@ func (c *Client) sendAck() {
 	report := appendStreamFrame(nil, streamFrame{kind: frameTally, tally: c.receiver.report()})
 	c.emit(append(binary.AppendUvarint([]byte{0}, uint64(len(report))), report...))
 	c.pendingAck = 0
+	c.ackSince = time.Time{}
 }
 
 func (c *Client) handle(path byte, counter uint64, frame []byte, now time.Time) {
@@ -698,8 +719,11 @@ func (c *Client) handle(path byte, counter uint64, frame []byte, now time.Time) 
 		c.fail(err)
 		return
 	}
+	if c.pendingAck == 0 {
+		c.ackSince = now
+	}
 	c.pendingAck++
-	if c.pendingAck >= 2 {
+	if c.pendingAck >= c.ackThreshold() {
 		c.sendAck()
 	}
 }

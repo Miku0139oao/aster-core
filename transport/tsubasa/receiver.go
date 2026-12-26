@@ -175,7 +175,8 @@ func (r *receiver) add(s *receiveStripe, pn uint64, f streamFrame, own []byte, d
 		if s.repairs >= 1024 {
 			return errStreamPacket
 		}
-		s.codes[f.seed] = bytes.Clone(f.data)
+		// f.data 指向 handle 为该包单独复制的缓冲，本包不再被其他处引用。
+		s.codes[f.seed] = f.data
 		s.repairs++
 	}
 	s.buffered += size

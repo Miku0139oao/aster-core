@@ -95,6 +95,29 @@ func TestStreamOpenBackpressure(t *testing.T) {
 	}
 }
 
+func TestAckFrequencyFrame(t *testing.T) {
+	c, _ := testPacketConn(t)
+	if got := c.ackThreshold(); got != defaultAckEvery {
+		t.Fatalf("default ack threshold %d", got)
+	}
+	c.deliver(streamFrame{kind: frameAckFrequency, id: 1, value: 3, offset: 2500})
+	if c.ackEvery != 3 || c.ackDelay != 2500*time.Microsecond {
+		t.Fatalf("ack frequency %d/%v", c.ackEvery, c.ackDelay)
+	}
+	c.deliver(streamFrame{kind: frameAckFrequency, id: 2, value: 0, offset: 1 << 40})
+	if c.ackEvery != 1 || c.ackDelay != maxAckDelay {
+		t.Fatalf("upper clamped ack frequency %d/%v", c.ackEvery, c.ackDelay)
+	}
+	c.deliver(streamFrame{kind: frameAckFrequency, id: 3, value: 99, offset: 0})
+	if c.ackEvery != maxAckEvery || c.ackDelay != 0 {
+		t.Fatalf("lower clamped ack frequency %d/%v", c.ackEvery, c.ackDelay)
+	}
+	c.deliver(streamFrame{kind: frameAckFrequency, id: 2, value: 1, offset: 999})
+	if c.ackEvery != maxAckEvery || c.ackDelay != 0 {
+		t.Fatalf("stale ack frequency applied %d/%v", c.ackEvery, c.ackDelay)
+	}
+}
+
 func TestStreamAckIncludesPathReport(t *testing.T) {
 	c, _ := testPacketConn(t)
 	c.paths = []net.Conn{nil, nil}

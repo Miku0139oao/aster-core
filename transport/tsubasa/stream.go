@@ -96,6 +96,25 @@ func (c *Client) openLocked(addr string) (*stream, error) {
 func (c *Client) deliver(f streamFrame) {
 	s := c.flows[f.id]
 	switch f.kind {
+	case frameAckFrequency:
+		// 序号只增不减：乱序到达的旧请求不能覆盖较新的阈值。
+		if f.id <= c.ackSeq {
+			break
+		}
+		c.ackSeq = f.id
+		every := int(f.value)
+		if every < 1 {
+			every = 1
+		}
+		if every > maxAckEvery {
+			every = maxAckEvery
+		}
+		c.ackEvery = every
+		if f.offset >= uint64(maxAckDelay/time.Microsecond) {
+			c.ackDelay = maxAckDelay
+		} else {
+			c.ackDelay = time.Duration(f.offset) * time.Microsecond
+		}
 	case frameWindows:
 		c.initialMax = f.id
 		if !c.connLimitSet {
