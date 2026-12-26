@@ -140,6 +140,39 @@ func TestFECParallelStripeRecovery(t *testing.T) {
 	}
 }
 
+func TestFECAllMissingSources(t *testing.T) {
+	// 所有源都缺失（knownList 为空）时只能靠修复方程求解，且走并行候选路径。
+	const n = 64
+	x := uint32(0x9e3779b9)
+	rnd := func() byte {
+		x ^= x << 13
+		x ^= x >> 17
+		x ^= x << 5
+		return byte(x)
+	}
+	want := make([][]byte, n)
+	sources := make([][]byte, n)
+	for i := range want {
+		b := make([]byte, 620+int(rnd())%60)
+		for j := range b {
+			b[j] = rnd()
+		}
+		want[i] = b
+		sources[i] = b
+	}
+	repairs := make(map[uint32][]byte, n)
+	for seed := uint32(0); seed < n; seed++ {
+		repairs[seed] = streamFEC.encodeRepair(sources, seed)
+	}
+	got := make([][]byte, n)
+	if !streamFEC.recoverSources(got, repairs) {
+		t.Fatal("all-missing recovery failed")
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatal("all-missing recovery returned wrong symbols")
+	}
+}
+
 func TestFECBounds(t *testing.T) {
 	sources := make([][]byte, 512)
 	for i := range sources {

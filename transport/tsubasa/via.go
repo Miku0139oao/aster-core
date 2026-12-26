@@ -347,7 +347,7 @@ func dialVia(ctx context.Context, cfg *Config, paths []net.Conn, psk, hopPSK []b
 		budget: budget, fec: cfg.FEC,
 		done: make(chan struct{}), wake: make(chan struct{}), out: make(chan outgoing, 1024),
 		flows: make(map[uint64]*stream), initialMax: streamWindow, connMax: connWindow,
-		lastRecv: time.Now(),
+		lastRecv: time.Now(), ackEvery: defaultAckEvery, ackDelay: defaultAckDelay,
 	}
 	outer.roundRobin.Store(true)
 	c.sender.init()

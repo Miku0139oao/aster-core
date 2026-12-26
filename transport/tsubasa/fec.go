@@ -278,14 +278,24 @@ func (scheme fecScheme) recoverSources(sources [][]byte, repairs map[uint32][]by
 		next++
 	}
 	if rank < missing {
-		// 候选不足或线性相关：逐个补算余下的修复行。
+		// 候选不足或线性相关：逐个补算余下的修复行。没占到主元列的行
+		// 不入 rows，缓冲区可继续给下一行复用。
+		var spare []byte
 		for next < len(todo) && rank < missing {
 			job := &todo[next]
-			row = make([]byte, stride)
+			if spare == nil {
+				spare = make([]byte, stride)
+			}
+			row = spare
+			spare = nil
 			copy(row[missing:], job.coded)
 			fillRow(row, job.seed)
 			job.row = row
+			before := rank
 			consume(job)
+			if rank == before {
+				spare = row
+			}
 			next++
 		}
 	}
