@@ -142,6 +142,8 @@ func TestReceiverIgnoresMalformedFrames(t *testing.T) {
 		{kind: frameRepair, id: 1, offset: 0, value: 2, data: make([]byte, 8)},
 		{kind: frameRepair, id: 1, offset: 4, value: 3, data: []byte{1}},
 		{kind: frameRepair, id: 1, offset: 4, value: 3, data: make([]byte, 0xffff+3)},
+		// first 在载体包号之上：忽略，否则条带会排到 largest 之前，之后每份报告都被拒。
+		{kind: frameRepair, id: 2, offset: 0, value: 1, data: make([]byte, 8)},
 	}
 	frames := append(append([]streamFrame{}, bad...), streamFrame{kind: framePing})
 	r.accept(0, 1, 0, frames, nil, base, deliver)
@@ -212,16 +214,110 @@ func TestReceiverDropsBeyondCapacity(t *testing.T) {
 	}
 	send(memberPacket(1, 0, "A"))
 	send(memberPacket(2, 1, "B"))
-	saved := r.buffered
+	// 只有成员字节受上限约束：修复字节再多也不挡成员包。
 	r.buffered = receiveBytes + 1
 	send(memberPacket(3, 2, "C"))
-	if delivered != 2 || r.got(3) || r.largest != 2 || r.buffered != receiveBytes+1 {
-		t.Fatalf("accepted member beyond receive cap: delivered %d largest %d buffered %d", delivered, r.largest, r.buffered)
-	}
-	r.buffered = saved
-	send(memberPacket(3, 2, "C"))
 	if delivered != 3 || !r.got(3) || r.largest != 3 {
-		t.Fatalf("dropped member that fits: delivered %d largest %d", delivered, r.largest)
+		t.Fatalf("repair bytes blocked member admission: delivered %d largest %d buffered %d", delivered, r.largest, r.buffered)
+	}
+	// 成员字节超过上限时丢弃新成员，不确认。
+	r.held = receiveBytes + 1
+	send(memberPacket(4, 3, "D"))
+	if delivered != 3 || r.got(4) || r.largest != 3 {
+		t.Fatalf("accepted member beyond receive cap: delivered %d largest %d held %d", delivered, r.largest, r.held)
+	}
+}
+
+func TestReceiverMemberCapCountsOnlyMembers(t *testing.T) {
+	var r receiver
+	base := time.Unix(1700000000, 0)
+	deliver := func(streamFrame) {}
+	packets := [][]byte{packetAt(1, 1, 0, "A"), packetAt(2, 1, 1, "B")}
+	pn, back, frames, own, err := parseStreamPacket(packets[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.accept(0, pn, back, frames, own, base, deliver)
+	held := r.held
+	if held == 0 || held != r.buffered {
+		t.Fatalf("member bytes not counted: held %d buffered %d", r.held, r.buffered)
+	}
+	first := repairFrame(5, 1, packets...)
+	r.accept(0, 3, 2, []streamFrame{first}, nil, base, deliver)
+	if r.held != held || r.buffered != held+len(first.data) {
+		t.Fatalf("repair bytes counted as held: held %d (want %d) buffered %d (want %d)", r.held, held, r.buffered, held+len(first.data))
+	}
+	r.accept(0, 4, 3, []streamFrame{repairFrame(6, 1, packets...)}, nil, base, deliver)
+	if r.held != 0 || r.buffered != 0 {
+		t.Fatalf("stripe bytes not released: held %d buffered %d", r.held, r.buffered)
+	}
+}
+
+func TestReceiverIgnoresOutOfRangeMember(t *testing.T) {
+	// 首个修复到达前收到的成员帧只凭 (first, index) 关联条带；包号落在条带
+	// 跨度外的成员不算数，否则缺包的条带会被误报完整。
+	var r receiver
+	base := time.Unix(1700000000, 0)
+	var got string
+	deliver := func(f streamFrame) {
+		if f.kind == frameData {
+			got += string(f.data)
+		}
+	}
+	packets := [][]byte{packetAt(1, 1, 0, "A"), packetAt(2, 1, 1, "B")}
+	send := func(raw []byte) {
+		t.Helper()
+		pn, back, frames, own, err := parseStreamPacket(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.accept(0, pn, back, frames, own, base, deliver)
+	}
+	// 真实 pn=2 丢失；pn=3 的成员帧冒充条带 first=1 的 index 1。
+	send(packetAt(3, 1, 1, "X"))
+	send(packets[0])
+	// 首个修复到来：k=2、跨度 first+span=2，伪成员的 pn=3 在跨度外应被剔除。
+	r.accept(0, 10, 9, []streamFrame{repairFrame(7, 1, packets...)}, nil, base, deliver)
+	if len(r.stripes) != 1 || r.stripes[0].whole || r.stripes[0].packets != 1 || r.held == 0 {
+		t.Fatalf("stripe treated as whole with out-of-range member: %+v held %d", r.stripes, r.held)
+	}
+	// 第二个独立修复符号补足方程后按真实成员重建。
+	r.accept(0, 11, 10, []streamFrame{repairFrame(8, 1, packets...)}, nil, base, deliver)
+	if got != "XAB" || r.held != 0 || r.buffered != 0 || len(r.stripes) != 0 {
+		t.Fatalf("stripe not recovered after dropping bogus member: got %q held %d buffered %d stripes %d", got, r.held, r.buffered, len(r.stripes))
+	}
+}
+
+func TestReceiverAcceptsRepairBeyondSpan(t *testing.T) {
+	var r receiver
+	base := time.Unix(1700000000, 0)
+	var got string
+	deliver := func(f streamFrame) {
+		if f.kind == frameData {
+			got += string(f.data)
+		}
+	}
+	packets := [][]byte{packetAt(1, 1, 0, "A"), packetAt(2, 1, 1, "B")}
+	pn, back, frames, own, err := parseStreamPacket(packets[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.accept(0, pn, back, frames, own, base, deliver)
+	// 载体包号远超水位可追踪范围，但修复所属条带在范围内：照收（与上游一致）。
+	beyond := uint64(receiveSpan + 5)
+	for i, seed := range []uint32{0, 1} {
+		p := beyond + uint64(i)
+		r.accept(0, p, p-1, []streamFrame{repairFrame(seed, 1, packets...)}, nil, base, deliver)
+	}
+	if got != "AB" || r.held != 0 || r.buffered != 0 || r.next != 3 {
+		t.Fatalf("repair beyond span not accepted: got %q held %d buffered %d next %d", got, r.held, r.buffered, r.next)
+	}
+	// 超出范围又不带修复的包仍按丢包处理：不保留、不确认。
+	var q receiver
+	q.accept(0, 1, 0, []streamFrame{{kind: framePing}}, nil, base, func(streamFrame) {})
+	q.accept(0, receiveSpan+10, receiveSpan+9, []streamFrame{{kind: framePing}}, nil, base, func(streamFrame) {})
+	if q.got(receiveSpan+10) || q.largest != 1 {
+		t.Fatalf("kept far packet without repair: got %v largest %d", q.got(receiveSpan+10), q.largest)
 	}
 }
 
@@ -436,5 +532,48 @@ func TestReceiverMultiPathWaitsRoundTrip(t *testing.T) {
 	}
 	if a := r.report(base.Add(60*time.Millisecond), 50*time.Millisecond); a.settled != 3 {
 		t.Fatalf("settled did not advance after round trip: %+v", a)
+	}
+}
+
+func TestReceiverSettlesAtDeadline(t *testing.T) {
+	var r receiver
+	deliver := func(streamFrame) {}
+	base := time.Unix(1700000000, 0)
+	ping := func(pn uint64, at time.Time) {
+		r.accept(0, pn, pn-1, []streamFrame{{kind: framePing}}, nil, at, deliver)
+	}
+	ping(1, base)
+	r.report(base, 0)
+	// pn 3 先到、pn 2 迟到 20ms：此后最大包要等 20ms 才算结算。
+	ping(3, base.Add(10*time.Millisecond))
+	ping(2, base.Add(30*time.Millisecond))
+	ping(4, base.Add(31*time.Millisecond))
+	ping(6, base.Add(32*time.Millisecond)) // pn 5 丢失
+	if a := r.report(base.Add(32*time.Millisecond), 0); a.largest != 6 || a.next != 5 || a.settled != 4 {
+		t.Fatalf("unexpected report before deadline %+v", a)
+	}
+	// 没有新包到达：乱序迟到期未满不结算；期满后 settleTick 报告缺口被判丢。
+	if r.settleTick(base.Add(50*time.Millisecond), 0) || r.settled != 4 {
+		t.Fatalf("settle tick fired before reorder wait elapsed: settled %d", r.settled)
+	}
+	if !r.settleTick(base.Add(52*time.Millisecond), 0) || r.settled != 7 {
+		t.Fatalf("settle tick missed lost gap: settled %d", r.settled)
+	}
+	// 只越过已到达的包号不构成要单独报告的消息。
+	var q receiver
+	pingQ := func(pn uint64, at time.Time) {
+		q.accept(0, pn, pn-1, []streamFrame{{kind: framePing}}, nil, at, deliver)
+	}
+	pingQ(1, base)
+	q.report(base, 0)
+	pingQ(3, base.Add(10*time.Millisecond))
+	pingQ(2, base.Add(30*time.Millisecond))
+	pingQ(4, base.Add(31*time.Millisecond))
+	pingQ(5, base.Add(32*time.Millisecond))
+	if a := q.report(base.Add(32*time.Millisecond), 0); a.largest != 5 || a.next != 6 || a.settled != 4 {
+		t.Fatalf("unexpected report %+v", a)
+	}
+	if q.settleTick(base.Add(52*time.Millisecond), 0) || q.settled != 6 {
+		t.Fatalf("settle tick claimed arrival-only advance: settled %d", q.settled)
 	}
 }

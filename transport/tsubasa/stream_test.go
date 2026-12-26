@@ -162,3 +162,40 @@ func TestStreamAckIncludesPathReport(t *testing.T) {
 		t.Fatalf("wrong report %x", fields)
 	}
 }
+
+func TestMaintenanceReportsSettledAtDeadline(t *testing.T) {
+	c := &Client{budget: 1200, done: make(chan struct{}), wake: make(chan struct{}), out: make(chan outgoing, 8)}
+	c.sender.init()
+	base := time.Now()
+	// 与 TestReceiverSettlesAtDeadline 相同的到达序列：pn 3 先到、pn 2 迟到
+	// 20ms，pn 5 丢失。等待期满后不再有新包触发回执，maintenance 的定时器
+	// 须按时把缺口判丢并发出报告，对端才不会把 pn 5 当成仍在途中。
+	ping := func(pn uint64, at time.Time) {
+		c.receiver.accept(0, pn, pn-1, []streamFrame{{kind: framePing}}, nil, at, func(streamFrame) {})
+	}
+	ping(1, base)
+	c.receiver.report(base, 0)
+	ping(3, base.Add(10*time.Millisecond))
+	ping(2, base.Add(30*time.Millisecond))
+	ping(4, base.Add(31*time.Millisecond))
+	ping(6, base.Add(32*time.Millisecond))
+	c.lastRecv = time.Now()
+	go c.maintenance()
+	defer close(c.done)
+	select {
+	case p := <-c.out:
+		if p.path != 0 || p.frame[0] != 0x0f {
+			t.Fatalf("path %d frame %x", p.path, p.frame[0])
+		}
+		n := int(binary.BigEndian.Uint16(p.frame[1:]))
+		_, _, frames, _, err := parseStreamPacket(p.frame[7 : 7+n])
+		if err != nil || len(frames) != 1 || frames[0].kind != frameTally {
+			t.Fatalf("frames %+v err %v", frames, err)
+		}
+		if a := frames[0].tally; a == nil || a.largest != 6 || a.next != 5 || a.settled != 7 {
+			t.Fatalf("unexpected tally %+v", a)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no report at reorder deadline")
+	}
+}

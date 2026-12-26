@@ -665,6 +665,10 @@ func (c *Client) maintenance() {
 				} else {
 					if c.pendingAck > 0 && now.Sub(c.ackSince) >= c.ackDelay {
 						c.sendAck()
+					} else if c.receiver.settleTick(now, c.sender.rtt) {
+						// 等待期满把缺口判丢时没有新包触发回执：按时告诉对端，
+						// 否则它会把已放弃的包当成仍在途中，尾部丢失要等它的 PTO。
+						c.sendAck()
 					}
 					for i := range c.paths {
 						c.tryReport(byte(i), now, false)
