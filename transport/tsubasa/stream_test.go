@@ -95,6 +95,53 @@ func TestStreamOpenBackpressure(t *testing.T) {
 	}
 }
 
+func TestAckFrequencyFrame(t *testing.T) {
+	c, _ := testPacketConn(t)
+	if got := c.ackThreshold(); got != defaultAckEvery {
+		t.Fatalf("default ack threshold %d", got)
+	}
+	c.deliver(streamFrame{kind: frameAckFrequency, id: 1, value: 3, offset: 2500})
+	if c.ackEvery != 3 || c.ackDelay != 2500*time.Microsecond {
+		t.Fatalf("ack frequency %d/%v", c.ackEvery, c.ackDelay)
+	}
+	c.deliver(streamFrame{kind: frameAckFrequency, id: 2, value: 0, offset: 1 << 40})
+	if c.ackEvery != 1 || c.ackDelay != maxAckDelay {
+		t.Fatalf("upper clamped ack frequency %d/%v", c.ackEvery, c.ackDelay)
+	}
+	c.deliver(streamFrame{kind: frameAckFrequency, id: 3, value: 99, offset: 0})
+	if c.ackEvery != maxAckEvery || c.ackDelay != 0 {
+		t.Fatalf("lower clamped ack frequency %d/%v", c.ackEvery, c.ackDelay)
+	}
+	c.deliver(streamFrame{kind: frameAckFrequency, id: 2, value: 1, offset: 999})
+	if c.ackEvery != maxAckEvery || c.ackDelay != 0 {
+		t.Fatalf("stale ack frequency applied %d/%v", c.ackEvery, c.ackDelay)
+	}
+}
+
+func TestEmitPacingSkipsReportPacket(t *testing.T) {
+	c := &Client{budget: 1200, done: make(chan struct{}), wake: make(chan struct{}), out: make(chan outgoing, 4)}
+	c.sender.init()
+	now := time.Now()
+	c.sender.paceGap = time.Millisecond
+	c.sender.paceNext = now
+	// sendAck 的纯报告/回执包（own 首字节 0）不经过 stream.Write 的节流等待，
+	// 不能占用节奏额度，否则下载时 ACK 会一路推高 paceNext。
+	if err := c.emit([]byte{0, frameTally}); err != nil {
+		t.Fatal(err)
+	}
+	if !c.sender.paceNext.Equal(now) {
+		t.Fatalf("report-only emit advanced pacing to %v", c.sender.paceNext.Sub(now))
+	}
+	if err := c.emit([]byte{1, framePing}); err != nil {
+		t.Fatal(err)
+	}
+	// paceAccount 以 emit 内的当前时刻记账；调度延迟超过 paceCredit（2ms）时
+	// 从当前时刻减 paceCredit 起算，所以按区间断言，不依赖 <2ms 的墙钟。
+	if done := time.Now(); c.sender.paceNext.Before(now.Add(time.Millisecond)) || c.sender.paceNext.After(done.Add(time.Millisecond)) {
+		t.Fatalf("data emit pacing advance %v", c.sender.paceNext.Sub(now))
+	}
+}
+
 func TestStreamAckIncludesPathReport(t *testing.T) {
 	c, _ := testPacketConn(t)
 	c.paths = []net.Conn{nil, nil}

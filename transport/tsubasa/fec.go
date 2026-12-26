@@ -2,12 +2,19 @@
 
 package tsubasa
 
-import "encoding/binary"
+import (
+	"encoding/binary"
+	"runtime"
+	"sync"
+)
 
 // 以 0x11d 为模预计算 GF(256) 乘法和逆元，逐字节编解码只需查表。
+// nibble 表按系数预计算，供 SIMD 版按高低半字节查表相乘。
 var (
-	fecMul [256][256]byte
-	fecInv [256]byte
+	fecMul      [256][256]byte
+	fecInv      [256]byte
+	fecNibbleLo [256][16]byte
+	fecNibbleHi [256][16]byte
 )
 
 func init() {
@@ -24,6 +31,12 @@ func init() {
 			if v >= 256 {
 				v ^= 0x11d
 			}
+		}
+	}
+	for c := 0; c < 256; c++ {
+		for n := 0; n < 16; n++ {
+			fecNibbleLo[c][n] = fecMul[c][n]
+			fecNibbleHi[c][n] = fecMul[c][n<<4]
 		}
 	}
 }
@@ -46,13 +59,6 @@ func fecDimensions(sources [][]byte) (width, missing int) {
 		}
 	}
 	return width, missing
-}
-
-func fecAdd(dst, src []byte, c byte) {
-	mul := &fecMul[c]
-	for i, b := range src {
-		dst[i] ^= mul[b]
-	}
 }
 
 type fecScheme byte
@@ -127,16 +133,129 @@ func (scheme fecScheme) recoverSources(sources [][]byte, repairs map[uint32][]by
 		width = len(coded)
 	}
 
-	// 每行由缺失源的系数和符号组成。按主元列存储，相关行复用同一缓冲区。
+	type repairRow struct {
+		seed  uint32
+		coded []byte
+		row   []byte
+	}
+	todo := make([]repairRow, 0, len(repairs))
+	for seed, coded := range repairs {
+		todo = append(todo, repairRow{seed: seed, coded: coded})
+	}
+	// 流层系数只由 seed 和源下标决定。预先分好已知源与缺失源的下标，
+	// 每行只按 seed 生成一次系数表，再直接遍历已知源做消去。
+	type knownSrc struct {
+		idx int
+		src []byte
+	}
+	var knownList []knownSrc
+	var missingIdx []int
+	if scheme == streamFEC {
+		for i, src := range sources {
+			if src == nil {
+				missingIdx = append(missingIdx, i)
+			} else {
+				knownList = append(knownList, knownSrc{i, src})
+			}
+		}
+	}
+	fillRow := func(row []byte, seed uint32) {
+		dst := row[missing:]
+		if scheme != streamFEC {
+			scheme.mix(dst, row[:missing], sources, seed)
+			return
+		}
+		var buf [512]byte
+		coeff := buf[:len(sources)]
+		for i := 0; i < len(coeff); {
+			state := streamCoefficients(uint64(seed) + uint64(i>>3) + 1)
+			end := i + 8
+			if end > len(coeff) {
+				end = len(coeff)
+			}
+			for ; i < end; i++ {
+				c := byte(state)
+				state >>= 8
+				if c == 0 {
+					c = 1
+				}
+				coeff[i] = c
+			}
+		}
+		for j, idx := range missingIdx {
+			row[j] = coeff[idx]
+		}
+		for _, k := range knownList {
+			c := coeff[k.idx]
+			src := k.src
+			dst[0] ^= fecMul[c][byte(len(src)>>8)]
+			dst[1] ^= fecMul[c][byte(len(src))]
+			fecAdd(dst[2:], src, c)
+		}
+	}
+	// 每行的已知源消去彼此独立（只读 sources 和各自的 coded，写各自缓冲）。
+	// 缺包多的条带占满重建 CPU，先并行计算足够的候选行，消元再用它们取主元。
+	pre := missing
+	if pre > len(todo) {
+		pre = len(todo)
+	}
+	stride := missing + width
+	// 候选行放在同一块缓冲里，一次分配，也便于并行写不同区段。
+	slab := make([]byte, pre*stride)
+	compute := func(start, end int) {
+		run := func(j int) {
+			job := &todo[j]
+			row := slab[j*stride : (j+1)*stride : (j+1)*stride]
+			copy(row[missing:], job.coded)
+			fillRow(row, job.seed)
+			job.row = row
+		}
+		workers := runtime.GOMAXPROCS(0)
+		if workers > 4 {
+			workers = 4
+		}
+		if workers > end-start {
+			workers = end - start
+		}
+		// 小规模重建（少数行）顺序做完更快，避免为几十微秒的工作唤醒多个线程。
+		if workers <= 1 || end-start < 4 || int64(end-start)*int64(len(knownList)+len(missingIdx))*int64(width) < 1<<20 {
+			for j := start; j < end; j++ {
+				run(j)
+			}
+			return
+		}
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for w := 0; w < workers; w++ {
+			go func(w int) {
+				defer wg.Done()
+				for j := start + w; j < end; j += workers {
+					run(j)
+				}
+			}(w)
+		}
+		wg.Wait()
+	}
+	if scheme == streamFEC {
+		compute(0, pre)
+	} else {
+		for j := 0; j < pre; j++ {
+			job := &todo[j]
+			row := slab[j*stride : (j+1)*stride : (j+1)*stride]
+			copy(row[missing:], job.coded)
+			fillRow(row, job.seed)
+			job.row = row
+		}
+	}
+
+	// 每行由缺失源的系数和符号组成。按主元列存储，主元行归一化后消去其余行。
 	rows := make([][]byte, missing)
 	var row []byte
 	rank := 0
-	for seed, coded := range repairs {
-		if row == nil {
-			row = make([]byte, missing+width)
-		}
-		copy(row[missing:], coded)
-		scheme.mix(row[missing:], row[:missing], sources, seed)
+	next := 0
+	consume := func(job *repairRow) {
+		row = job.row
+		job.row = nil
 		for col, c := range row[:missing] {
 			if c == 0 {
 				continue
@@ -150,12 +269,34 @@ func (scheme fecScheme) recoverSources(sources [][]byte, repairs map[uint32][]by
 				row[j] = scale[row[j]]
 			}
 			rows[col] = row
-			row = nil
 			rank++
-			break
+			return
 		}
-		if rank == missing {
-			break
+	}
+	for next < pre && rank < missing {
+		consume(&todo[next])
+		next++
+	}
+	if rank < missing {
+		// 候选不足或线性相关：逐个补算余下的修复行。没占到主元列的行
+		// 不入 rows，缓冲区可继续给下一行复用。
+		var spare []byte
+		for next < len(todo) && rank < missing {
+			job := &todo[next]
+			if spare == nil {
+				spare = make([]byte, stride)
+			}
+			row = spare
+			spare = nil
+			copy(row[missing:], job.coded)
+			fillRow(row, job.seed)
+			job.row = row
+			before := rank
+			consume(job)
+			if rank == before {
+				spare = row
+			}
+			next++
 		}
 	}
 	if rank != missing {

@@ -14,6 +14,17 @@ const (
 	retryBatch     = 16
 	stripeSize     = 8
 	stripeWait     = 10 * time.Millisecond
+
+	// 每个恢复期最多缩窗一次，乘性减少系数与 CUBIC 常数（RFC 9438）。
+	lossBeta      = 0.7
+	cubicC        = 0.4
+	minSendWindow = 8
+	// minRTT 超过这段时间没有更新就重新取样，避免路径改变后沿用旧值。
+	minRTTMemory = 10 * time.Second
+	// paceCredit 是节流迟到时最多补送的额度（时间）。
+	paceCredit = 2 * time.Millisecond
+	// 距离上次重传超过这段时间视为干净路径：整条带省略修复包，有重传就恢复。
+	fecHold = 5 * time.Second
 )
 
 var errSendWindow = errors.New("tsubasa: send window exhausted")
@@ -26,19 +37,35 @@ type sentPacket struct {
 }
 
 type sender struct {
-	next, acked, settled, recovery uint64
-	pending                        []sentPacket
-	window, credit                 int
-	rtt, jitter, rto               time.Duration
-	cursor                         int
+	next, acked, settled uint64
+	// recovery 是恢复点：进入恢复期时已送出的最大包号，累计确认越过后才离开。
+	recovery uint64
+	pending  []sentPacket
+	// window 以包计；ssthresh 之上改用 CUBIC 增窗。
+	window, ssthresh int
+	rtt, jitter, rto time.Duration
+	minRTT           time.Duration
+	minRTTAt         time.Time
+	cursor           int
 
-	first   uint64
-	started time.Time
-	sources [][]byte
+	wmax        float64
+	cubicEpoch  time.Time
+	cubicK      time.Duration
+	cubicCredit float64
+	paceGap     time.Duration
+	paceNext    time.Time
+	fec         bool
+	first       uint64
+	started     time.Time
+	sources     [][]byte
+	lossAt      time.Time
+	// 为哪个累计确认缺口发过水位线探针、何时发的。
+	probeAck uint64
+	probeAt  time.Time
 }
 
 func (s *sender) init() {
-	*s = sender{next: 1, acked: 1, window: 32, rto: 300 * time.Millisecond}
+	*s = sender{next: 1, acked: 1, window: 32, ssthresh: sendWindow, rto: 300 * time.Millisecond}
 }
 
 func (s *sender) path(n int) byte {
@@ -78,6 +105,10 @@ func (s *sender) ack(t *ackReport, now time.Time) bool {
 		return false
 	}
 	s.acked = t.next
+	// 累计确认越过恢复点后离开恢复期；恢复期内不增窗，结束后交给 CUBIC。
+	if s.recovery != 0 && s.acked > s.recovery {
+		s.recovery = 0
+	}
 	n := 0
 	for n < len(s.pending) && s.pending[n].pn < t.next {
 		n++
@@ -90,23 +121,13 @@ func (s *sender) ack(t *ackReport, now time.Time) bool {
 	last := s.pending[n-1]
 	if s.pending[0].retries == 0 && last.retries == 0 && last.pn+1 == t.next {
 		if sample := now.Sub(last.sent); sample > 0 {
-			s.sampleRTT(sample)
+			s.sampleRTT(sample, now)
 		}
 	}
-	if last.pn > s.recovery && s.window < sendWindow {
-		if s.recovery == 0 {
-			s.window += n
-			if s.window > sendWindow {
-				s.window = sendWindow
-			}
-		} else {
-			s.credit += n
-			if s.credit >= s.window {
-				s.credit -= s.window
-				s.window++
-			}
-		}
+	if s.recovery == 0 {
+		s.grow(n, now)
 	}
+	s.paceUpdate()
 	for i := 0; i < n; i++ {
 		s.pending[i] = sentPacket{}
 	}
@@ -114,7 +135,137 @@ func (s *sender) ack(t *ackReport, now time.Time) bool {
 	return true
 }
 
-func (s *sender) sampleRTT(sample time.Duration) {
+// grow 按确认的包数增窗：ssthresh 以下慢启动翻倍，之上按 CUBIC 增长。
+// 队列延迟（rtt 明显高于 minRTT）出现时停止增窗，让窗口停在瓶颈 BDP 附近。
+func (s *sender) grow(n int, now time.Time) {
+	if s.queued() {
+		if s.window < s.ssthresh {
+			s.ssthresh = s.window
+		}
+		return
+	}
+	if s.window < s.ssthresh {
+		s.window += n
+		if s.window > sendWindow {
+			s.window = sendWindow
+		}
+		return
+	}
+	if s.window >= sendWindow {
+		s.cubicCredit = 0
+		return
+	}
+	if s.cubicEpoch.IsZero() || s.wmax < 1 {
+		s.wmax, s.cubicEpoch, s.cubicK = float64(s.window), now, 0
+	}
+	t := now.Sub(s.cubicEpoch).Seconds()
+	if t < 0 {
+		t = 0
+	}
+	k := s.cubicK.Seconds()
+	dt := t - k
+	target := cubicC*dt*dt*dt + s.wmax
+	rtt := s.rtt
+	if rtt <= 0 {
+		rtt = 100 * time.Millisecond
+	}
+	// TCP 友善区：取 CUBIC 目标与线性估计的较大者，短连线不致长期卡在 Wmax 下。
+	if est := s.wmax*lossBeta + 3*(1-lossBeta)/(1+lossBeta)*t/rtt.Seconds(); est > target {
+		target = est
+	}
+	w := float64(s.window)
+	if target < w {
+		target = w
+	}
+	s.cubicCredit += (target - w) * float64(n) / w
+	if inc := int(s.cubicCredit); inc > 0 {
+		s.cubicCredit -= float64(inc)
+		s.window += inc
+		if s.window > sendWindow {
+			s.window = sendWindow
+		}
+	}
+}
+
+// enterRecovery 把丢包当作拥塞信号：记录恢复点、乘性缩窗并重设 CUBIC 周期。
+func (s *sender) enterRecovery(now time.Time) {
+	w := float64(s.window)
+	if w < 1 {
+		w = 1
+	}
+	s.wmax = w
+	nw := int(w * lossBeta)
+	if nw < minSendWindow {
+		nw = minSendWindow
+	}
+	if nw > s.window {
+		nw = s.window
+	}
+	s.window, s.ssthresh = nw, nw
+	s.recovery = s.next - 1
+	s.cubicEpoch = now
+	s.cubicK = time.Duration(math.Cbrt(s.wmax*(1-lossBeta)/cubicC) * float64(time.Second))
+	s.cubicCredit = 0
+	s.paceUpdate()
+}
+
+// queued 表示量到的往返时间已明显超过最小往返时间：路上有队列在堆积。
+func (s *sender) queued() bool {
+	if s.minRTT <= 0 {
+		return false
+	}
+	limit := s.minRTT + 12*time.Millisecond
+	if j := 2 * s.jitter; s.minRTT+j > limit {
+		limit = s.minRTT + j
+	}
+	return s.rtt > limit
+}
+
+// paceUpdate 依窗口与最小往返时间决定每包间隔：把整个窗口（含条带修复的
+// 额外封包）摊平在一个最小 RTT 内送出，避免一次把整窗倒进瓶颈队列。
+func (s *sender) paceUpdate() {
+	if s.minRTT <= 0 {
+		s.paceGap = 0
+		return
+	}
+	packets := float64(s.window)
+	if s.fec {
+		packets *= float64(stripeSize+2) / stripeSize
+	}
+	if packets < 1 {
+		packets = 1
+	}
+	gap := s.minRTT.Seconds() / packets
+	if gap < 20e-6 {
+		gap = 20e-6
+	}
+	s.paceGap = time.Duration(gap * float64(time.Second))
+}
+
+// paceWait 回传距离下一包可送出还需等待的时间；paceAccount 为每个送出的封包记账。
+// 节奏按绝对时间排程：计时器晚醒造成的小幅落后由连续送出追上，平均速率不漂移。
+func (s *sender) paceWait(now time.Time) time.Duration {
+	if s.paceGap <= 0 || !s.paceNext.After(now) {
+		return 0
+	}
+	return s.paceNext.Sub(now)
+}
+
+func (s *sender) paceAccount(now time.Time) {
+	if s.paceGap <= 0 {
+		return
+	}
+	if s.paceNext.IsZero() {
+		s.paceNext = now
+	}
+	// 闲置或长时间迟到时不让补送额度无限累积：最多落后 paceCredit。
+	if earliest := now.Add(-paceCredit); s.paceNext.Before(earliest) {
+		s.paceNext = earliest
+	}
+	s.paceNext = s.paceNext.Add(s.paceGap)
+}
+
+func (s *sender) sampleRTT(sample time.Duration, now time.Time) {
 	if s.rtt == 0 {
 		s.rtt, s.jitter = sample, sample/2
 	} else {
@@ -127,6 +278,11 @@ func (s *sender) sampleRTT(sample time.Duration) {
 	}
 	if s.rto > 3*time.Second {
 		s.rto = 3 * time.Second
+	}
+	if s.minRTT == 0 || sample < s.minRTT {
+		s.minRTT, s.minRTTAt = sample, now
+	} else if now.Sub(s.minRTTAt) > minRTTMemory {
+		s.minRTT, s.minRTTAt = s.rtt, now
 	}
 }
 
@@ -160,6 +316,10 @@ func (s *sender) queue(f streamFrame, fec bool, budget int, now time.Time, emit 
 	if len(f.data) > budget {
 		return errStreamPacket
 	}
+	s.fec = fec
+	if s.lossAt.IsZero() {
+		s.lossAt = now
+	}
 	pn := s.next
 	own := appendFrameInts(make([]byte, 0, len(f.data)+48), pn, pn-s.floor())
 	if fec {
@@ -183,13 +343,20 @@ func (s *sender) queue(f streamFrame, fec bool, budget int, now time.Time, emit 
 		mid := (len(own) + 1) / 2
 		s.sources = append(s.sources, own[:mid], own[mid:])
 		if len(s.sources) == 2*stripeSize {
-			return s.flush(emit)
+			return s.flush(emit, now, true)
 		}
 	}
 	return nil
 }
 
-func (s *sender) flush(emit func([]byte) error) error {
+// flush 送出条带的修复包；full 为 false 是闲置计时器触发的尾条带，
+// 大小不定、最可能落在请求或回应的结尾，遗失代价高，一律补上修复。
+// 完整的条带只在最近有重传（fecHold 内）时加送修复，干净路径省下固定开销。
+func (s *sender) flush(emit func([]byte) error, now time.Time, full bool) error {
+	if full && now.Sub(s.lossAt) > fecHold {
+		s.sources, s.first = nil, 0
+		return nil
+	}
 	// 种子 0、1 在八个相邻源对上均线性独立，可恢复任一完整成员。
 	f := streamFrame{kind: frameRepair, id: s.first, offset: s.next - 1 - s.first, value: uint64(len(s.sources) / 2)}
 	for f.seed = 0; f.seed < 2; f.seed++ {
@@ -229,9 +396,27 @@ func (s *sender) due(p *sentPacket, now time.Time) bool {
 	return now.Sub(p.sent) >= wait
 }
 
+// probeWait 是探针发出后等水位线往返一轮的时间。
+func (s *sender) probeWait() time.Duration {
+	return s.rtt + 2*s.jitter + 25*time.Millisecond
+}
+
+// probe 发一个带当前下界的新包。累计确认停在非 pending 的包号上时（丢失的
+// 修复包、数据报或探针），对端 next 卡在缺口上不动；这个包让对端 base 越过
+// 缺口，累计确认才能继续前进。
+func (s *sender) probe(now time.Time, emit func([]byte) error, floor uint64) error {
+	s.probeAck, s.probeAt = s.acked, now
+	p := appendFrameInts(nil, s.next, s.next-floor)
+	if err := emit(append(p, framePing)); err != nil {
+		return err
+	}
+	s.next++
+	return nil
+}
+
 func (s *sender) tick(now time.Time, emit func([]byte) error) (bool, error) {
 	if s.first != 0 && now.Sub(s.started) >= stripeWait {
-		if err := s.flush(emit); err != nil {
+		if err := s.flush(emit, now, false); err != nil {
 			return false, err
 		}
 	}
@@ -239,19 +424,33 @@ func (s *sender) tick(now time.Time, emit func([]byte) error) (bool, error) {
 		return true, nil
 	}
 	head := &s.pending[0]
+	if s.acked < head.pn {
+		// 缺口在非 pending 的包号上：丢的是修复包、数据报或探针，不是队首，
+		// 重传队首推不动水位线。立刻发探针，等一个往返；条带刷出前插探针会
+		// 打乱条带内的包号，等下一拍 stripeWait 刷出后再发。
+		if s.first != 0 {
+			return true, nil
+		}
+		if s.probeAck != s.acked {
+			if err := s.probe(now, emit, head.pn); err != nil {
+				return false, err
+			}
+		}
+		if now.Sub(s.probeAt) < s.probeWait() {
+			return true, nil
+		}
+	}
 	if !s.due(head, now) {
 		return true, nil
 	}
 	if head.retries >= 8 {
 		return false, nil
 	}
-	if head.pn > s.recovery {
-		s.recovery, s.credit = s.next-1, 0
-		s.window /= 2
-		if s.window < 8 {
-			s.window = 8
-		}
+	// 一轮恢复期内只缩窗一次；同一窗口内接连到期的多个丢包不再重复砍半。
+	if s.recovery == 0 || s.acked > s.recovery {
+		s.enterRecovery(now)
 	}
+	s.lossAt = now
 	// 仅在最早缺口附近补发超时候选。累计 ACK 不前进时不向后扫描，
 	// 已补发的候选只有成为队首后才能再次重传。
 	n := len(s.pending)
@@ -273,11 +472,9 @@ func (s *sender) tick(now time.Time, emit func([]byte) error) (bool, error) {
 	}
 	// 前面的数据报或修复包可能已丢。重发的 own 不能改，用新包通告最新下界。
 	if s.acked < head.pn && s.first == 0 {
-		probe := appendFrameInts(nil, s.next, s.next-head.pn)
-		if err := emit(append(probe, framePing)); err != nil {
+		if err := s.probe(now, emit, head.pn); err != nil {
 			return false, err
 		}
-		s.next++
 	}
 	return true, nil
 }

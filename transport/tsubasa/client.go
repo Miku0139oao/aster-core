@@ -293,7 +293,7 @@ func (cfg *Config) dialWith(ctx context.Context, npaths int, targets []string, d
 		budget: cfg.MTU - 28 - 7, fec: cfg.FEC,
 		done: make(chan struct{}), wake: make(chan struct{}), out: make(chan outgoing, 1024),
 		flows: make(map[uint64]*stream), initialMax: streamWindow, connMax: connWindow,
-		lastRecv: time.Now(),
+		lastRecv: time.Now(), ackEvery: defaultAckEvery, ackDelay: defaultAckDelay,
 	}
 	if cfg.Obfs {
 		c.budget -= 17
@@ -439,6 +439,10 @@ type Client struct {
 	sender        sender
 	receiver      receiver
 	pendingAck    int
+	ackSince      time.Time
+	ackEvery      int
+	ackDelay      time.Duration
+	ackSeq        uint64
 	lastRecv      time.Time
 	stats         [16]pathStats
 	reportEvery   time.Duration
@@ -500,6 +504,29 @@ func (c *Client) wait(timeout <-chan struct{}) error {
 	return err
 }
 
+// waitPace 为发送节流等待 d；与 wait 相同，调用与返回时都持有 c.mu。
+func (c *Client) waitPace(d time.Duration, timeout <-chan struct{}) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	wake := c.wake
+	c.waiters++
+	c.mu.Unlock()
+	var err error
+	select {
+	case <-wake:
+	case <-t.C:
+	case <-timeout:
+		err = os.ErrDeadlineExceeded
+	case <-c.done:
+	}
+	c.mu.Lock()
+	c.waiters--
+	if c.err != nil {
+		return c.err
+	}
+	return err
+}
+
 func (c *Client) queue(path byte, frame []byte) error {
 	if c.err != nil {
 		return c.err
@@ -519,6 +546,12 @@ func (c *Client) blocked() bool {
 func (c *Client) emit(own []byte) error {
 	if len(own) == 0 || len(own) > c.budget {
 		return errors.New("tsubasa: stream packet too large")
+	}
+	// 只有携带流数据的包（pn 开头，首字节非 0）才计入流写节流额度；sendAck 的
+	// 纯报告/回执包不经过 stream.Write 节流，计入会单方向推高 paceNext，
+	// 下载时把 TLS/请求等少量写入挡在后面。
+	if own[0] != 0 {
+		c.sender.paceAccount(time.Now())
 	}
 	frame := make([]byte, 7+len(own))
 	frame[0] = 0x0f
@@ -600,8 +633,24 @@ func (c *Client) readLoop(conn net.Conn) {
 	}
 }
 
+// 对端可经 frameAckFrequency 指定每 1..8 个流封包、至多 5ms 内回一次 tally。
+const (
+	defaultAckEvery = 8
+	maxAckEvery     = 8
+	defaultAckDelay = 5 * time.Millisecond
+	maxAckDelay     = 5 * time.Millisecond
+	ackTick         = 5 * time.Millisecond
+)
+
+func (c *Client) ackThreshold() int {
+	if c.ackEvery <= 0 {
+		return defaultAckEvery
+	}
+	return c.ackEvery
+}
+
 func (c *Client) maintenance() {
-	t := time.NewTicker(10 * time.Millisecond)
+	t := time.NewTicker(ackTick)
 	defer t.Stop()
 	lastPing := time.Now()
 	for {
@@ -614,7 +663,7 @@ func (c *Client) maintenance() {
 				if now.Sub(c.lastRecv) > 50*time.Second || !c.retry(now) {
 					c.fail(os.ErrDeadlineExceeded)
 				} else {
-					if c.pendingAck > 0 {
+					if c.pendingAck > 0 && now.Sub(c.ackSince) >= c.ackDelay {
 						c.sendAck()
 					}
 					for i := range c.paths {
@@ -635,9 +684,10 @@ func (c *Client) maintenance() {
 }
 
 func (c *Client) sendAck() {
-	report := appendStreamFrame(nil, streamFrame{kind: frameTally, tally: c.receiver.report()})
+	report := appendStreamFrame(nil, streamFrame{kind: frameTally, tally: c.receiver.report(time.Now(), c.sender.rtt)})
 	c.emit(append(binary.AppendUvarint([]byte{0}, uint64(len(report))), report...))
 	c.pendingAck = 0
+	c.ackSince = time.Time{}
 }
 
 func (c *Client) handle(path byte, counter uint64, frame []byte, now time.Time) {
@@ -694,12 +744,12 @@ func (c *Client) handle(path byte, counter uint64, frame []byte, now time.Time) 
 	if pn == 0 {
 		return
 	}
-	if err := c.receiver.accept(pn, back, frames, own, c.deliver); err != nil {
-		c.fail(err)
-		return
+	c.receiver.accept(path, pn, back, frames, own, now, c.deliver)
+	if c.pendingAck == 0 {
+		c.ackSince = now
 	}
 	c.pendingAck++
-	if c.pendingAck >= 2 {
+	if c.pendingAck >= c.ackThreshold() {
 		c.sendAck()
 	}
 }
