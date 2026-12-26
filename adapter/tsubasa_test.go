@@ -4,8 +4,10 @@ package adapter_test
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"net/netip"
+	"strings"
 	"testing"
 	"time"
 
@@ -69,6 +71,62 @@ func TestTsubasaOptions(t *testing.T) {
 			delete(options, tc.key)
 		}
 	}
+}
+
+func TestTsubasaExtendedOptions(t *testing.T) {
+	valid := []map[string]any{
+		{"name": "Look", "type": "tsubasa", "server": "127.0.0.1", "port": 15300, "password": "test", "look": "quic", "sni": "www.google.com"},
+		{"name": "TLS", "type": "tsubasa", "server": "127.0.0.1", "port": 15300, "password": "test", "look": "tls", "look-name": "www.google.com", "transport": "faketcp"},
+		{"name": "Auto", "type": "tsubasa", "server": "127.0.0.1", "port": 15300, "password": "test", "transport": "faketcp-auto"},
+		{"name": "LookAuto", "type": "tsubasa", "server": "127.0.0.1", "port": 15300, "password": "test", "look": "quic", "sni": "www.google.com", "transport": "auto"},
+		{"name": "Also", "type": "tsubasa", "server": "192.0.2.7", "port": 15300, "password": "test", "also": "2001:db8::7,192.0.2.8:15301"},
+		{"name": "AlsoAuto", "type": "tsubasa", "server": "192.0.2.7", "port": 15300, "password": "test", "transport": "auto", "also": "192.0.2.8"},
+		{"name": "AlsoMax", "type": "tsubasa", "server": "192.0.2.7", "port": 15300, "password": "test", "also": tsubasaAlsoList(15)},
+		{"name": "StaleSNI", "type": "tsubasa", "server": "192.0.2.7", "port": 15300, "password": "test", "sni": "www.google.com"},
+		{"name": "Via", "type": "tsubasa", "server": "192.0.2.7", "port": 15300, "password": "end", "via": "chain"},
+		{"name": "ViaPassword", "type": "tsubasa", "server": "192.0.2.7", "port": 15300, "password": "end", "via-password": "chain"},
+		{"name": "UDPProxy", "type": "tsubasa", "server": "192.0.2.7", "port": 15300, "password": "test", "dialer-proxy": "upstream"},
+	}
+	for _, options := range valid {
+		proxy, err := adapter.ParseProxy(options)
+		require.NoError(t, err, options)
+		require.NoError(t, proxy.Close())
+	}
+	base := map[string]any{"name": "Test", "type": "tsubasa", "server": "127.0.0.1", "port": 15300, "password": "test"}
+	for _, tc := range []map[string]any{
+		{"look": "quic"},
+		{"look": "bad", "sni": "example.org"},
+		{"look": "quic", "sni": "example.org", "obfs": true},
+		{"look": "quic", "sni": "example.org", "transport": "faketcp"},
+		{"look": "tls", "sni": "example.org", "transport": "udp"},
+		{"also": "not-an-ip"},
+		{"also": tsubasaAlsoList(16)},
+		{"also": "192.0.2.1", "via": "chain"},
+		{"also": "192.0.2.1", "transport": "faketcp"},
+		{"transport": "faketcp", "dialer-proxy": "upstream"},
+		{"transport": "auto", "dialer-proxy": "upstream"},
+		{"look": "tls", "look-name": "example.org", "transport": "faketcp", "interface-name": "tun0"},
+		{"transport": "faketcp-auto", "routing-mark": 123},
+		{"transport": "invalid"},
+	} {
+		options := make(map[string]any, len(base)+len(tc))
+		for k, v := range base {
+			options[k] = v
+		}
+		for k, v := range tc {
+			options[k] = v
+		}
+		_, err := adapter.ParseProxy(options)
+		require.Error(t, err, tc)
+	}
+}
+
+func tsubasaAlsoList(n int) string {
+	parts := make([]string, n)
+	for i := range parts {
+		parts[i] = fmt.Sprintf("2001:db8::%d", i+1)
+	}
+	return strings.Join(parts, ",")
 }
 
 type tsubasaDialCall struct {

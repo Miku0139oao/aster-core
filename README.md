@@ -64,7 +64,7 @@ The current upstream baseline is Mihomo `v1.19.29` at commit `e26714a181ac0e2fa8
 - `select`, `url-test`, `fallback`, and `load-balance` proxy groups with health checks.
 - Domain, GeoIP, GeoSite, IP/CIDR, ASN, process, port, inbound, user, network, and logical routing rules.
 - AnyTLS + REALITY outbound support, including `anytls://` REALITY link import.
-- Tsubasa v2 UDP outbound with TCP streams, UDP datagrams, FEC, obfuscation, and `tsubasa://` link import.
+- Tsubasa v2 outbound with TCP streams, UDP datagrams, FEC, obfuscation, QUIC/TLS look, fake-TCP, relay chains (`via`), extra addresses, multipath, and `tsubasa://` link import.
 - Optional AnyTLS + REALITY server listeners and live VLESS/AnyTLS user CRUD for advanced deployments.
 - Per-principal upload, download, and active-connection accounting.
 - Persistent global, device, rule, proxy, and proxy-group traffic governance with rolling quotas and compressed reports.
@@ -115,7 +115,7 @@ Do not copy Xray or sing-box JSON fields directly into this YAML; use the connec
 
 ## Tsubasa v2
 
-Aster includes a built-in Tsubasa v2 client for the [Tsubasa](https://github.com/AFK-in-RL/tsubasa) UDP tunnel and VPN. A `tsubasa` outbound carries TCP connections as reliable streams and UDP datagrams over a shared UDP session, with the handshake's Argon2id/X25519/ML-KEM exchange, optional stream FEC and `obfs` masking:
+Aster includes a built-in Tsubasa v2 client for the [Tsubasa](https://github.com/AFK-in-RL/tsubasa) tunnel and VPN. A `tsubasa` outbound carries TCP connections as reliable streams and UDP datagrams over one session, with the handshake's Argon2id/X25519/ML-KEM chain, optional stream FEC, obfuscation, QUIC/TLS look handshakes, fake-TCP transport, relay chains (`via`), extra addresses (`also`), and multipath `paths`:
 
 ```yaml
 proxies:
@@ -128,11 +128,26 @@ proxies:
     paths: 1
     mtu: 1452
     fec: false
+    transport: udp          # udp, faketcp, auto, faketcp-auto
     obfs: false
-    obfs-prefix: none
+    obfs-prefix: none       # none or tls (requires obfs)
+    # look: quic            # quic (with look-name) or tls (fake-TCP only)
+    # look-name: example.com
+    # sni: example.com      # alias for look-name
+    # also: "[2001:db8::1]:15300,203.0.113.2"
+    # via: "relay-password" # or via-password
 ```
 
-The server must run `tsubasa-tun -streams`. UDP forwarding also requires server datagram support, and each UDP datagram must fit in one tunnel packet. Only the UDP wire transport is implemented; relay chains (`via`), QUIC/TLS looks, fake TCP, and extra addresses (`also`) are not supported. Proxy providers accept direct UDP `tsubasa://` links in plain text or Base64 lists and skip links using those unsupported fields. Build with `no_tsubasa` to exclude the outbound.
+Supported modes and limitations:
+
+- **Transport:** `udp` (default) sends Tsubasa packets directly over UDP. `faketcp` wraps them in a synthetic TCP handshake over raw IPv4/IPv6 sockets (Linux only, requires `CAP_NET_RAW` / root). `auto` and `faketcp-auto` try UDP first for up to 5 seconds during the handshake and then fall back to fake-TCP (changing `look: quic` to `look: tls` under fake-TCP). Unlike upstream's bandwidth-driven mode, Aster does not switch transports mid-session after the handshake succeeds. Because fake-TCP uses raw sockets, `dialer-proxy`, `interface-name`, and `routing-mark` are rejected for `faketcp`, `auto`, `faketcp-auto`, and `look: tls`.
+- **Look:** `look: quic` needs `look-name` (or `sni`) and a UDP-capable transport (`udp`, `auto`, or `faketcp-auto`); it wraps the handshake in a browser-like QUIC Initial flight with ECH. `look: tls` needs `look-name`/`sni` and `transport: faketcp` and wraps fake-TCP segments as TLS records. `look` and `obfs` are mutually exclusive. Look modes use the classic 12-byte session header (the `cap312` flow-comeback exchange is not advertised).
+- **Obfs:** `obfs: true` with `obfs-prefix: tls` adds the fake TLS-record prefix; works with UDP, fake-TCP, and `via`.
+- **Also:** `also` lists up to 15 extra server addresses (IP or IP:port, comma-separated, with IPv6 ports bracketed as `[addr]:port`) for `udp`, `auto`, and `faketcp-auto` only; it cannot be combined with `via` or `look: tls`. Every listed address is a candidate session path: entries whose dial returns an error are skipped, and the initial handshake is tried on connected paths in order until one answers (failed candidates are closed). Look modes then join further paths best-effort within a bounded timeout and skip failed joins; plain UDP and fake-TCP keep subsequent paths as multipath sockets, so an address that dials but never answers can still appear in path rotation.
+- **Via:** `via` is the password of the first relay node (`tsubasa-tun -carry-listen` or `tsubasa-middle`). Aster opens the outer session to `server:port` with `via` and carries the inner end-server session with `password` over it; the outer hop supports classic/obfs/QUIC-look/TLS-look transports and can use multiple `paths`.
+- **Server requirements:** the server must run `tsubasa-tun -streams` (and datagram support for UDP forwarding); each UDP datagram must fit in one tunnel packet. `transport`/`look`/`obfs`/`via` must match the server and relay configuration. Fake-TCP needs Linux with raw socket permission; other platforms reject `faketcp`, `look: tls`, and the fake-TCP fallback of `auto`/`faketcp-auto`.
+
+Proxy providers accept direct `tsubasa://` links in plain text or Base64 lists, including the `transport`, `obfs`, `look`, `sni`/`look-name`, `also`, and `via` query fields, and skip links with invalid or conflicting combinations; `sni`/`look-name` without `look` is ignored like upstream. Build with `no_tsubasa` to exclude the outbound.
 
 ## Supported capabilities
 

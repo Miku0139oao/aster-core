@@ -1303,18 +1303,26 @@ proxies: # socks5
     # max-connection-receive-window： 20971520
 
   # Tsubasa v2（默认内置，构建时可用 no_tsubasa 排除）。服务端需启用 tsubasa-tun -streams。
-  # 仅支持 UDP 传输。代理 UDP 目标还需要服务端支持数据报。
+  # 代理 UDP 目标还需要服务端支持数据报；每个数据报需能放进单个隧道包。
   # - name: "Tsubasa"
   #   type: tsubasa
   #   server: example.org
   #   port: 15300
   #   password: "替换为服务端密码"
   #   udp: true         # 默认开启，控制是否允许代理 UDP 目标
-  #   paths: 1          # 同一会话的 UDP 路径数，1–16
-  #   mtu: 1452         # 外层 UDP 载荷上限，内层数据报还需留出协议开销，不支持分片
+  #   paths: 1          # 路径数，1–16
+  #   mtu: 1452         # 外层载荷上限，内层数据报还需留出协议开销，不支持分片
   #   fec: false        # 发送额外的前向纠错包
   #   obfs: false       # 与服务端配置一致
   #   obfs-prefix: none # 开启 obfs 后可选 tls
+  #   transport: udp    # udp（默认）、faketcp（仅 Linux 且需 raw socket 权限）、auto、faketcp-auto
+  #   # look: quic      # quic（需 look-name/sni，走 UDP 类传输）或 tls（需 transport: faketcp，fake-TCP 段包成 TLS record）
+  #   # look-name: example.com
+  #   # sni: example.com # look-name 的别名
+  #   # also: "[2001:db8::1]:15300,203.0.113.2" # 最多 15 个额外 UDP 服务端地址（仅 udp/auto/faketcp-auto，不可与 via 并用）
+  #   # （faketcp/auto/faketcp-auto/look: tls 不可同时设定 dialer-proxy、interface-name 或 routing-mark）
+  #   # via: "中继密码"  # relay 链：外层连接到 server:port 使用此密码，password 用于内层目标服务器
+  #   # via-password: "中继密码" # via 的别名
 
   # wireguard
   - name: "wg"

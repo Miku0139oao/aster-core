@@ -4,6 +4,7 @@ package convert_test
 
 import (
 	"encoding/base64"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -40,14 +41,66 @@ func TestConvertsV2RayTsubasaInvalid(t *testing.T) {
 		"host:1", "@host:1", "%zz@host:1", "test@:1", "test@host", "test@host:0",
 		"test@host:65536", "test@host:abc", "test@host:1?transport=tcp", "test@host:1?obfs=other",
 		"test@host:1?transport=udp&transport=tcp", "test@host:1?obfs=%zz",
-		"test@host:1?via=proxy", "test@host:1?look=example.org", "test@host:1?also=host2",
+		"test@host:1?via=", "test@host:1?look=example.org", "test@host:1?look=quic",
+		"test@host:1?look=quic&sni=example.org&obfs=tls",
+		"test@host:1?look=quic&sni=example.org&transport=faketcp",
+		"test@host:1?look=tls&sni=example.org",
+		"test@host:1?also=host2", "test@host:1?also=192.0.2.1&via=proxy",
+		"test@host:1?transport=faketcp&also=192.0.2.1",
 	} {
 		input.WriteString("tsubasa://" + body + "#Node\n")
 	}
+	also16 := make([]string, 16)
+	for i := range also16 {
+		also16[i] = "192.0.2." + strconv.Itoa(i+1)
+	}
+	input.WriteString("tsubasa://test@host:1?also=" + strings.Join(also16, ",") + "#Node\n")
 	input.WriteString("trojan://test@example.org:443#Node")
 	nodes, err := convert.ConvertsV2Ray([]byte(input.String()))
 	require.NoError(t, err)
 	require.Len(t, nodes, 1)
 	require.Equal(t, "trojan", nodes[0]["type"])
 	require.Equal(t, "Node", nodes[0]["name"])
+}
+
+func TestConvertsV2RayTsubasaOptions(t *testing.T) {
+	cases := []struct {
+		link string
+		want map[string]any
+	}{
+		{
+			"tsubasa://own@relay.example:15300?via=chain-password#Relay",
+			map[string]any{"type": "tsubasa", "name": "Relay", "server": "relay.example", "port": "15300", "password": "own", "obfs": false, "obfs-prefix": "", "udp": true, "via": "chain-password"},
+		},
+		{
+			"tsubasa://pw@proxy.example:443?look=quic&sni=www.example.org#Look",
+			map[string]any{"type": "tsubasa", "name": "Look", "server": "proxy.example", "port": "443", "password": "pw", "obfs": false, "obfs-prefix": "", "udp": true, "look": "quic", "sni": "www.example.org"},
+		},
+		{
+			"tsubasa://pw@proxy.example:443?look=tls&sni=www.example.org&transport=faketcp#TLS",
+			map[string]any{"type": "tsubasa", "name": "TLS", "server": "proxy.example", "port": "443", "password": "pw", "obfs": false, "obfs-prefix": "", "udp": true, "look": "tls", "sni": "www.example.org", "transport": "faketcp"},
+		},
+		{
+			"tsubasa://pw@192.0.2.7:15300?also=2001:db8::7,192.0.2.8:15301#Also",
+			map[string]any{"type": "tsubasa", "name": "Also", "server": "192.0.2.7", "port": "15300", "password": "pw", "obfs": false, "obfs-prefix": "", "udp": true, "also": "2001:db8::7,192.0.2.8:15301"},
+		},
+		{
+			"tsubasa://pw@192.0.2.7:15300?transport=auto&also=192.0.2.8#AlsoAuto",
+			map[string]any{"type": "tsubasa", "name": "AlsoAuto", "server": "192.0.2.7", "port": "15300", "password": "pw", "obfs": false, "obfs-prefix": "", "udp": true, "transport": "auto", "also": "192.0.2.8"},
+		},
+		{
+			"tsubasa://pw@proxy.example:443?look=quic&look-name=www.example.org&transport=auto#LookAuto",
+			map[string]any{"type": "tsubasa", "name": "LookAuto", "server": "proxy.example", "port": "443", "password": "pw", "obfs": false, "obfs-prefix": "", "udp": true, "look": "quic", "sni": "www.example.org", "transport": "auto"},
+		},
+		{
+			"tsubasa://pw@proxy.example:15300?sni=stale.example#StaleSNI",
+			map[string]any{"type": "tsubasa", "name": "StaleSNI", "server": "proxy.example", "port": "15300", "password": "pw", "obfs": false, "obfs-prefix": "", "udp": true},
+		},
+	}
+	for _, tc := range cases {
+		nodes, err := convert.ConvertsV2Ray([]byte(tc.link))
+		require.NoError(t, err)
+		require.Len(t, nodes, 1, tc.link)
+		require.Equal(t, tc.want, nodes[0], tc.link)
+	}
 }

@@ -6,12 +6,19 @@ import (
 	"context"
 	"errors"
 	"net"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	C "github.com/Miku0139oao/aster-core/constant"
 	"github.com/Miku0139oao/aster-core/transport/tsubasa"
+)
+
+const (
+	tsubasaHandshakeTimeout = 20 * time.Second
+	maxTsubasaAlso          = 15
 )
 
 type Tsubasa struct {
@@ -20,6 +27,8 @@ type Tsubasa struct {
 	cancel      context.CancelFunc
 	config      *tsubasa.Config
 	dialerProxy string
+	port        int
+	also        []string
 
 	mu      sync.Mutex
 	session *tsubasaSession
@@ -39,8 +48,44 @@ func NewTsubasa(option TsubasaOption) (*Tsubasa, error) {
 	if option.Password == "" {
 		return nil, errors.New("tsubasa: missing password")
 	}
-	if option.Transport != "" && option.Transport != "udp" {
-		return nil, errors.New("tsubasa: only UDP transport is supported")
+	transport := strings.ToLower(strings.TrimSpace(option.Transport))
+	switch transport {
+	case "", "udp":
+		transport = "udp"
+	case "faketcp", "auto", "faketcp-auto":
+	default:
+		return nil, errors.New("tsubasa: transport must be udp, faketcp, auto, or faketcp-auto")
+	}
+	look := strings.ToLower(strings.TrimSpace(option.Look))
+	lookName := strings.TrimSpace(option.LookName)
+	if lookName == "" {
+		lookName = strings.TrimSpace(option.Sni)
+	}
+	switch look {
+	case "":
+		lookName = "" // upstream links carry an unused sni after look is cleared
+	case "quic":
+		if option.Obfs {
+			return nil, errors.New("tsubasa: look and obfs are mutually exclusive")
+		}
+		if lookName == "" {
+			return nil, errors.New("tsubasa: look quic requires look-name or sni")
+		}
+		if transport == "faketcp" {
+			return nil, errors.New("tsubasa: look quic is for UDP")
+		}
+	case "tls":
+		if option.Obfs {
+			return nil, errors.New("tsubasa: look and obfs are mutually exclusive")
+		}
+		if lookName == "" {
+			return nil, errors.New("tsubasa: look tls requires look-name or sni")
+		}
+		if transport != "faketcp" {
+			return nil, errors.New("tsubasa: look tls requires faketcp transport")
+		}
+	default:
+		return nil, errors.New("tsubasa: look must be quic or tls")
 	}
 	if option.ObfsPrefix != "" && option.ObfsPrefix != "none" && (option.ObfsPrefix != "tls" || !option.Obfs) {
 		return nil, errors.New("tsubasa: obfs-prefix must be none or tls (requires obfs)")
@@ -50,6 +95,39 @@ func NewTsubasa(option TsubasaOption) (*Tsubasa, error) {
 	}
 	if option.MTU < 1200 || option.MTU > 65507 {
 		return nil, errors.New("tsubasa: mtu must be between 1200 and 65507")
+	}
+	via := option.Via
+	if via == "" {
+		via = option.ViaPassword
+	}
+	// Fake-TCP uses raw sockets and cannot carry these dialer options.
+	if (transport == "faketcp" || transport == "auto" || transport == "faketcp-auto" || look == "tls") &&
+		(option.DialerProxy != "" || option.Interface != "" || option.RoutingMark != 0) {
+		return nil, errors.New("tsubasa: fake-TCP transport does not support dialer-proxy, interface-name, or routing-mark")
+	}
+	var also []string
+	if raw := strings.TrimSpace(option.Also); raw != "" {
+		if via != "" {
+			return nil, errors.New("tsubasa: also cannot be combined with via")
+		}
+		if transport == "faketcp" || look == "tls" {
+			return nil, errors.New("tsubasa: also is for UDP ways only")
+		}
+		for _, part := range strings.Split(raw, ",") {
+			part = strings.TrimSpace(part)
+			if part == "" {
+				return nil, errors.New("tsubasa: empty also address")
+			}
+			if _, err := netip.ParseAddr(part); err != nil {
+				if ap, err := netip.ParseAddrPort(part); err != nil || ap.Port() == 0 {
+					return nil, errors.New("tsubasa: also entries must be IP or IP:port")
+				}
+			}
+			also = append(also, part)
+		}
+		if len(also) > maxTsubasaAlso {
+			return nil, errors.New("tsubasa: also supports at most 15 addresses")
+		}
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	t := &Tsubasa{
@@ -66,6 +144,8 @@ func NewTsubasa(option TsubasaOption) (*Tsubasa, error) {
 		ctx:         ctx,
 		cancel:      cancel,
 		dialerProxy: option.DialerProxy,
+		port:        option.Port,
+		also:        also,
 		config: &tsubasa.Config{
 			Password:   option.Password,
 			MTU:        option.MTU,
@@ -73,6 +153,10 @@ func NewTsubasa(option TsubasaOption) (*Tsubasa, error) {
 			FEC:        option.FEC,
 			Obfs:       option.Obfs,
 			ObfsPrefix: option.ObfsPrefix,
+			Look:       look,
+			LookName:   lookName,
+			Transport:  transport,
+			Via:        via,
 		},
 	}
 	t.dialer = option.NewDialer(t.DialOptions())
@@ -116,14 +200,22 @@ func (t *Tsubasa) connect(ctx context.Context) (*tsubasa.Client, error) {
 }
 
 func (t *Tsubasa) start(s *tsubasaSession) {
-	ctx, cancel := context.WithTimeout(t.ctx, C.DefaultUDPTimeout)
+	ctx, cancel := context.WithTimeout(t.ctx, tsubasaHandshakeTimeout)
 	defer cancel()
 	// 同一会话只解析一次，避免多个 UDP 路径连到不同的服务端。
 	server, err := resolveUDPAddr(ctx, "udp", t.addr, t.prefer)
 	var client *tsubasa.Client
 	if err == nil {
-		client, err = t.config.Dial(ctx, func(ctx context.Context) (net.Conn, error) {
-			return t.dialer.DialContext(ctx, "udp", server.String())
+		targets := []string{server.String()}
+		for _, a := range t.also {
+			if ap, err1 := netip.ParseAddrPort(a); err1 == nil {
+				targets = append(targets, ap.String())
+			} else if ip, err1 := netip.ParseAddr(a); err1 == nil {
+				targets = append(targets, netip.AddrPortFrom(ip.Unmap(), uint16(t.port)).String())
+			}
+		}
+		client, err = t.config.DialTargets(ctx, targets, func(ctx context.Context, addr string) (net.Conn, error) {
+			return t.dialer.DialContext(ctx, "udp", addr)
 		})
 	}
 
