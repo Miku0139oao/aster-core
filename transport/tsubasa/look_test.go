@@ -4,10 +4,12 @@ package tsubasa
 
 import (
 	"bytes"
+	"context"
 	"crypto/ecdh"
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
+	"net"
 	"testing"
 	"time"
 
@@ -337,5 +339,30 @@ func TestHybridRejectsServerWithoutStreams(t *testing.T) {
 	sealed := aead.Seal(nil, nonce, reply, append(append([]byte(nil), ephS...), ct...))
 	if _, _, err := hi.finish(ephS, ct, nonce, sealed); !errors.Is(err, errNoStreams) {
 		t.Fatalf("expected errNoStreams, got %v", err)
+	}
+}
+
+func TestHandshakeFirstPathFailover(t *testing.T) {
+	c1, p1 := net.Pipe()
+	c2, p2 := net.Pipe()
+	c3, p3 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+	defer c3.Close()
+	defer p1.Close()
+	defer p2.Close()
+	defer p3.Close()
+	want := &sessionKeys{id: 7}
+	paths, keys, err := handshakeFirstPath(context.Background(), []net.Conn{c1, c2, c3}, func(_ context.Context, conn net.Conn) (*sessionKeys, error) {
+		if conn == c1 {
+			return nil, errors.New("silent path")
+		}
+		return want, nil
+	})
+	if err != nil || keys != want || len(paths) != 2 || paths[0] != c2 || paths[1] != c3 {
+		t.Fatalf("failover: paths=%d keys_ok=%v err=%v", len(paths), keys == want, err)
+	}
+	if _, err := c1.Write([]byte{1}); err == nil {
+		t.Fatal("failed path was not closed")
 	}
 }

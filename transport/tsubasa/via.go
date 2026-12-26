@@ -270,14 +270,15 @@ func dialVia(ctx context.Context, cfg *Config, paths []net.Conn, psk, hopPSK []b
 	var look lookShaper
 	var err error
 	if cfg.Look == "quic" {
-		keys, err = lookQuicHandshakeCaps(ctx, paths[0], hopPSK, cfg.LookName, nil, outerCaps)
+		paths, keys, err = handshakeFirstPath(ctx, paths, func(actx context.Context, conn net.Conn) (*sessionKeys, error) {
+			return lookQuicHandshakeCaps(actx, conn, hopPSK, cfg.LookName, nil, outerCaps)
+		})
 		if err != nil {
 			return nil, err
 		}
-		for i := 1; i < len(paths); i++ {
-			if _, err := lookQuicHandshakeCaps(ctx, paths[i], hopPSK, cfg.LookName, &pathJoin{sid: keys.id, path: byte(i)}, outerCaps); err != nil {
-				return nil, err
-			}
+		paths, err = joinQuicLookPaths(ctx, paths, hopPSK, cfg.LookName, keys.id, outerCaps)
+		if err != nil {
+			return nil, err
 		}
 		look, err = newLookQuicShaper(hopPSK, keys.id)
 		if err != nil {
@@ -285,18 +286,22 @@ func dialVia(ctx context.Context, cfg *Config, paths []net.Conn, psk, hopPSK []b
 		}
 	} else if cfg.Look == "tls" {
 		var tlsLook *lookTLSState
-		keys, tlsLook, err = lookTLSHandshakeCaps(ctx, paths[0], hopPSK, cfg.LookName, nil, outerCaps)
+		paths, keys, err = handshakeFirstPath(ctx, paths, func(actx context.Context, conn net.Conn) (k *sessionKeys, e error) {
+			k, tlsLook, e = lookTLSHandshakeCaps(actx, conn, hopPSK, cfg.LookName, nil, outerCaps)
+			return k, e
+		})
 		if err != nil {
 			return nil, err
 		}
-		for i := 1; i < len(paths); i++ {
-			if _, _, err := lookTLSHandshakeCaps(ctx, paths[i], hopPSK, cfg.LookName, &pathJoin{sid: keys.id, path: byte(i)}, outerCaps); err != nil {
-				return nil, err
-			}
+		paths, err = joinTLSLookPaths(ctx, paths, hopPSK, cfg.LookName, keys.id, outerCaps)
+		if err != nil {
+			return nil, err
 		}
 		look = tlsLook
 	} else {
-		keys, err = handshakeWithCaps(ctx, paths[0], hopPSK, cfg.Obfs, cfg.ObfsPrefix, outerCaps)
+		paths, keys, err = handshakeFirstPath(ctx, paths, func(actx context.Context, conn net.Conn) (*sessionKeys, error) {
+			return handshakeWithCaps(actx, conn, hopPSK, cfg.Obfs, cfg.ObfsPrefix, outerCaps)
+		})
 		if err != nil {
 			return nil, err
 		}
