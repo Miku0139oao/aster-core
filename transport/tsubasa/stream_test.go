@@ -135,7 +135,9 @@ func TestEmitPacingSkipsReportPacket(t *testing.T) {
 	if err := c.emit([]byte{1, framePing}); err != nil {
 		t.Fatal(err)
 	}
-	if c.sender.paceNext.Sub(now) != time.Millisecond {
+	// paceAccount 以 emit 内的当前时刻记账；调度延迟超过 paceCredit（2ms）时
+	// 从当前时刻减 paceCredit 起算，所以按区间断言，不依赖 <2ms 的墙钟。
+	if done := time.Now(); c.sender.paceNext.Before(now.Add(time.Millisecond)) || c.sender.paceNext.After(done.Add(time.Millisecond)) {
 		t.Fatalf("data emit pacing advance %v", c.sender.paceNext.Sub(now))
 	}
 }
