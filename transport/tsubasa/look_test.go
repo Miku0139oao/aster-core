@@ -4,9 +4,14 @@ package tsubasa
 
 import (
 	"bytes"
+	"crypto/ecdh"
 	"crypto/rand"
 	"encoding/binary"
+	"errors"
 	"testing"
+	"time"
+
+	"github.com/metacubex/mlkem"
 )
 
 func testServerHello(t *testing.T, sessionID []byte, suite uint16, keyShare []byte) []byte {
@@ -204,5 +209,133 @@ func TestViaOuterFrameParsing(t *testing.T) {
 	case got := <-outer.recv:
 		t.Fatalf("delivered wrong channel: %q", got)
 	default:
+	}
+}
+
+func TestQuicTryFinishPartialStreamNoPanic(t *testing.T) {
+	q := &quicLookHandshake{
+		psk:       derivePSK("partial-stream-test"),
+		x25519Pub: make([]byte, 32),
+		crypto:    map[uint64][]byte{0: {2, 0, 0, 16}}, // declares 20 bytes, only 4 present
+		hsRaw:     [][]byte{make([]byte, helloTailLen)},
+		largest:   -1,
+	}
+	if keys, err := q.tryFinish(); keys != nil || err != nil {
+		t.Fatalf("partial stream: keys=%v err=%v", keys, err)
+	}
+}
+
+func TestQuicInitialForgedPNWindow(t *testing.T) {
+	dcid := []byte{1, 2, 3, 4, 5, 6, 7, 8}
+	secrets, err := deriveQuicInitialSecrets(dcid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkt, err := buildQuicInitialPacket(secrets.server, dcid, nil, nil, 7, 0, []byte("payload"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkt[len(pkt)-1] ^= 0x80 // corrupt the ciphertext tail/tag outside the HP sample
+	largest := int64(-1)
+	if _, _, err := openQuicInitialPacket(&secrets.server, pkt, &largest); err == nil {
+		t.Fatal("accepted a forged Initial packet")
+	}
+	if largest != -1 {
+		t.Fatalf("failed packet advanced largest to %d", largest)
+	}
+}
+
+func TestQuicFrameParsing(t *testing.T) {
+	// ACK_ECN (0x03) carries three trailing ECN counts before the CRYPTO frame.
+	ackECN := []byte{0x03, 0x01, 0x00, 0x00, 0x00, 0x05, 0x06, 0x07, 0x06, 0x00, 0x03, 'a', 'b', 'c'}
+	chunks := parseQuicCryptoFrames(ackECN)
+	if len(chunks) != 1 || chunks[0].offset != 0 || string(chunks[0].data) != "abc" {
+		t.Fatalf("ACK_ECN frames: %+v", chunks)
+	}
+	// 0x1c transport close has a Frame Type field; 0x1d application close does not.
+	for _, tc := range []struct {
+		name string
+		in   []byte
+	}{
+		{"transport", []byte{0x1c, 0x0a, 0x1e, 0x03, 'x', 'y', 'z', 0x06, 0x00, 0x02, 'o', 'k'}},
+		{"application", []byte{0x1d, 0x0a, 0x02, 'x', 'y', 0x06, 0x00, 0x02, 'o', 'k'}},
+	} {
+		chunks := parseQuicCryptoFrames(tc.in)
+		if len(chunks) != 1 || chunks[0].offset != 0 || string(chunks[0].data) != "ok" {
+			t.Fatalf("%s close frames: %+v", tc.name, chunks)
+		}
+	}
+}
+
+func TestQuicTransportParamsVarint(t *testing.T) {
+	b := buildQUICTransportParams()
+	params := make(map[uint64][]byte)
+	for len(b) > 0 {
+		id, n := readQuicVarint(b)
+		if n == 0 {
+			t.Fatalf("bad parameter id at %x", b)
+		}
+		b = b[n:]
+		l, n := readQuicVarint(b)
+		if n == 0 || l > uint64(len(b)-n) {
+			t.Fatalf("bad parameter length at %x", b)
+		}
+		b = b[n:]
+		params[id] = append([]byte(nil), b[:l]...)
+		b = b[l:]
+	}
+	if string(params[0x3128]) != "ORIG" {
+		t.Fatalf("missing 0x3128 parameter: %x", params)
+	}
+	if got := params[0x11]; !bytes.Equal(got, []byte{0, 0, 0, 1, 0, 0, 0, 1}) {
+		t.Fatalf("unexpected 0x11 parameter: %x", got)
+	}
+	if got := params[0x08]; !bytes.Equal(got, []byte{0x40, 0x64}) {
+		t.Fatalf("unexpected 0x08 parameter: %x", got)
+	}
+}
+
+func TestLookTLSReceiveShortSegment(t *testing.T) {
+	h := &tlsLookHandshake{}
+	if keys, err := h.receive([]byte{0x16, 3, 3, 0}); keys != nil || err != nil {
+		t.Fatalf("short segment: keys=%v err=%v", keys, err)
+	}
+}
+
+func TestHybridRejectsServerWithoutStreams(t *testing.T) {
+	psk := derivePSK("hybrid-caps-test")
+	hi, err := newHybridInitiator(psk, clientCaps, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := hi.init(176 - echNonceLen); err != nil {
+		t.Fatal(err)
+	}
+	ek, err := mlkem.NewEncapsulationKey768(hi.ek)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, ct := ek.Encapsulate()
+	ephSPriv, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ephS := ephSPriv.PublicKey().Bytes()
+	ephC := hi.x25519.PublicKey().Bytes()
+	reply := make([]byte, 12)
+	binary.BigEndian.PutUint64(reply, uint64(time.Now().Unix()))
+	binary.BigEndian.PutUint32(reply[8:], 42)
+	reply = appendField(reply, fieldVersions, []byte{wireVersion})
+	var capsRaw [8]byte
+	binary.LittleEndian.PutUint64(capsRaw[:], capPQ|capKEM|capDatagrams)
+	reply = appendField(reply, fieldCaps, capsRaw[:])
+	aead, err := packetAEAD(psk, "tsubasa-handshake-v1|"+hybridLabel+"reply|", append(append([]byte(nil), ephC...), ephS...))
+	if err != nil {
+		t.Fatal(err)
+	}
+	nonce := make([]byte, 12)
+	sealed := aead.Seal(nil, nonce, reply, append(append([]byte(nil), ephS...), ct...))
+	if _, _, err := hi.finish(ephS, ct, nonce, sealed); !errors.Is(err, errNoStreams) {
+		t.Fatalf("expected errNoStreams, got %v", err)
 	}
 }

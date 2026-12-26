@@ -478,8 +478,11 @@ func dialFakeTCP(ctx context.Context, target string, psk []byte, timeout time.Du
 				continue
 			}
 			if s.flags&fakeTCPFlagRST != 0 {
-				c.Close()
-				return nil, errors.New("tsubasa: fake-TCP connection reset")
+				if s.flags&fakeTCPFlagACK != 0 && s.ack == isn+1 {
+					c.Close()
+					return nil, errors.New("tsubasa: fake-TCP connection reset")
+				}
+				continue
 			}
 			if s.flags&fakeTCPFlagSYN != 0 && s.flags&fakeTCPFlagACK != 0 && s.ack == isn+1 {
 				c.mu.Lock()
@@ -648,13 +651,23 @@ func (c *fakeTCPConn) Read(b []byte) (int, error) {
 				continue
 			}
 			if s.flags&fakeTCPFlagRST != 0 {
+				var challenge []byte
+				closed := false
 				c.mu.Lock()
-				if s.seq == c.rcvSeq {
+				switch delta := int32(s.seq - c.rcvSeq); {
+				case delta == 0:
 					c.closed = true
+					closed = true
+				case delta > 0 && delta < 0xffff:
+					// In-window reset: answer with a challenge ACK per RFC 5961.
+					challenge = buildFakeTCPPacket(c.localIP, c.remoteIP, c.localPort, c.remotePort, c.sndSeq, c.rcvSeq, fakeTCPFlagACK, nil, nil, c.nextIDLocked(), 65535)
 				}
 				c.mu.Unlock()
-				if c.isClosed() {
+				if closed {
 					return 0, net.ErrClosed
+				}
+				if challenge != nil {
+					_, _ = c.raw.WriteToIP(challenge, &net.IPAddr{IP: c.remoteIP.AsSlice()})
 				}
 				continue
 			}
@@ -675,7 +688,7 @@ func (c *fakeTCPConn) Read(b []byte) (int, error) {
 			if len(s.payload) > 0 {
 				payload = append([]byte(nil), s.payload...)
 				c.mu.Lock()
-				if end := s.seq + uint32(len(s.payload)); end > c.rcvSeq {
+				if end := s.seq + uint32(len(s.payload)); fakeTCPSeqAfter(end, c.rcvSeq) {
 					c.rcvSeq = end
 				}
 				c.mu.Unlock()
@@ -684,8 +697,17 @@ func (c *fakeTCPConn) Read(b []byte) (int, error) {
 		c.pending = payload
 	}
 	data, rest := cutTLSRecord(c.pending)
-	c.pending = rest
-	return copy(b, data), nil
+	n := copy(b, data)
+	if n < len(data) {
+		c.pending = c.pending[n:]
+	} else {
+		c.pending = rest
+	}
+	return n, nil
+}
+
+func fakeTCPSeqAfter(a, b uint32) bool {
+	return int32(a-b) > 0
 }
 
 func (c *fakeTCPConn) isClosed() bool {

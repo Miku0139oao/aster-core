@@ -14,7 +14,11 @@ func validTsubasaAlso(raw string) bool {
 	if strings.TrimSpace(raw) == "" {
 		return false
 	}
-	for _, part := range strings.Split(raw, ",") {
+	parts := strings.Split(raw, ",")
+	if len(parts) > 15 {
+		return false
+	}
+	for _, part := range parts {
 		part = strings.TrimSpace(part)
 		if part == "" {
 			return false
@@ -80,14 +84,12 @@ func convertTsubasa(line string, names map[string]int) map[string]any {
 	}
 	switch look {
 	case "":
-		if sni != "" {
-			return nil
-		}
+		sni = "" // upstream links may retain a look's sni after look is cleared
 	case "quic":
 		if obfs || sni == "" {
 			return nil
 		}
-		if transport != "udp" && transport != "faketcp-auto" {
+		if transport != "udp" && transport != "auto" && transport != "faketcp-auto" {
 			return nil
 		}
 	case "tls":
@@ -107,7 +109,7 @@ func convertTsubasa(line string, names map[string]int) map[string]any {
 	}
 	also := query.Get("also")
 	if also != "" {
-		if via != "" || !validTsubasaAlso(also) || (transport != "udp" && transport != "faketcp-auto") {
+		if via != "" || !validTsubasaAlso(also) || (transport != "udp" && transport != "auto" && transport != "faketcp-auto") {
 			return nil
 		}
 	}

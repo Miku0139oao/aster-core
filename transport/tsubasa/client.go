@@ -251,11 +251,21 @@ func (cfg *Config) dialWith(ctx context.Context, npaths int, targets []string, d
 		if err != nil {
 			return nil, err
 		}
-		for i := 1; i < len(paths); i++ {
-			if _, err := lookQuicHandshake(ctx, paths[i], cfg.psk, cfg.LookName, &pathJoin{sid: keys.id, path: byte(i)}); err != nil {
-				return nil, err
+		// Extra paths are optional: a path whose join does not answer is
+		// closed instead of failing the session on the working paths.
+		kept := paths[:1]
+		for _, conn := range paths[1:] {
+			idx := byte(len(kept))
+			if _, err := lookQuicHandshake(ctx, conn, cfg.psk, cfg.LookName, &pathJoin{sid: keys.id, path: idx}); err != nil {
+				conn.Close()
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				continue
 			}
+			kept = append(kept, conn)
 		}
+		paths = kept
 		look, err = newLookQuicShaper(cfg.psk, keys.id)
 		if err != nil {
 			return nil, err
@@ -266,11 +276,19 @@ func (cfg *Config) dialWith(ctx context.Context, npaths int, targets []string, d
 		if err != nil {
 			return nil, err
 		}
-		for i := 1; i < len(paths); i++ {
-			if _, _, err := lookTLSHandshakeCaps(ctx, paths[i], cfg.psk, cfg.LookName, &pathJoin{sid: keys.id, path: byte(i)}, clientCaps); err != nil {
-				return nil, err
+		kept := paths[:1]
+		for _, conn := range paths[1:] {
+			idx := byte(len(kept))
+			if _, _, err := lookTLSHandshakeCaps(ctx, conn, cfg.psk, cfg.LookName, &pathJoin{sid: keys.id, path: idx}, clientCaps); err != nil {
+				conn.Close()
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				continue
 			}
+			kept = append(kept, conn)
 		}
+		paths = kept
 		look = tlsLook
 	} else {
 		keys, err = handshake(ctx, paths[0], cfg.psk, cfg.Obfs, cfg.ObfsPrefix)

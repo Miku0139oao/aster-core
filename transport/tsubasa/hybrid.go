@@ -215,6 +215,9 @@ func (h *hybridInitiator) finish(ephS, ct, nonce, sealed []byte) (*sessionKeys, 
 	// The base keys and chain are those of the classic handshake, with the
 	// post-quantum capability forced into the negotiated set.
 	caps := (h.caps | capPQ) & (fields.caps | capPQ)
+	if h.caps&capStreams != 0 && caps&capStreams == 0 {
+		return nil, fields, errNoStreams
+	}
 	prk := hkdf.Extract(sha256.New, dh, h.psk)
 	transcript := append(append([]byte(nil), ephC...), ephS...)
 	transcript = append(transcript, wireVersion)

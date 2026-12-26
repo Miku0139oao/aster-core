@@ -1319,7 +1319,8 @@ proxies: # socks5
   #   # look: quic      # quic（需 look-name/sni，走 UDP 类传输）或 tls（需 transport: faketcp，fake-TCP 段包成 TLS record）
   #   # look-name: example.com
   #   # sni: example.com # look-name 的别名
-  #   # also: "2001:db8::1:15300,203.0.113.2" # 额外 UDP 服务端地址（仅 UDP 类传输，不可与 via 并用）
+  #   # also: "[2001:db8::1]:15300,203.0.113.2" # 最多 15 个额外 UDP 服务端地址（仅 udp/auto/faketcp-auto，不可与 via 并用）
+  #   # （faketcp/auto/faketcp-auto/look: tls 不可同时设定 dialer-proxy、interface-name 或 routing-mark）
   #   # via: "中继密码"  # relay 链：外层连接到 server:port 使用此密码，password 用于内层目标服务器
   #   # via-password: "中继密码" # via 的别名
 

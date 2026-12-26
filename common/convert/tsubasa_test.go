@@ -4,6 +4,7 @@ package convert_test
 
 import (
 	"encoding/base64"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -46,10 +47,14 @@ func TestConvertsV2RayTsubasaInvalid(t *testing.T) {
 		"test@host:1?look=tls&sni=example.org",
 		"test@host:1?also=host2", "test@host:1?also=192.0.2.1&via=proxy",
 		"test@host:1?transport=faketcp&also=192.0.2.1",
-		"test@host:1?sni=example.org",
 	} {
 		input.WriteString("tsubasa://" + body + "#Node\n")
 	}
+	also16 := make([]string, 16)
+	for i := range also16 {
+		also16[i] = "192.0.2." + strconv.Itoa(i+1)
+	}
+	input.WriteString("tsubasa://test@host:1?also=" + strings.Join(also16, ",") + "#Node\n")
 	input.WriteString("trojan://test@example.org:443#Node")
 	nodes, err := convert.ConvertsV2Ray([]byte(input.String()))
 	require.NoError(t, err)
@@ -78,6 +83,18 @@ func TestConvertsV2RayTsubasaOptions(t *testing.T) {
 		{
 			"tsubasa://pw@192.0.2.7:15300?also=2001:db8::7,192.0.2.8:15301#Also",
 			map[string]any{"type": "tsubasa", "name": "Also", "server": "192.0.2.7", "port": "15300", "password": "pw", "obfs": false, "obfs-prefix": "", "udp": true, "also": "2001:db8::7,192.0.2.8:15301"},
+		},
+		{
+			"tsubasa://pw@192.0.2.7:15300?transport=auto&also=192.0.2.8#AlsoAuto",
+			map[string]any{"type": "tsubasa", "name": "AlsoAuto", "server": "192.0.2.7", "port": "15300", "password": "pw", "obfs": false, "obfs-prefix": "", "udp": true, "transport": "auto", "also": "192.0.2.8"},
+		},
+		{
+			"tsubasa://pw@proxy.example:443?look=quic&look-name=www.example.org&transport=auto#LookAuto",
+			map[string]any{"type": "tsubasa", "name": "LookAuto", "server": "proxy.example", "port": "443", "password": "pw", "obfs": false, "obfs-prefix": "", "udp": true, "look": "quic", "sni": "www.example.org", "transport": "auto"},
+		},
+		{
+			"tsubasa://pw@proxy.example:15300?sni=stale.example#StaleSNI",
+			map[string]any{"type": "tsubasa", "name": "StaleSNI", "server": "proxy.example", "port": "15300", "password": "pw", "obfs": false, "obfs-prefix": "", "udp": true},
 		},
 	}
 	for _, tc := range cases {

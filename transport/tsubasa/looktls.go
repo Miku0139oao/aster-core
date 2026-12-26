@@ -123,8 +123,8 @@ func parseECHBody(b []byte) ([]byte, error) {
 func buildQUICTransportParams() []byte {
 	var b []byte
 	put := func(id uint64, val []byte) {
-		b = binary.AppendUvarint(b, id)
-		b = binary.AppendUvarint(b, uint64(len(val)))
+		b = appendQuicVarint(b, id)
+		b = appendQuicVarint(b, uint64(len(val)))
 		b = append(b, val...)
 	}
 	put(0x01, []byte{0x80, 0x00, 0x75, 0x30}) // max_idle_timeout 30s
@@ -140,8 +140,8 @@ func buildQUICTransportParams() []byte {
 	put(0x3128, []byte("ORIG"))
 	vi := binary.BigEndian.AppendUint32(nil, 1)
 	vi = binary.BigEndian.AppendUint32(vi, 1)
-	b = binary.AppendUvarint(b, 0x11)
-	b = binary.AppendUvarint(b, uint64(len(vi)))
+	b = appendQuicVarint(b, 0x11)
+	b = appendQuicVarint(b, uint64(len(vi)))
 	b = append(b, vi...)
 	return b
 }

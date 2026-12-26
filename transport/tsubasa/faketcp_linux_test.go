@@ -3,6 +3,7 @@
 package tsubasa
 
 import (
+	"bytes"
 	"net/netip"
 	"testing"
 )
@@ -35,5 +36,34 @@ func TestFakeTCPSynISNToken(t *testing.T) {
 	}
 	if isn == 0 {
 		t.Fatal("unexpected zero ISN")
+	}
+}
+
+func TestFakeTCPSeqAfterWraps(t *testing.T) {
+	if !fakeTCPSeqAfter(0x00000010, 0xffffff00) {
+		t.Fatal("sequence crossing 2^32 was not treated as newer")
+	}
+	if fakeTCPSeqAfter(0xffffff00, 0x00000010) {
+		t.Fatal("pre-wrap sequence was treated as newer")
+	}
+	if !fakeTCPSeqAfter(5, 4) || fakeTCPSeqAfter(4, 5) || fakeTCPSeqAfter(4, 4) {
+		t.Fatal("basic sequence comparison failed")
+	}
+}
+
+func TestFakeTCPReadSmallBufferKeepsTail(t *testing.T) {
+	record := append([]byte{0x17, 3, 3, 0, 4}, []byte("abcd")...)
+	c := &fakeTCPConn{pending: record}
+	var got []byte
+	for len(got) < len(record) {
+		buf := make([]byte, 3)
+		n, err := c.Read(buf)
+		if err != nil || n == 0 {
+			t.Fatalf("read: n=%d err=%v", n, err)
+		}
+		got = append(got, buf[:n]...)
+	}
+	if !bytes.Equal(got, record) || len(c.pending) != 0 {
+		t.Fatalf("got %x pending %d, want %x", got, len(c.pending), record)
 	}
 }

@@ -84,7 +84,7 @@ func startTLSLookHandshake(psk []byte, serverName string, path *pathJoin, announ
 
 // receive consumes one segment (or a coalesced run) of the server's answer.
 func (h *tlsLookHandshake) receive(seg []byte) (*sessionKeys, error) {
-	if len(seg) < 4 || seg[0] != tlsRecHandshake || seg[1] != 3 {
+	if len(seg) < 5 || seg[0] != tlsRecHandshake || seg[1] != 3 {
 		return nil, nil
 	}
 	recLen := int(binary.BigEndian.Uint16(seg[3:5]))

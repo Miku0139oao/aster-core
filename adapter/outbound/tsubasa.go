@@ -16,7 +16,10 @@ import (
 	"github.com/Miku0139oao/aster-core/transport/tsubasa"
 )
 
-const tsubasaHandshakeTimeout = 20 * time.Second
+const (
+	tsubasaHandshakeTimeout = 20 * time.Second
+	maxTsubasaAlso          = 15
+)
 
 type Tsubasa struct {
 	*Base
@@ -60,9 +63,7 @@ func NewTsubasa(option TsubasaOption) (*Tsubasa, error) {
 	}
 	switch look {
 	case "":
-		if lookName != "" {
-			return nil, errors.New("tsubasa: look-name/sni requires look")
-		}
+		lookName = "" // upstream links carry an unused sni after look is cleared
 	case "quic":
 		if option.Obfs {
 			return nil, errors.New("tsubasa: look and obfs are mutually exclusive")
@@ -99,6 +100,11 @@ func NewTsubasa(option TsubasaOption) (*Tsubasa, error) {
 	if via == "" {
 		via = option.ViaPassword
 	}
+	// Fake-TCP uses raw sockets and cannot carry these dialer options.
+	if (transport == "faketcp" || transport == "auto" || transport == "faketcp-auto" || look == "tls") &&
+		(option.DialerProxy != "" || option.Interface != "" || option.RoutingMark != 0) {
+		return nil, errors.New("tsubasa: fake-TCP transport does not support dialer-proxy, interface-name, or routing-mark")
+	}
 	var also []string
 	if raw := strings.TrimSpace(option.Also); raw != "" {
 		if via != "" {
@@ -118,6 +124,9 @@ func NewTsubasa(option TsubasaOption) (*Tsubasa, error) {
 				}
 			}
 			also = append(also, part)
+		}
+		if len(also) > maxTsubasaAlso {
+			return nil, errors.New("tsubasa: also supports at most 15 addresses")
 		}
 	}
 	ctx, cancel := context.WithCancel(context.Background())

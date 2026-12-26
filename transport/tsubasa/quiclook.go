@@ -362,11 +362,14 @@ func openQuicInitialPacket(keys *quicInitialKeys, raw []byte, largest *int64) (p
 		truncated = truncated<<8 | uint64(b)
 	}
 	pn := decodeQuicPN(*largest, truncated, pnLen*8)
-	*largest = int64(pn)
 	nonce := quicNonce(&keys.iv, pn)
 	payload, err = keys.aead.Open(nil, nonce[:], raw[info.pnOff+pnLen:info.end], hdr)
 	if err != nil {
 		return nil, info, errors.New("tsubasa: QUIC Initial decryption failed")
+	}
+	// Only advance after authentication so forged packets cannot move the PN window.
+	if int64(pn) > *largest {
+		*largest = int64(pn)
 	}
 	return payload, info, nil
 }
@@ -399,7 +402,7 @@ func parseQuicCryptoFrames(payload []byte) []quicCryptoChunk {
 			continue
 		case 0x01: // PING
 			continue
-		case 0x02, 0x03: // ACK
+		case 0x02, 0x03: // ACK / ACK_ECN
 			if _, ok = next(); !ok {
 				return out
 			}
@@ -421,6 +424,13 @@ func parseQuicCryptoFrames(payload []byte) []quicCryptoChunk {
 					return out
 				}
 			}
+			if typ == 0x03 { // ECT0 Count, ECT1 Count, ECN-CE Count
+				for i := 0; i < 3; i++ {
+					if _, ok = next(); !ok {
+						return out
+					}
+				}
+			}
 		case 0x06: // CRYPTO
 			off, ok1 := next()
 			l, ok2 := next()
@@ -439,7 +449,7 @@ func parseQuicCryptoFrames(payload []byte) []quicCryptoChunk {
 			if _, ok = next(); !ok {
 				return out
 			}
-			if typ == 0x1d {
+			if typ == 0x1c {
 				if _, ok = next(); !ok {
 					return out
 				}
@@ -647,8 +657,10 @@ func (q *quicLookHandshake) tryFinish() (*sessionKeys, error) {
 		if missing > 0 && len(hsRaw) < helloTailLen {
 			continue
 		}
-		hello := append([]byte(nil), stream[:need]...)
-		if missing > 0 {
+		var hello []byte
+		if missing == 0 {
+			hello = append([]byte(nil), stream[:need]...)
+		} else {
 			hello = append([]byte(nil), stream...)
 			for i := helloTailLen - missing; i < helloTailLen; i++ {
 				hello = append(hello, hsRaw[len(hsRaw)-helloTailLen+i]^tailMask[i])
