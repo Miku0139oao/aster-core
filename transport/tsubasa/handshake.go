@@ -33,7 +33,7 @@ const (
 	capKEM              = 1 << 0
 	capStreams          = 1 << 3
 	capDatagrams        = 1 << 4
-	clientCaps          = capKEM | capStreams | capDatagrams
+	clientCaps   uint64 = capKEM | capStreams | capDatagrams
 	kemFrameType        = 0x0e
 	phaseBit     uint64 = 1 << 63
 	numberLimit         = 1 << 56
@@ -105,6 +105,7 @@ func (m packetMask) unwrap(buf []byte) []byte {
 // 每个密钥阶段使用独立的计数器和重放窗口。KEM 完成后丢弃整个旧阶段。
 type sessionKeys struct {
 	id         uint32
+	caps       uint64
 	mask       packetMask
 	send, recv cipher.AEAD
 	datagrams  bool
@@ -169,6 +170,10 @@ func handshakeSize() (int, error) {
 }
 
 func makeInit(psk []byte, key *ecdh.PrivateKey) ([]byte, error) {
+	return makeInitWithCaps(psk, key, clientCaps)
+}
+
+func makeInitWithCaps(psk []byte, key *ecdh.PrivateKey, caps uint64) ([]byte, error) {
 	pub := key.PublicKey().Bytes()
 	aead, err := packetAEAD(psk, "tsubasa-handshake-v1|", pub)
 	if err != nil {
@@ -185,11 +190,16 @@ func makeInit(psk []byte, key *ecdh.PrivateKey) ([]byte, error) {
 	}
 	body := packet[48 : size-aead.Overhead()]
 	binary.BigEndian.PutUint64(body, uint64(time.Now().Unix()))
-	copy(body[8:], []byte{1, 2, wireVersion, wireVersion, 2, 8, clientCaps})
+	copy(body[8:], []byte{1, 2, wireVersion, wireVersion, 2, 8})
+	binary.LittleEndian.PutUint64(body[14:22], caps)
 	return aead.Seal(packet[:48], packet[36:48], body, pub), nil
 }
 
-func parseResponse(body []byte) (uint32, byte, error) {
+func parseResponse(body []byte) (uint32, uint64, error) {
+	return parseResponseCaps(body, clientCaps)
+}
+
+func parseResponseCaps(body []byte, offered uint64) (uint32, uint64, error) {
 	if len(body) < 12 {
 		return 0, 0, errors.New("tsubasa: malformed handshake response")
 	}
@@ -199,7 +209,7 @@ func parseResponse(body []byte) (uint32, byte, error) {
 	}
 	id := binary.BigEndian.Uint32(body[8:])
 	var versions []byte
-	var caps byte
+	var serverCaps uint64
 	for fields := body[12:]; len(fields) > 0 && fields[0] != 0; {
 		if len(fields) < 2 || len(fields) < 2+int(fields[1]) {
 			return 0, 0, errors.New("tsubasa: malformed handshake fields")
@@ -209,9 +219,9 @@ func parseResponse(body []byte) (uint32, byte, error) {
 		case 1:
 			versions = value
 		case 2:
-			if len(value) > 0 {
-				caps = value[0] & clientCaps
-			}
+			var raw [8]byte
+			copy(raw[:], value)
+			serverCaps = binary.LittleEndian.Uint64(raw[:])
 		}
 		fields = fields[2+len(value):]
 	}
@@ -221,13 +231,14 @@ func parseResponse(body []byte) (uint32, byte, error) {
 	if id == 0 || len(versions) != 1 || versions[0] != wireVersion {
 		return 0, 0, errors.New("tsubasa: invalid session ID or protocol version")
 	}
-	if caps&capStreams == 0 {
+	caps := serverCaps & offered
+	if offered&capStreams != 0 && caps&capStreams == 0 {
 		return 0, 0, errNoStreams
 	}
 	return id, caps, nil
 }
 
-func acceptResponse(psk []byte, keys []*ecdh.PrivateKey, packet []byte) (*sessionKeys, []byte, error) {
+func acceptResponse(psk []byte, keys []*ecdh.PrivateKey, packet []byte, offered uint64) (*sessionKeys, []byte, error) {
 	if len(packet) < 128 {
 		return nil, nil, nil
 	}
@@ -241,7 +252,7 @@ func acceptResponse(psk []byte, keys []*ecdh.PrivateKey, packet []byte) (*sessio
 		if err != nil {
 			continue
 		}
-		id, caps, err := parseResponse(body)
+		id, caps, err := parseResponseCaps(body, offered)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -255,7 +266,7 @@ func acceptResponse(psk []byte, keys []*ecdh.PrivateKey, packet []byte) (*sessio
 		}
 		prk := hkdf.Extract(sha256.New, shared, psk)
 		transcript = append(transcript, wireVersion)
-		s := &sessionKeys{id: id, datagrams: caps&capDatagrams != 0, kemOnly: caps&capKEM != 0}
+		s := &sessionKeys{id: id, caps: caps, datagrams: caps&capDatagrams != 0, kemOnly: caps&capKEM != 0}
 		s.send, err = packetAEAD(prk, "tsubasa key c2s v0|", transcript)
 		if err != nil {
 			return nil, nil, err
@@ -298,7 +309,11 @@ func exchangePackets(conn net.Conn, send func() error, accept func([]byte) (bool
 	}
 }
 
-func handshake(ctx context.Context, conn net.Conn, psk []byte, obfs bool, prefix string) (_ *sessionKeys, err error) {
+func handshake(ctx context.Context, conn net.Conn, psk []byte, obfs bool, prefix string) (*sessionKeys, error) {
+	return handshakeWithCaps(ctx, conn, psk, obfs, prefix, clientCaps)
+}
+
+func handshakeWithCaps(ctx context.Context, conn net.Conn, psk []byte, obfs bool, prefix string, caps uint64) (_ *sessionKeys, err error) {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	if ctx.Err() != nil {
@@ -325,7 +340,7 @@ func handshake(ctx context.Context, conn net.Conn, psk []byte, obfs bool, prefix
 			return err
 		}
 		attempts = append(attempts, key)
-		packet, err := makeInit(psk, key)
+		packet, err := makeInitWithCaps(psk, key, caps)
 		if err != nil {
 			return err
 		}
@@ -337,7 +352,7 @@ func handshake(ctx context.Context, conn net.Conn, psk []byte, obfs bool, prefix
 		return err
 	}, func(packet []byte) (bool, error) {
 		var err error
-		session, chain, err = acceptResponse(psk, attempts, mask.unwrap(packet))
+		session, chain, err = acceptResponse(psk, attempts, mask.unwrap(packet), caps)
 		return session != nil, err
 	})
 	if err != nil {
@@ -467,7 +482,7 @@ func exchangeKEM(conn net.Conn, initial *sessionKeys, chain []byte) (*sessionKey
 	}
 	prk := hkdf.Extract(sha256.New, secret, chain)
 	digest := sha256.Sum256(append(pub, ciphertext...))
-	s := &sessionKeys{id: initial.id, mask: initial.mask, datagrams: initial.datagrams, phase: phaseBit}
+	s := &sessionKeys{id: initial.id, caps: initial.caps, mask: initial.mask, datagrams: initial.datagrams, phase: phaseBit}
 	s.send, err = packetAEAD(prk, "tsubasa key c2s pq v1|", digest[:])
 	if err != nil {
 		return nil, err

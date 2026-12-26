@@ -1,6 +1,8 @@
 //go:build !no_tsubasa
 
-// Package tsubasa implements the client side of the Tsubasa v2 UDP stream transport.
+// Package tsubasa implements the Tsubasa v2 client: UDP and fake-TCP wire
+// transports, QUIC and TLS look handshakes, carried relay sessions (via), and
+// multipath/also paths.
 // Wire reference: https://github.com/AFK-in-RL/tsubasa/blob/v1.310.34/PROTOCOL.md
 package tsubasa
 
@@ -20,17 +22,117 @@ type Config struct {
 	Paths, MTU int
 	FEC, Obfs  bool
 	ObfsPrefix string
+	Look       string
+	LookName   string
+	Transport  string
+	Via        string
 
-	once sync.Once
-	psk  []byte
+	once    sync.Once
+	psk     []byte
+	viaOnce sync.Once
+	viaPSK  []byte
 }
 
 // 每次 Argon2 派生需要 64 MiB，避免并行健康检查同时为整份订阅分配内存。
 var deriving = make(chan struct{}, 1)
 
 func (cfg *Config) Dial(ctx context.Context, dial func(context.Context) (net.Conn, error)) (*Client, error) {
-	if cfg.Paths < 1 || cfg.Paths > 16 || cfg.MTU < 1200 || cfg.MTU > 65507 || cfg.Password == "" {
+	if cfg.Paths < 1 || cfg.Paths > 16 {
 		return nil, errors.New("tsubasa: invalid client configuration")
+	}
+	return cfg.dialWith(ctx, cfg.Paths, nil, func(ctx context.Context, _ string) (net.Conn, error) { return dial(ctx) })
+}
+
+// DialTargets dials one or more server addresses (the primary server followed
+// by any also= addresses). Every target gets at least one path from the start.
+func (cfg *Config) DialTargets(ctx context.Context, targets []string, dial func(context.Context, string) (net.Conn, error)) (*Client, error) {
+	if len(targets) == 0 || cfg.Paths < 1 || cfg.Paths > 16 {
+		return nil, errors.New("tsubasa: invalid client configuration")
+	}
+	for _, t := range targets {
+		if t == "" {
+			return nil, errors.New("tsubasa: empty target address")
+		}
+	}
+	npaths := cfg.Paths
+	if len(targets) > npaths {
+		npaths = len(targets)
+	}
+	if npaths > 16 {
+		return nil, errors.New("tsubasa: too many paths")
+	}
+	return cfg.dialWith(ctx, npaths, targets, dial)
+}
+
+func (cfg *Config) cloneOptions() *Config {
+	return &Config{
+		Password: cfg.Password, Paths: cfg.Paths, MTU: cfg.MTU,
+		FEC: cfg.FEC, Obfs: cfg.Obfs, ObfsPrefix: cfg.ObfsPrefix,
+		Look: cfg.Look, LookName: cfg.LookName, Transport: cfg.Transport, Via: cfg.Via,
+	}
+}
+
+func (cfg *Config) dialWith(ctx context.Context, npaths int, targets []string, dial func(context.Context, string) (net.Conn, error)) (*Client, error) {
+	if cfg.MTU < 1200 || cfg.MTU > 65507 || cfg.Password == "" {
+		return nil, errors.New("tsubasa: invalid client configuration")
+	}
+	transport := cfg.Transport
+	if transport == "" {
+		transport = "udp"
+	}
+	switch transport {
+	case "udp", "faketcp", "auto", "faketcp-auto":
+	default:
+		return nil, errors.New("tsubasa: invalid transport")
+	}
+	switch cfg.Look {
+	case "":
+		if cfg.LookName != "" {
+			return nil, errors.New("tsubasa: look-name requires look")
+		}
+	case "quic":
+		if cfg.Obfs {
+			return nil, errors.New("tsubasa: look and obfs are mutually exclusive")
+		}
+		if cfg.LookName == "" {
+			return nil, errors.New("tsubasa: look quic requires look-name")
+		}
+		if transport == "faketcp" {
+			return nil, errors.New("tsubasa: look quic is for UDP")
+		}
+	case "tls":
+		if cfg.Obfs {
+			return nil, errors.New("tsubasa: look and obfs are mutually exclusive")
+		}
+		if cfg.LookName == "" {
+			return nil, errors.New("tsubasa: look tls requires look-name")
+		}
+		if transport != "faketcp" && transport != "auto" && transport != "faketcp-auto" {
+			return nil, errors.New("tsubasa: look tls requires fake-TCP transport")
+		}
+	default:
+		return nil, errors.New("tsubasa: invalid look")
+	}
+	if (transport == "auto" || transport == "faketcp-auto") && cfg.Look != "tls" {
+		// Auto is UDP first, falling back to fake-TCP when UDP does not answer.
+		// Under TCP headers the QUIC look becomes the TLS look.
+		udpCfg := cfg.cloneOptions()
+		udpCfg.Transport = "udp"
+		udpCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		c, udpErr := udpCfg.dialWith(udpCtx, npaths, targets, dial)
+		cancel()
+		if udpErr == nil {
+			return c, nil
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		fakeCfg := cfg.cloneOptions()
+		fakeCfg.Transport = "faketcp"
+		if fakeCfg.Look == "quic" {
+			fakeCfg.Look = "tls"
+		}
+		return fakeCfg.dialWith(ctx, npaths, targets, dial)
 	}
 	select {
 	case deriving <- struct{}{}:
@@ -39,23 +141,45 @@ func (cfg *Config) Dial(ctx context.Context, dial func(context.Context) (net.Con
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
+	if cfg.Via != "" {
+		select {
+		case deriving <- struct{}{}:
+			cfg.viaOnce.Do(func() { cfg.viaPSK = derivePSK(cfg.Via) })
+			<-deriving
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
 
 	var token [4]byte
 	if _, err := rand.Read(token[:]); err != nil {
 		return nil, err
 	}
-	paths := make([]net.Conn, 0, cfg.Paths)
+	useFakeTCP := transport == "faketcp" || cfg.Look == "tls"
+	paths := make([]net.Conn, 0, npaths)
 	defer func() {
 		for _, conn := range paths {
 			conn.Close()
 		}
 	}()
-	for len(paths) < cfg.Paths {
-		conn, err := dial(ctx)
+	openPath := func(target string) (net.Conn, error) {
+		var conn net.Conn
+		var err error
+		if useFakeTCP {
+			if len(targets) == 0 {
+				return nil, errors.New("tsubasa: fake-TCP requires a target address")
+			}
+			synPSK := cfg.psk
+			if cfg.Via != "" {
+				synPSK = cfg.viaPSK
+			}
+			conn, err = dialFakeTCP(ctx, target, synPSK, 8*time.Second)
+		} else {
+			conn, err = dial(ctx, target)
+		}
 		if err != nil {
 			return nil, err
 		}
-		paths = append(paths, conn)
 		// 多条流共用一个套接字，尽量为突发流量留出接收空间。
 		if udp, ok := conn.(interface{ SetReadBuffer(int) error }); ok {
 			for size := 4 << 20; size >= 256<<10; size /= 2 {
@@ -64,10 +188,95 @@ func (cfg *Config) Dial(ctx context.Context, dial func(context.Context) (net.Con
 				}
 			}
 		}
+		return conn, nil
 	}
-	keys, err := handshake(ctx, paths[0], cfg.psk, cfg.Obfs, cfg.ObfsPrefix)
-	if err != nil {
-		return nil, err
+	if len(targets) <= 1 {
+		target := ""
+		if len(targets) == 1 {
+			target = targets[0]
+		}
+		for len(paths) < npaths {
+			conn, err := openPath(target)
+			if err != nil {
+				return nil, err
+			}
+			paths = append(paths, conn)
+		}
+	} else {
+		// Open one path to every address first; an unreachable also= address
+		// (for example IPv6 on an IPv4-only host) is skipped while the others
+		// remain usable.
+		var used []string
+		var lastErr error
+		for _, target := range targets {
+			if len(paths) >= npaths {
+				break
+			}
+			conn, err := openPath(target)
+			if err != nil {
+				lastErr = err
+				continue
+			}
+			paths = append(paths, conn)
+			used = append(used, target)
+		}
+		if len(paths) == 0 {
+			if lastErr != nil {
+				return nil, lastErr
+			}
+			return nil, errors.New("tsubasa: no reachable server address")
+		}
+		for len(paths) < npaths {
+			target := used[len(paths)%len(used)]
+			conn, err := openPath(target)
+			if err != nil {
+				return nil, err
+			}
+			paths = append(paths, conn)
+		}
+	}
+	if cfg.Via != "" {
+		c, err := dialVia(ctx, cfg, paths, cfg.psk, cfg.viaPSK)
+		if err != nil {
+			return nil, err
+		}
+		paths = nil // dialVia now owns the outer sockets
+		return c, nil
+	}
+	var keys *sessionKeys
+	var look lookShaper
+	var err error
+	if cfg.Look == "quic" {
+		keys, err = lookQuicHandshake(ctx, paths[0], cfg.psk, cfg.LookName, nil)
+		if err != nil {
+			return nil, err
+		}
+		for i := 1; i < len(paths); i++ {
+			if _, err := lookQuicHandshake(ctx, paths[i], cfg.psk, cfg.LookName, &pathJoin{sid: keys.id, path: byte(i)}); err != nil {
+				return nil, err
+			}
+		}
+		look, err = newLookQuicShaper(cfg.psk, keys.id)
+		if err != nil {
+			return nil, err
+		}
+	} else if cfg.Look == "tls" {
+		var tlsLook *lookTLSState
+		keys, tlsLook, err = lookTLSHandshakeCaps(ctx, paths[0], cfg.psk, cfg.LookName, nil, clientCaps)
+		if err != nil {
+			return nil, err
+		}
+		for i := 1; i < len(paths); i++ {
+			if _, _, err := lookTLSHandshakeCaps(ctx, paths[i], cfg.psk, cfg.LookName, &pathJoin{sid: keys.id, path: byte(i)}, clientCaps); err != nil {
+				return nil, err
+			}
+		}
+		look = tlsLook
+	} else {
+		keys, err = handshake(ctx, paths[0], cfg.psk, cfg.Obfs, cfg.ObfsPrefix)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
@@ -75,7 +284,7 @@ func (cfg *Config) Dial(ctx context.Context, dial func(context.Context) (net.Con
 
 	// 会话头 12 字节、AEAD 标签 16 字节、STREAM 头 7 字节。
 	c := &Client{
-		paths: paths, keys: keys, token: binary.BigEndian.Uint32(token[:]),
+		paths: paths, keys: keys, look: look, token: binary.BigEndian.Uint32(token[:]),
 		budget: cfg.MTU - 28 - 7, fec: cfg.FEC,
 		done: make(chan struct{}), wake: make(chan struct{}), out: make(chan outgoing, 1024),
 		flows: make(map[uint64]*stream), initialMax: streamWindow, connMax: connWindow,
@@ -83,6 +292,16 @@ func (cfg *Config) Dial(ctx context.Context, dial func(context.Context) (net.Con
 	}
 	if cfg.Obfs {
 		c.budget -= 17
+	}
+	if look != nil {
+		if cfg.Look == "tls" {
+			c.budget -= 5 // TLS record header
+		} else {
+			c.budget -= quicDataOverheadClient
+		}
+	}
+	if useFakeTCP {
+		c.budget -= 12 // TCP+IP headers cost 12 bytes more than UDP+IP
 	}
 	paths = nil // 成功后由 Client 负责关闭每条路径。
 	c.sender.init()
@@ -102,9 +321,15 @@ type outgoing struct {
 	frame []byte
 }
 
+type lookShaper interface {
+	wrapClient([]byte) ([]byte, error)
+	unwrapServer([]byte) ([]byte, error)
+}
+
 type Client struct {
 	paths  []net.Conn
 	keys   *sessionKeys
+	look   lookShaper
 	token  uint32
 	budget int
 	fec    bool
@@ -247,6 +472,9 @@ func (c *Client) writeLoop() {
 				c.mu.Unlock()
 			}
 			packet, err := c.keys.seal(p.path, p.frame)
+			if err == nil && c.look != nil {
+				packet, err = c.look.wrapClient(packet)
+			}
 			if err == nil {
 				_, err = c.paths[p.path].Write(packet)
 			}
@@ -266,7 +494,14 @@ func (c *Client) readLoop(conn net.Conn) {
 			c.shutdown(err)
 			return
 		}
-		path, counter, frame, err := c.keys.open(buf[:n])
+		packet := buf[:n]
+		if c.look != nil {
+			packet, err = c.look.unwrapServer(packet)
+			if err != nil {
+				continue
+			}
+		}
+		path, counter, frame, err := c.keys.open(packet)
 		if err != nil || int(path) >= len(c.paths) {
 			continue
 		}

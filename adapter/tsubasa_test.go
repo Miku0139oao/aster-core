@@ -71,6 +71,44 @@ func TestTsubasaOptions(t *testing.T) {
 	}
 }
 
+func TestTsubasaExtendedOptions(t *testing.T) {
+	valid := []map[string]any{
+		{"name": "Look", "type": "tsubasa", "server": "127.0.0.1", "port": 15300, "password": "test", "look": "quic", "sni": "www.google.com"},
+		{"name": "TLS", "type": "tsubasa", "server": "127.0.0.1", "port": 15300, "password": "test", "look": "tls", "look-name": "www.google.com", "transport": "faketcp"},
+		{"name": "Auto", "type": "tsubasa", "server": "127.0.0.1", "port": 15300, "password": "test", "transport": "faketcp-auto"},
+		{"name": "Also", "type": "tsubasa", "server": "192.0.2.7", "port": 15300, "password": "test", "also": "2001:db8::7,192.0.2.8:15301"},
+		{"name": "Via", "type": "tsubasa", "server": "192.0.2.7", "port": 15300, "password": "end", "via": "chain"},
+	}
+	for _, options := range valid {
+		proxy, err := adapter.ParseProxy(options)
+		require.NoError(t, err, options)
+		require.NoError(t, proxy.Close())
+	}
+	base := map[string]any{"name": "Test", "type": "tsubasa", "server": "127.0.0.1", "port": 15300, "password": "test"}
+	for _, tc := range []map[string]any{
+		{"look": "quic"},
+		{"look": "bad", "sni": "example.org"},
+		{"look": "quic", "sni": "example.org", "obfs": true},
+		{"look": "quic", "sni": "example.org", "transport": "faketcp"},
+		{"look": "tls", "sni": "example.org", "transport": "udp"},
+		{"sni": "example.org"},
+		{"also": "not-an-ip"},
+		{"also": "192.0.2.1", "via": "chain"},
+		{"also": "192.0.2.1", "transport": "faketcp"},
+		{"transport": "invalid"},
+	} {
+		options := make(map[string]any, len(base)+len(tc))
+		for k, v := range base {
+			options[k] = v
+		}
+		for k, v := range tc {
+			options[k] = v
+		}
+		_, err := adapter.ParseProxy(options)
+		require.Error(t, err, tc)
+	}
+}
+
 type tsubasaDialCall struct {
 	ctx              context.Context
 	network, address string
