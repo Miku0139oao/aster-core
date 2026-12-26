@@ -348,6 +348,12 @@ func (s *stream) Write(b []byte) (int, error) {
 			}
 			continue
 		}
+		if wait := c.sender.paceWait(time.Now()); wait > 0 {
+			if err := c.waitPace(wait, timeout); err != nil {
+				return written, err
+			}
+			continue
+		}
 		n := len(b)
 		if n > c.budget-64 {
 			n = c.budget - 64

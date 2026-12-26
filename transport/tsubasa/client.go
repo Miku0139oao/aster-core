@@ -504,6 +504,29 @@ func (c *Client) wait(timeout <-chan struct{}) error {
 	return err
 }
 
+// waitPace 为发送节流等待 d；与 wait 相同，调用与返回时都持有 c.mu。
+func (c *Client) waitPace(d time.Duration, timeout <-chan struct{}) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	wake := c.wake
+	c.waiters++
+	c.mu.Unlock()
+	var err error
+	select {
+	case <-wake:
+	case <-t.C:
+	case <-timeout:
+		err = os.ErrDeadlineExceeded
+	case <-c.done:
+	}
+	c.mu.Lock()
+	c.waiters--
+	if c.err != nil {
+		return c.err
+	}
+	return err
+}
+
 func (c *Client) queue(path byte, frame []byte) error {
 	if c.err != nil {
 		return c.err
@@ -524,6 +547,7 @@ func (c *Client) emit(own []byte) error {
 	if len(own) == 0 || len(own) > c.budget {
 		return errors.New("tsubasa: stream packet too large")
 	}
+	c.sender.paceAccount(time.Now())
 	frame := make([]byte, 7+len(own))
 	frame[0] = 0x0f
 	binary.BigEndian.PutUint16(frame[1:], uint16(len(own)))
