@@ -59,6 +59,9 @@ type sender struct {
 	started     time.Time
 	sources     [][]byte
 	lossAt      time.Time
+	// 为哪个累计确认缺口发过水位线探针、何时发的。
+	probeAck uint64
+	probeAt  time.Time
 }
 
 func (s *sender) init() {
@@ -393,6 +396,24 @@ func (s *sender) due(p *sentPacket, now time.Time) bool {
 	return now.Sub(p.sent) >= wait
 }
 
+// probeWait 是探针发出后等水位线往返一轮的时间。
+func (s *sender) probeWait() time.Duration {
+	return s.rtt + 2*s.jitter + 25*time.Millisecond
+}
+
+// probe 发一个带当前下界的新包。累计确认停在非 pending 的包号上时（丢失的
+// 修复包、数据报或探针），对端 next 卡在缺口上不动；这个包让对端 base 越过
+// 缺口，累计确认才能继续前进。
+func (s *sender) probe(now time.Time, emit func([]byte) error, floor uint64) error {
+	s.probeAck, s.probeAt = s.acked, now
+	p := appendFrameInts(nil, s.next, s.next-floor)
+	if err := emit(append(p, framePing)); err != nil {
+		return err
+	}
+	s.next++
+	return nil
+}
+
 func (s *sender) tick(now time.Time, emit func([]byte) error) (bool, error) {
 	if s.first != 0 && now.Sub(s.started) >= stripeWait {
 		if err := s.flush(emit, now, false); err != nil {
@@ -403,6 +424,22 @@ func (s *sender) tick(now time.Time, emit func([]byte) error) (bool, error) {
 		return true, nil
 	}
 	head := &s.pending[0]
+	if s.acked < head.pn {
+		// 缺口在非 pending 的包号上：丢的是修复包、数据报或探针，不是队首，
+		// 重传队首推不动水位线。立刻发探针，等一个往返；条带刷出前插探针会
+		// 打乱条带内的包号，等下一拍 stripeWait 刷出后再发。
+		if s.first != 0 {
+			return true, nil
+		}
+		if s.probeAck != s.acked {
+			if err := s.probe(now, emit, head.pn); err != nil {
+				return false, err
+			}
+		}
+		if now.Sub(s.probeAt) < s.probeWait() {
+			return true, nil
+		}
+	}
 	if !s.due(head, now) {
 		return true, nil
 	}
@@ -435,11 +472,9 @@ func (s *sender) tick(now time.Time, emit func([]byte) error) (bool, error) {
 	}
 	// 前面的数据报或修复包可能已丢。重发的 own 不能改，用新包通告最新下界。
 	if s.acked < head.pn && s.first == 0 {
-		probe := appendFrameInts(nil, s.next, s.next-head.pn)
-		if err := emit(append(probe, framePing)); err != nil {
+		if err := s.probe(now, emit, head.pn); err != nil {
 			return false, err
 		}
-		s.next++
 	}
 	return true, nil
 }

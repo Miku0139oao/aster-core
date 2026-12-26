@@ -86,6 +86,51 @@ func TestSenderPartialStripe(t *testing.T) {
 	}
 }
 
+func TestSenderProbesRepairGap(t *testing.T) {
+	var s sender
+	s.init()
+	now := time.Now()
+	var out sentFrames
+	queue := func() {
+		for i := 0; i < stripeSize; i++ {
+			if err := s.queue(streamFrame{kind: frameData, offset: uint64(i)}, true, 1200, now, out.emit); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	queue()
+	var r receiver
+	// 第一条带的第二份修复（pn 10）丢失：成员都到了，对端 next 停在 10。
+	out[:stripeSize+1].receive(t, &r, -1, func(streamFrame) {})
+	// 下一条带的第一个成员（pn 11）在得知缺口前就已发出，下界还停在 1。
+	if err := s.queue(streamFrame{kind: frameData, offset: uint64(stripeSize)}, true, 1200, now, out.emit); err != nil {
+		t.Fatal(err)
+	}
+	out[stripeSize+2:].receive(t, &r, -1, func(streamFrame) {})
+	ack := r.report()
+	if ack.next != 10 || !s.ack(ack, now) || s.acked != 10 || len(s.pending) != 1 {
+		t.Fatalf("unexpected report %+v acked %d pending %d", ack, s.acked, len(s.pending))
+	}
+	window := s.window
+	before := len(out)
+	// 尾条带刷出后，缺口在非 pending 的包号上：先发探针，不重传队首、不缩窗。
+	if ok, err := s.tick(now.Add(stripeWait), out.emit); !ok || err != nil {
+		t.Fatalf("tick: %v", err)
+	}
+	if len(out) != before+3 || s.window != window {
+		t.Fatalf("expected two tail repairs and a probe: got %d packets, window %d", len(out)-before, s.window)
+	}
+	pn, back, frames, _, err := parseStreamPacket(out[len(out)-1])
+	if err != nil || pn != 14 || pn-back != 11 || len(frames) != 1 || frames[0].kind != framePing {
+		t.Fatalf("unexpected probe %x (%v)", out[len(out)-1], err)
+	}
+	// 探针到达后对端 base 越过缺口，累计确认恢复前进。
+	out[before:].receive(t, &r, -1, func(streamFrame) {})
+	if report := r.report(); report.next != 15 || !s.ack(report, now) || len(s.pending) != 0 {
+		t.Fatalf("probe failed to advance ACK: next %d pending %d", report.next, len(s.pending))
+	}
+}
+
 func TestSenderSkipsLostDatagram(t *testing.T) {
 	var s sender
 	s.init()
@@ -107,8 +152,13 @@ func TestSenderSkipsLostDatagram(t *testing.T) {
 	if !s.ack(r.report(), now) || s.floor() != 3 {
 		t.Fatal("failed to skip lost datagram")
 	}
-	if ok, err := s.tick(now.Add(s.rto), out.emit); err != nil || !ok || len(out) != 5 || !bytes.Equal(out[2], out[3]) {
-		t.Fatalf("expected identical retry and watermark probe: %v", err)
+	// 缺口在丢失的数据报号上：tick 立刻发探针推进水位线，不重传已到的数据。
+	if ok, err := s.tick(now, out.emit); err != nil || !ok || len(out) != 4 {
+		t.Fatalf("expected watermark probe: %v", err)
+	}
+	pn, back, frames, _, err := parseStreamPacket(out[3])
+	if err != nil || pn != 4 || pn-back != 3 || len(frames) != 1 || frames[0].kind != framePing {
+		t.Fatalf("unexpected probe %x (%v)", out[3], err)
 	}
 	out[3:].receive(t, &r, -1, deliver)
 	if !s.ack(r.report(), now) || data != 1 || len(s.pending) != 0 {
