@@ -33,10 +33,6 @@ func TestFakeTCPSynISNToken(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if isn>>16 == 0 {
-		// A zero nonce is allowed in principle, but random 16 bits should not
-		// be zero in repeated games; do not fail on it, just ensure no panic.
-	}
 	if isn == 0 {
 		t.Fatal("unexpected zero ISN")
 	}

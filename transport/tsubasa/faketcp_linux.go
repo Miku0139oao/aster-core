@@ -19,7 +19,6 @@ import (
 	"time"
 
 	"golang.org/x/crypto/hkdf"
-
 	"golang.org/x/sys/unix"
 )
 
