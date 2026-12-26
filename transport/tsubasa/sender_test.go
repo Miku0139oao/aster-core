@@ -25,9 +25,7 @@ func (out sentFrames) receive(t *testing.T, r *receiver, lost int, deliver func(
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := r.accept(pn, back, frames, own, deliver); err != nil {
-			t.Fatal(err)
-		}
+		r.accept(0, pn, back, frames, own, time.Now(), deliver)
 	}
 }
 
@@ -107,7 +105,7 @@ func TestSenderProbesRepairGap(t *testing.T) {
 		t.Fatal(err)
 	}
 	out[stripeSize+2:].receive(t, &r, -1, func(streamFrame) {})
-	ack := r.report()
+	ack := r.report(time.Now(), 0)
 	if ack.next != 10 || !s.ack(ack, now) || s.acked != 10 || len(s.pending) != 1 {
 		t.Fatalf("unexpected report %+v acked %d pending %d", ack, s.acked, len(s.pending))
 	}
@@ -126,7 +124,7 @@ func TestSenderProbesRepairGap(t *testing.T) {
 	}
 	// 探针到达后对端 base 越过缺口，累计确认恢复前进。
 	out[before:].receive(t, &r, -1, func(streamFrame) {})
-	if report := r.report(); report.next != 15 || !s.ack(report, now) || len(s.pending) != 0 {
+	if report := r.report(time.Now(), 0); report.next != 15 || !s.ack(report, now) || len(s.pending) != 0 {
 		t.Fatalf("probe failed to advance ACK: next %d pending %d", report.next, len(s.pending))
 	}
 }
@@ -149,7 +147,7 @@ func TestSenderSkipsLostDatagram(t *testing.T) {
 		}
 	}
 	out.receive(t, &r, 1, deliver)
-	if !s.ack(r.report(), now) || s.floor() != 3 {
+	if !s.ack(r.report(time.Now(), 0), now) || s.floor() != 3 {
 		t.Fatal("failed to skip lost datagram")
 	}
 	// 缺口在丢失的数据报号上：tick 立刻发探针推进水位线，不重传已到的数据。
@@ -161,7 +159,7 @@ func TestSenderSkipsLostDatagram(t *testing.T) {
 		t.Fatalf("unexpected probe %x (%v)", out[3], err)
 	}
 	out[3:].receive(t, &r, -1, deliver)
-	if !s.ack(r.report(), now) || data != 1 || len(s.pending) != 0 {
+	if !s.ack(r.report(time.Now(), 0), now) || data != 1 || len(s.pending) != 0 {
 		t.Fatal("probe failed to advance ACK or duplicate data delivered")
 	}
 }
@@ -181,7 +179,7 @@ func TestSenderBurstRecovery(t *testing.T) {
 	deliver := func(streamFrame) { delivered++ }
 	// 前 20 包连续丢失，其余已到达。未推进累计确认的报告也能触发提前重传。
 	out[20:].receive(t, &r, -1, deliver)
-	if s.ack(r.report(), now) {
+	if s.ack(r.report(time.Now(), 0), now) {
 		t.Fatal("gap report falsely advanced cumulative ACK")
 	}
 	if ok, err := s.tick(now.Add(time.Millisecond), out.emit); !ok || err != nil || len(out) != 32 {
@@ -192,7 +190,7 @@ func TestSenderBurstRecovery(t *testing.T) {
 		t.Fatalf("unexpected initial batch: %d packets, %v", len(out)-32, err)
 	}
 	out[32:].receive(t, &r, -1, deliver)
-	if !s.ack(r.report(), now) || s.floor() != retryBatch+1 {
+	if !s.ack(r.report(time.Now(), 0), now) || s.floor() != retryBatch+1 {
 		t.Fatal("first batch did not advance cumulative ACK")
 	}
 	before := len(out)
@@ -200,7 +198,7 @@ func TestSenderBurstRecovery(t *testing.T) {
 		t.Fatalf("unexpected follow-up batch: %d packets, %v", len(out)-before, err)
 	}
 	out[before:].receive(t, &r, -1, deliver)
-	if !s.ack(r.report(), now) || len(s.pending) != 0 || delivered != 32 {
+	if !s.ack(r.report(time.Now(), 0), now) || len(s.pending) != 0 || delivered != 32 {
 		t.Fatalf("burst not recovered, delivered %d frames", delivered)
 	}
 }

@@ -684,7 +684,7 @@ func (c *Client) maintenance() {
 }
 
 func (c *Client) sendAck() {
-	report := appendStreamFrame(nil, streamFrame{kind: frameTally, tally: c.receiver.report()})
+	report := appendStreamFrame(nil, streamFrame{kind: frameTally, tally: c.receiver.report(time.Now(), c.sender.rtt)})
 	c.emit(append(binary.AppendUvarint([]byte{0}, uint64(len(report))), report...))
 	c.pendingAck = 0
 	c.ackSince = time.Time{}
@@ -744,10 +744,7 @@ func (c *Client) handle(path byte, counter uint64, frame []byte, now time.Time) 
 	if pn == 0 {
 		return
 	}
-	if err := c.receiver.accept(pn, back, frames, own, c.deliver); err != nil {
-		c.fail(err)
-		return
-	}
+	c.receiver.accept(path, pn, back, frames, own, now, c.deliver)
 	if c.pendingAck == 0 {
 		c.ackSince = now
 	}
