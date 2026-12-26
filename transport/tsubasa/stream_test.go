@@ -182,8 +182,8 @@ func TestMaintenanceReportsSettledAtDeadline(t *testing.T) {
 	c.lastRecv = time.Now()
 	go c.maintenance()
 	defer close(c.done)
-	select {
-	case p := <-c.out:
+	check := func(p outgoing) {
+		t.Helper()
 		if p.path != 0 || p.frame[0] != 0x0f {
 			t.Fatalf("path %d frame %x", p.path, p.frame[0])
 		}
@@ -195,7 +195,37 @@ func TestMaintenanceReportsSettledAtDeadline(t *testing.T) {
 		if a := frames[0].tally; a == nil || a.largest != 6 || a.next != 5 || a.settled != 7 {
 			t.Fatalf("unexpected tally %+v", a)
 		}
+	}
+	select {
+	case p := <-c.out:
+		check(p)
 	case <-time.After(5 * time.Second):
 		t.Fatal("no report at reorder deadline")
+	}
+	// 之后没有新包到达：同一份报告按 reportGap 再重发两次，丢一份也有兜底。
+	for i := 0; i < settleRepeats; i++ {
+		select {
+		case p := <-c.out:
+			check(p)
+		case <-time.After(5 * time.Second):
+			t.Fatalf("missing repeat %d of deadline report", i+1)
+		}
+	}
+	select {
+	case p := <-c.out:
+		t.Fatalf("unexpected extra packet %x", p.frame)
+	case <-time.After(150 * time.Millisecond):
+	}
+}
+
+func TestRoundTripFallsBackToInitial(t *testing.T) {
+	c := &Client{}
+	c.sender.init()
+	if c.roundTrip() != initialRTT {
+		t.Fatalf("unsampled round trip %v, want initial %v", c.roundTrip(), initialRTT)
+	}
+	c.sender.rtt = 40 * time.Millisecond
+	if c.roundTrip() != 40*time.Millisecond {
+		t.Fatalf("sampled round trip %v", c.roundTrip())
 	}
 }

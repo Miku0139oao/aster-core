@@ -67,8 +67,8 @@ func TestReceiverRecovery(t *testing.T) {
 	send(base.Add(4*time.Millisecond), packets[1])
 	send(base.Add(5*time.Millisecond), []byte{4, 3, framePing})
 	send(base.Add(6*time.Millisecond), []byte{2, 1, framePing})
-	if got != "ABlost" || r.buffered != 0 {
-		t.Fatalf("delivered %q, retained %d bytes", got, r.buffered)
+	if got != "ABlost" || r.buffered != 0 || r.held != 0 {
+		t.Fatalf("delivered %q, retained %d bytes (%d member)", got, r.buffered, r.held)
 	}
 	a := r.report(base.Add(6*time.Millisecond), 0)
 	if a.largest != 7 || a.next != 8 || a.settled != 7 || len(a.stripes) != 0 {
@@ -106,8 +106,8 @@ func TestReceiverReportWindow(t *testing.T) {
 		}
 	}
 	r.accept(0, 67, 2, nil, nil, now, deliver)
-	if a := r.report(now, 0); a.next != 65 || a.more || len(a.stripes) != 1 || a.stripes[0].first != 66 || r.buffered != 5 {
-		t.Fatalf("unexpected report after advancing floor %+v buffered %d", a, r.buffered)
+	if a := r.report(now, 0); a.next != 65 || a.more || len(a.stripes) != 1 || a.stripes[0].first != 66 || r.buffered != 5 || r.held != 5 {
+		t.Fatalf("unexpected report after advancing floor %+v buffered %d held %d", a, r.buffered, r.held)
 	}
 	// 超出水位可追踪范围的包被当作丢包：不保留也不确认，连接继续。
 	dropped := uint64(65 + receiveSpan)
@@ -309,8 +309,10 @@ func TestReceiverAcceptsRepairBeyondSpan(t *testing.T) {
 		p := beyond + uint64(i)
 		r.accept(0, p, p-1, []streamFrame{repairFrame(seed, 1, packets...)}, nil, base, deliver)
 	}
-	if got != "AB" || r.held != 0 || r.buffered != 0 || r.next != 3 {
-		t.Fatalf("repair beyond span not accepted: got %q held %d buffered %d next %d", got, r.held, r.buffered, r.next)
+	if got != "AB" || r.held != 0 || r.buffered != 0 || r.next != 3 ||
+		r.largest != beyond+1 || r.settled != beyond-arrivalSpan {
+		t.Fatalf("repair beyond span not accepted: got %q held %d buffered %d next %d largest %d settled %d",
+			got, r.held, r.buffered, r.next, r.largest, r.settled)
 	}
 	// 超出范围又不带修复的包仍按丢包处理：不保留、不确认。
 	var q receiver
@@ -575,5 +577,46 @@ func TestReceiverSettlesAtDeadline(t *testing.T) {
 	}
 	if q.settleTick(base.Add(52*time.Millisecond), 0) || q.settled != 6 {
 		t.Fatalf("settle tick claimed arrival-only advance: settled %d", q.settled)
+	}
+}
+
+func TestReceiverSettleTickIgnoresArrivedBeyondNext(t *testing.T) {
+	var r receiver
+	deliver := func(streamFrame) {}
+	base := time.Unix(1700000000, 0)
+	ping := func(pn uint64, at time.Time) {
+		r.accept(0, pn, pn-1, []streamFrame{{kind: framePing}}, nil, at, deliver)
+	}
+	ping(1, base)
+	r.report(base, 0) // settled=2, next=2
+	// pn 4 先到、pn 3 迟到 20ms、pn 5 到达：pn 2、3 仍是缺口，next 停在 2。
+	ping(4, base.Add(10*time.Millisecond))
+	ping(3, base.Add(30*time.Millisecond))
+	ping(5, base.Add(31*time.Millisecond))
+	if a := r.report(base.Add(31*time.Millisecond), 0); a.settled != 5 || a.next != 2 || a.largest != 5 {
+		t.Fatalf("unexpected report before deadline %+v", a)
+	}
+	// 等待期满只越过已到达的 pn 5（在 seen 中但高于 next）：不单独报告。
+	if r.settleTick(base.Add(51*time.Millisecond), 0) || r.settled != 6 || r.next != 2 || !r.seen[5] {
+		t.Fatalf("settle tick treated arrived packet as gap: settled %d next %d seen %v", r.settled, r.next, r.seen[5])
+	}
+}
+
+func TestReceiverSettleTickWaitsRoundTrip(t *testing.T) {
+	var r receiver
+	deliver := func(streamFrame) {}
+	base := time.Unix(1700000000, 0)
+	r.accept(0, 1, 0, []streamFrame{{kind: framePing}}, nil, base, deliver)
+	r.accept(1, 2, 1, []streamFrame{{kind: framePing}}, nil, base, deliver)
+	r.accept(0, 4, 3, []streamFrame{{kind: framePing}}, nil, base.Add(10*time.Millisecond), deliver) // pn 3 丢失
+	// 两条路径都在最近一个往返内有到达：缺口要等满一个往返才判丢。
+	if a := r.report(base.Add(10*time.Millisecond), 50*time.Millisecond); a.settled != 3 || a.largest != 4 || a.next != 3 {
+		t.Fatalf("unexpected report %+v", a)
+	}
+	if r.settleTick(base.Add(30*time.Millisecond), 50*time.Millisecond) || r.settled != 3 {
+		t.Fatalf("settle tick fired within round trip: settled %d", r.settled)
+	}
+	if !r.settleTick(base.Add(60*time.Millisecond), 50*time.Millisecond) || r.settled != 5 {
+		t.Fatalf("settle tick missed gap after round trip: settled %d", r.settled)
 	}
 }
