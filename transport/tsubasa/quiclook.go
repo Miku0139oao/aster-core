@@ -185,8 +185,10 @@ func quicInitialHeader(dcid, scid, token []byte, pn uint64, length int) []byte {
 	// 各欄位依 RFC 9000 §17 的順序排好再一次接起來。
 	fields := [][]byte{
 		{0xc0, 0, 0, 0, 1}, // 長標頭 | Initial | 版本 1
-		{byte(len(dcid))}, dcid,
-		{byte(len(scid))}, scid,
+		{byte(len(dcid))},
+		dcid,
+		{byte(len(scid))},
+		scid,
 		appendQuicVarint(nil, uint64(len(token))), token,
 		appendQuicVarint2(nil, uint64(length)),
 		{byte(pn)},
