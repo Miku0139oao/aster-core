@@ -149,7 +149,7 @@ func (s *sessionKeys) open(packet []byte) (byte, uint64, []byte, error) {
 	if err != nil || (frame[0]&0x3f == kemFrameType) != s.kemOnly {
 		return 0, 0, nil, errInvalidPacket
 	}
-	// 必须先认证，避免伪造的大计数器推进窗口。
+	// 重放檢查排在 AEAD 解碼成功之後：解不開的封包連視窗都不碰。
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.seen[path] == nil {
@@ -323,7 +323,10 @@ func handshakeWithCaps(ctx context.Context, conn net.Conn, psk []byte, obfs bool
 
 	var mask packetMask
 	if obfs {
-		key := sha256.Sum256(append([]byte("tsubasa-obfs-v1\x00"), psk...))
+		input := make([]byte, 0, len("tsubasa-obfs-v1\x00")+len(psk))
+		input = append(input, "tsubasa-obfs-v1\x00"...)
+		input = append(input, psk...)
+		key := sha256.Sum256(input)
 		mask.block, err = aes.NewCipher(key[:])
 		if err != nil {
 			return nil, err

@@ -103,7 +103,7 @@ func TestFECRank(t *testing.T) {
 }
 
 func TestFECParallelStripeRecovery(t *testing.T) {
-	// 模拟上游的大条带（128 包、半符号编码）：丢 17 包，多收到的修复足够重建，
+	// 大条带（128 包、半符号编码）：丢 17 包，多收到的修复足够重建，
 	// 已知源消去走并行路径，结果必须与源符号逐字节一致。
 	const packets = 128
 	x := uint32(0x1234567)

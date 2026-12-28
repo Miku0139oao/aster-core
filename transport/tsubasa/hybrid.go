@@ -40,53 +40,55 @@ const (
 )
 
 type pathJoin struct {
-	sid  uint32
-	path byte
-	back bool
+	session   uint32
+	channel   byte
+	returning bool // 回來的 flow：hello 之後直接接資料封包
 }
 
 type hybridInitiator struct {
-	psk    []byte
-	x25519 *ecdh.PrivateKey
-	mlkem  *mlkem.DecapsulationKey768
-	ek     []byte
-	path   *pathJoin
-	caps   uint64
-	gone   bool
-	here   *byte
+	psk      []byte
+	x25519   *ecdh.PrivateKey
+	mlkem    *mlkem.DecapsulationKey768
+	ek       []byte
+	join     *pathJoin
+	offered  uint64
+	stale    bool
+	answered *byte // reply 的 here 欄位，nil 表示未帶
 }
 
-func newHybridInitiator(psk []byte, caps uint64, path *pathJoin) (*hybridInitiator, error) {
-	priv, err := ecdh.X25519().GenerateKey(rand.Reader)
+func newHybridInitiator(psk []byte, offered uint64, join *pathJoin) (*hybridInitiator, error) {
+	kemKey, err := mlkem.GenerateKey768()
 	if err != nil {
 		return nil, err
 	}
-	dk, err := mlkem.GenerateKey768()
+	xKey, err := ecdh.X25519().GenerateKey(rand.Reader)
 	if err != nil {
 		return nil, err
 	}
-	return &hybridInitiator{
-		psk: psk, x25519: priv, mlkem: dk,
-		ek: dk.EncapsulationKey().Bytes(), caps: caps, path: path,
-	}, nil
+	h := &hybridInitiator{
+		psk: psk, offered: offered, join: join,
+		mlkem: kemKey, x25519: xKey, ek: kemKey.EncapsulationKey().Bytes(),
+	}
+	return h, nil
 }
 
 func appendField(b []byte, typ byte, value []byte) []byte {
-	b = append(b, typ, byte(len(value)))
+	b = append(b, typ)
+	b = append(b, byte(len(value)))
 	return append(b, value...)
 }
 
-func hybridFields(caps uint64, path *pathJoin) []byte {
+func hybridFields(caps uint64, join *pathJoin) []byte {
 	var b []byte
 	b = appendField(b, fieldVersions, []byte{wireVersion, wireVersion})
 	var capBytes [8]byte
 	binary.LittleEndian.PutUint64(capBytes[:], caps)
 	b = appendField(b, fieldCaps, capBytes[:])
-	if path != nil {
+	if join != nil {
 		p := make([]byte, 5, 6)
-		binary.BigEndian.PutUint32(p, path.sid)
-		p[4] = path.path
-		if path.back {
+		binary.BigEndian.PutUint32(p, join.session)
+		p[4] = join.channel
+		if join.returning {
 			p = append(p, 1)
 		}
 		b = appendField(b, fieldPath, p)
@@ -111,7 +113,7 @@ func (h *hybridInitiator) init(sealedLen int) (nonce, sealed []byte, err error) 
 	}
 	pt := make([]byte, sealedLen-aead.Overhead())
 	binary.BigEndian.PutUint64(pt, uint64(time.Now().Unix()))
-	fields := hybridFields(h.caps, h.path)
+	fields := hybridFields(h.offered, h.join)
 	copy(pt[8:], fields)
 	aad := make([]byte, 0, len(ephC)+len(h.ek))
 	aad = append(aad, ephC...)
@@ -136,28 +138,32 @@ func parseHybridResponse(pt []byte) (hybridReplyFields, error) {
 		return out, fmt.Errorf("tsubasa: stale hybrid handshake timestamp %d", ts)
 	}
 	out.sid = binary.BigEndian.Uint32(pt[8:12])
-	fields := pt[12:]
-	for len(fields) >= 2 && fields[0] != fieldEnd {
-		l := int(fields[1])
-		if 2+l > len(fields) {
+	rest := pt[12:]
+	for i := 0; i+1 < len(rest); {
+		kind := rest[i]
+		if kind == fieldEnd {
+			break
+		}
+		size := int(rest[i+1])
+		if i+2+size > len(rest) {
 			return out, errors.New("tsubasa: malformed hybrid handshake fields")
 		}
-		v := fields[2 : 2+l]
-		switch fields[0] {
+		value := rest[i+2 : i+2+size]
+		i += 2 + size
+		switch kind {
 		case fieldVersions:
-			out.versions = append([]byte(nil), v...)
+			out.versions = append([]byte(nil), value...)
 		case fieldCaps:
 			var raw [8]byte
-			copy(raw[:], v)
+			copy(raw[:], value)
 			out.caps = binary.LittleEndian.Uint64(raw[:])
 		case fieldHere:
-			if len(v) != 1 {
+			if len(value) != 1 {
 				return out, errors.New("tsubasa: malformed hybrid here field")
 			}
-			here := v[0]
-			out.here = &here
+			flag := value[0]
+			out.here = &flag
 		}
-		fields = fields[2+l:]
 	}
 	return out, nil
 }
@@ -194,9 +200,9 @@ func (h *hybridInitiator) finish(ephS, ct, nonce, sealed []byte) (*sessionKeys, 
 		return nil, fields, errors.New("tsubasa: server selected an invalid protocol version")
 	}
 	if fields.here != nil {
-		h.here = fields.here
-		if *fields.here == 0 && h.path != nil && h.path.back {
-			h.gone = true
+		h.answered = fields.here
+		if *fields.here == 0 && h.join != nil && h.join.returning {
+			h.stale = true
 		}
 	}
 	peer, err := ecdh.X25519().NewPublicKey(ephS)
@@ -212,28 +218,14 @@ func (h *hybridInitiator) finish(ephS, ct, nonce, sealed []byte) (*sessionKeys, 
 		return nil, fields, errors.New("tsubasa: hybrid KEM decapsulation failed")
 	}
 
-	// The base keys and chain are those of the classic handshake, with the
-	// post-quantum capability forced into the negotiated set.
-	caps := (h.caps | capPQ) & (fields.caps | capPQ)
-	if h.caps&capStreams != 0 && caps&capStreams == 0 {
+	// 協商的 capability 集合：兩端都宣告的位元，且強制含 post-quantum。
+	caps := (h.offered | capPQ) & (fields.caps | capPQ)
+	if h.offered&capStreams != 0 && caps&capStreams == 0 {
 		return nil, fields, errNoStreams
 	}
 	prk := hkdf.Extract(sha256.New, dh, h.psk)
 	transcript := append(append([]byte(nil), ephC...), ephS...)
 	transcript = append(transcript, wireVersion)
-	c2s, err := expandKeyBytes(prk, "tsubasa key c2s v0|", transcript)
-	if err != nil {
-		return nil, fields, err
-	}
-	s2c, err := expandKeyBytes(prk, "tsubasa key s2c v0|", transcript)
-	if err != nil {
-		return nil, fields, err
-	}
-	// silence unused: the first-phase keys are never sent under for a hybrid
-	// session (the server keeps neither); deriving them above keeps parity with
-	// the reference's transcript construction.
-	_ = c2s
-	_ = s2c
 	chainInfo := append(append([]byte(nil), transcript...), make([]byte, 8)...)
 	binary.LittleEndian.PutUint64(chainInfo[len(transcript):], caps)
 	chain, err := expandKeyBytes(prk, "tsubasa chain v1|", chainInfo)
@@ -274,9 +266,8 @@ func (h *hybridInitiator) finish(ephS, ct, nonce, sealed []byte) (*sessionKeys, 
 		datagrams: caps&capDatagrams != 0,
 		phase:     phaseBit,
 	}
-	// Keep the negotiated capabilities with the initiator for path joins and
-	// tests; they are not needed after the session is created.
-	h.caps = caps
+	// 協商後的 capability 留在 initiator 上，供後續 path join 與測試查詢。
+	h.offered = caps
 	return s, fields, nil
 }
 
