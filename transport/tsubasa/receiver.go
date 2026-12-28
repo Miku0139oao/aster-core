@@ -15,7 +15,7 @@ const (
 	// 同時記錄未完整條帶的數量上限。
 	receiveStripes = 1 << 12
 	// receiveSlack 是 receiveBytes 的固定餘裕。
-	receiveSlack = 8 << 20
+	receiveSlack = 4 << 20
 	// receiveBytes 是 r.held 的上限，accept 在納入成員封包前以它擋下超額
 	// 封包；r.buffered 另計修復符號位元組，不受這個值限制。
 	receiveBytes = 2*connWindow + receiveSlack
@@ -549,13 +549,13 @@ func (r *receiver) stripeForRepair(first uint64) (*receiveStripe, bool) {
 }
 
 // storeParity 收下一個修復符號：同一 seed 只留第一份，單一條帶的修復
-// 數量以 3*sources+8 為上限，並同步累加緩衝位元組。f.data 已是本封包
+// 數量以 2*sources+8 為上限，並同步累加緩衝位元組。f.data 已是本封包
 // 專屬的拷貝，之後不會再被改動。
 func (r *receiver) storeParity(s *receiveStripe, f streamFrame) bool {
 	if _, dup := s.repairs[f.seed]; dup {
 		return false
 	}
-	if len(s.repairs) >= 3*s.sources+8 {
+	if len(s.repairs) >= 2*s.sources+8 {
 		return false
 	}
 	if s.repairs == nil {

@@ -67,3 +67,11 @@ func TestFakeTCPReadSmallBufferKeepsTail(t *testing.T) {
 		t.Fatalf("got %x pending %d, want %x", got, len(c.pending), record)
 	}
 }
+
+func TestFakeTCPChecksumMixedFamily(t *testing.T) {
+	src := netip.MustParseAddr("192.0.2.1")
+	dst := netip.MustParseAddr("2001:db8::1")
+	if got := fakeTCPChecksum(src, dst, []byte{1, 2, 3, 4}); got == 0 {
+		t.Fatal("mixed-family checksum unexpectedly zero")
+	}
+}
