@@ -33,15 +33,20 @@ type streamFrame struct {
 }
 
 type ackReport struct {
-	largest, settled, next uint64
-	more                   bool
-	stripes                []stripeStatus
+	stripes []stripeSummary
+	largest uint64
+	settled uint64
+	next    uint64
+	more    bool
 }
 
-type stripeStatus struct {
-	first            uint64
-	whole            bool
-	packets, repairs int
+// stripeSummary 記錄單一條帶的欄位：first 為起點；whole 為 true 時不看
+// 其餘兩個數字，否則 received 是留存的成員封包數、parity 是修復符號數。
+type stripeSummary struct {
+	first    uint64
+	whole    bool
+	received int
+	parity   int
 }
 
 var errStreamPacket = errors.New("tsubasa: invalid stream packet")
@@ -161,48 +166,67 @@ func (r frameCursor) frames(dst []streamFrame, report bool) ([]streamFrame, erro
 }
 
 func (r *frameCursor) tally() *ackReport {
-	largest, settledBack, nextBack, flags := r.uv(), r.uv(), r.uv(), r.uv()
-	count := flags >> 1
-	if largest == math.MaxUint64 || settledBack > largest+1 || nextBack > largest+1 ||
-		count > 32 || count*2 > uint64(len(*r)) {
+	top, behindFloor, behindNext, stripeBits := r.uv(), r.uv(), r.uv(), r.uv()
+	stripes := stripeBits >> 1
+	if top == math.MaxUint64 || behindFloor > top+1 || behindNext > top+1 ||
+		stripes > reportStripes || stripes*2 > uint64(len(*r)) {
 		return nil
 	}
 	a := &ackReport{
-		largest: largest,
-		settled: largest + 1 - settledBack,
-		next:    largest + 1 - nextBack,
-		more:    flags&1 != 0,
+		largest: top,
+		settled: top + 1 - behindFloor,
+		next:    top + 1 - behindNext,
+		more:    stripeBits&1 != 0,
 	}
-	if count != 0 {
-		a.stripes = make([]stripeStatus, count)
+	if stripes != 0 {
+		a.stripes = make([]stripeSummary, stripes)
 	}
-	// 第一个条带相对 largest 向前，后续条带相对前一个条带向后。
-	var first uint64
+	anchor := top // 首條帶由 largest 往前，之後由前一條帶往後
+	anchorIsMax := true
 	for i := range a.stripes {
-		delta := r.uv()
-		if i == 0 {
-			if delta >= largest {
-				return nil
-			}
-			first = largest - delta
-		} else {
-			if delta == 0 || delta > largest-first {
-				return nil
-			}
-			first += delta
+		gap := r.uv()
+		start, ok := stripeGap(top, anchor, anchorIsMax, gap)
+		if !ok {
+			return nil
 		}
-		status := r.uv()
-		s := stripeStatus{first: first, whole: status == 0}
-		if !s.whole {
-			repairs := r.uv()
-			if status > 257 || repairs > 1024 {
-				return nil
-			}
-			s.packets, s.repairs = int(status-1), int(repairs)
+		anchorIsMax = false
+		anchor = start
+		state, ok := r.stripeSummary(start)
+		if !ok {
+			return nil
 		}
-		a.stripes[i] = s
+		a.stripes[i] = state
 	}
 	return a
+}
+
+// stripeGap 由基準點與報告中的 gap 還原條帶起點：首條的基準點是 largest，
+// 其餘是前一條帶的起點。anchorIsMax 標明是前者。
+func stripeGap(top, anchor uint64, anchorIsMax bool, gap uint64) (uint64, bool) {
+	if anchorIsMax {
+		if gap >= anchor {
+			return 0, false
+		}
+		return anchor - gap, true
+	}
+	if gap == 0 || gap > top-anchor {
+		return 0, false
+	}
+	return anchor + gap, true
+}
+
+// stripeSummary 讀出條帶起點之後的狀態：0 表示整條完整；其他值先減一才是
+// 成員封包數，後面再跟一個修復符號數。
+func (r *frameCursor) stripeSummary(first uint64) (stripeSummary, bool) {
+	state := r.uv()
+	if state == 0 {
+		return stripeSummary{first: first, whole: true}, true
+	}
+	parity := r.uv()
+	if state > receiveStripePackets+1 || parity > 1<<10 {
+		return stripeSummary{}, false
+	}
+	return stripeSummary{first: first, received: int(state - 1), parity: int(parity)}, true
 }
 
 func appendFrameInts(dst []byte, values ...uint64) []byte {
@@ -246,26 +270,30 @@ func appendStreamFrame(dst []byte, f streamFrame) []byte {
 	case frameMember:
 		dst = appendFrameInts(dst, f.id, f.offset)
 	case frameTally:
-		a := f.tally
-		flags := uint64(len(a.stripes)) << 1
-		if a.more {
-			flags |= 1
+		dst = appendTallyBody(dst, f.tally)
+	}
+	return dst
+}
+
+// appendTallyBody 写出 ACK 报告：条带数占 flags 的高位，bit 0 是 more。
+// 条带的 gap 是它与基准点的绝对距离，首条以 largest 为基准，之后以前一条
+// 为基准。
+func appendTallyBody(dst []byte, a *ackReport) []byte {
+	flags := uint64(len(a.stripes)) << 1
+	if a.more {
+		flags |= 1
+	}
+	dst = appendFrameInts(dst, a.largest, a.largest+1-a.settled, a.largest+1-a.next, flags)
+	anchor := a.largest
+	for i := range a.stripes {
+		s := &a.stripes[i]
+		dst = binary.AppendUvarint(dst, max(anchor, s.first)-min(anchor, s.first))
+		anchor = s.first
+		if s.whole {
+			dst = append(dst, 0)
+			continue
 		}
-		dst = appendFrameInts(dst, a.largest, a.largest+1-a.settled, a.largest+1-a.next, flags)
-		var prev uint64
-		for i, s := range a.stripes {
-			delta := s.first - prev
-			if i == 0 {
-				delta = a.largest - s.first
-			}
-			prev = s.first
-			dst = binary.AppendUvarint(dst, delta)
-			if s.whole {
-				dst = append(dst, 0)
-			} else {
-				dst = appendFrameInts(dst, uint64(s.packets+1), uint64(s.repairs))
-			}
-		}
+		dst = appendFrameInts(dst, uint64(s.received+1), uint64(s.parity))
 	}
 	return dst
 }

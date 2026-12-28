@@ -3,6 +3,7 @@
 package tsubasa
 
 import (
+	"bytes"
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
@@ -14,6 +15,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"slices"
 	"time"
 
 	N "github.com/Miku0139oao/aster-core/common/net"
@@ -44,19 +46,22 @@ type quicInitialSecrets struct {
 	server quicInitialKeys
 }
 
-func quicExpandLabel(secret []byte, label string, length int) ([]byte, error) {
-	full := "tls13 " + label
-	if len(full) > 255 || length > 0xffff {
+// quicExpandLabel 依 RFC 8446 §7.1 的 HKDF-Expand-Label 展開：前綴 "tls13 "、
+// 空 context，info = length u16 || label<7..255> || 0。
+func quicExpandLabel(base []byte, name string, n int) ([]byte, error) {
+	const prefix = "tls13 "
+	if len(prefix)+len(name) > 255 || n > 0xffff {
 		return nil, errors.New("tsubasa: QUIC HKDF label out of range")
 	}
-	info := make([]byte, 0, 2+1+len(full)+1)
-	info = binary.BigEndian.AppendUint16(info, uint16(length))
-	info = append(info, byte(len(full)))
-	info = append(info, full...)
-	info = append(info, 0)
-	out := make([]byte, length)
-	r := hkdf.Expand(sha256.New, secret, info)
-	if _, err := io.ReadFull(r, out); err != nil {
+	info := make([]byte, 2+1+len(prefix)+len(name)+1)
+	info[0] = byte(n >> 8)
+	info[1] = byte(n)
+	info[2] = byte(len(prefix) + len(name))
+	at := 3 + copy(info[3:], prefix)
+	copy(info[at:], name)
+	// info 最後一 byte 是空的 context，保持零值。
+	out := make([]byte, n)
+	if _, err := io.ReadFull(hkdf.Expand(sha256.New, base, info), out); err != nil {
 		return nil, err
 	}
 	return out, nil
@@ -111,96 +116,122 @@ func deriveQuicInitialSecrets(dcid []byte) (quicInitialSecrets, error) {
 }
 
 func quicNonce(iv *[12]byte, pn uint64) [12]byte {
-	n := *iv
-	var pb [8]byte
-	binary.BigEndian.PutUint64(pb[:], pn)
-	for i := range pb {
-		n[4+i] ^= pb[i]
+	nonce := *iv
+	var tail [8]byte
+	binary.BigEndian.PutUint64(tail[:], pn)
+	for i, b := range tail {
+		nonce[4+i] ^= b
 	}
-	return n
+	return nonce
 }
 
 func quicHeaderMask(hp cipher.Block, sample []byte) [5]byte {
-	var out [16]byte
-	hp.Encrypt(out[:], sample[:16])
-	var mask [5]byte
-	copy(mask[:], out[:5])
-	return mask
+	block := [16]byte{}
+	hp.Encrypt(block[:], sample[:16])
+	return [5]byte(block[:5])
 }
 
-func appendQuicVarint(b []byte, v uint64) []byte {
-	switch {
-	case v < 1<<6:
-		return append(b, byte(v))
-	case v < 1<<14:
-		return append(b, 0x40|byte(v>>8), byte(v))
-	case v < 1<<30:
-		return append(b, 0x80|byte(v>>24), byte(v>>16), byte(v>>8), byte(v))
+// appendQuicVarint 依 RFC 9000 §16 編碼：前兩 bit 標示長度，剩餘位元放值。
+func appendQuicVarint(dst []byte, v uint64) []byte {
+	size, prefix := 8, byte(0xc0)
+	if v < 1<<6 {
+		size, prefix = 1, 0x00
+	} else if v < 1<<14 {
+		size, prefix = 2, 0x40
+	} else if v < 1<<30 {
+		size, prefix = 4, 0x80
+	}
+	var buf [8]byte
+	binary.BigEndian.PutUint64(buf[:], v)
+	buf[8-size] |= prefix
+	return append(dst, buf[8-size:]...)
+}
+
+func appendQuicVarint2(dst []byte, v uint64) []byte {
+	var two [2]byte
+	binary.BigEndian.PutUint16(two[:], uint16(v)|0x4000)
+	return append(dst, two[:]...)
+}
+
+// readQuicVarint 依 RFC 9000 §16 讀 QUIC varint：首 byte 高兩位元決定長度。
+func readQuicVarint(data []byte) (uint64, int) {
+	if len(data) == 0 {
+		return 0, 0
+	}
+	switch data[0] >> 6 {
+	case 0:
+		return uint64(data[0]), 1
+	case 1:
+		if len(data) < 2 {
+			return 0, 0
+		}
+		return uint64(binary.BigEndian.Uint16(data)) & 0x3fff, 2
+	case 2:
+		if len(data) < 4 {
+			return 0, 0
+		}
+		return uint64(binary.BigEndian.Uint32(data)) & 0x3fffffff, 4
 	default:
-		return append(b, 0xc0|byte(v>>56), byte(v>>48), byte(v>>40), byte(v>>32), byte(v>>24), byte(v>>16), byte(v>>8), byte(v))
+		if len(data) < 8 {
+			return 0, 0
+		}
+		return binary.BigEndian.Uint64(data) & 0x3fffffffffffffff, 8
 	}
 }
 
-func appendQuicVarint2(b []byte, v uint64) []byte {
-	return append(b, 0x40|byte(v>>8), byte(v))
-}
-
-func readQuicVarint(b []byte) (uint64, int) {
-	if len(b) == 0 {
-		return 0, 0
+// quicInitialHeader 組出 QUIC v1 Initial 長標頭（尚未遮蔽）：first byte、
+// 版本、DCID/SCID、token、length 與 1-byte packet number。
+func quicInitialHeader(dcid, scid, token []byte, pn uint64, length int) []byte {
+	// 各欄位依 RFC 9000 §17 的順序排好再一次接起來。
+	fields := [][]byte{
+		{0xc0, 0, 0, 0, 1}, // 長標頭 | Initial | 版本 1
+		{byte(len(dcid))},
+		dcid,
+		{byte(len(scid))},
+		scid,
+		appendQuicVarint(nil, uint64(len(token))), token,
+		appendQuicVarint2(nil, uint64(length)),
+		{byte(pn)},
 	}
-	n := 1 << (b[0] >> 6)
-	if len(b) < n {
-		return 0, 0
+	total := 0
+	for _, f := range fields {
+		total += len(f)
 	}
-	v := uint64(b[0] & 0x3f)
-	for i := 1; i < n; i++ {
-		v = v<<8 | uint64(b[i])
+	out := make([]byte, 0, total)
+	for _, f := range fields {
+		out = append(out, f...)
 	}
-	return v, n
+	return out
 }
 
 // buildQuicInitialPacket seals one Initial packet whose payload is padded to
 // fill a 1250-byte datagram.
 func buildQuicInitialPacket(keys quicInitialKeys, dcid, scid, token []byte, pn uint64, cryptoOffset uint64, data []byte) ([]byte, error) {
 	const pnLen = 1
-	hdrLen := 1 + 4 + 1 + len(dcid) + 1 + len(scid) + 1 + 2 + pnLen
+	hdrLen := 5 + 1 + len(dcid) + 1 + len(scid) + 1 + 2 + pnLen
 	payloadLen := quicDatagramSize - hdrLen - keys.aead.Overhead()
 	if len(dcid) > 20 || len(scid) > 20 || payloadLen <= 0 {
 		return nil, errors.New("tsubasa: invalid QUIC initial parameters")
 	}
 	// CRYPTO frame header, then data, then PADDING to the datagram's end.
-	frameHead := []byte{0x06}
-	frameHead = appendQuicVarint(frameHead, cryptoOffset)
-	frameHead = appendQuicVarint(frameHead, uint64(len(data)))
-	if len(frameHead)+len(data) > payloadLen {
+	head := appendQuicVarint(appendQuicVarint([]byte{0x06}, cryptoOffset), uint64(len(data)))
+	if len(head)+len(data) > payloadLen {
 		return nil, errors.New("tsubasa: QUIC initial chunk too large")
 	}
 	payload := make([]byte, payloadLen)
-	n := copy(payload, frameHead)
-	n += copy(payload[n:], data)
-	// remaining bytes are PADDING (0x00).
-	_ = n
+	copy(payload, head)
+	copy(payload[len(head):], data)
 
-	hdr := []byte{0xc0 | (pnLen - 1), 0, 0, 0, 1}
-	hdr = append(hdr, byte(len(dcid)))
-	hdr = append(hdr, dcid...)
-	hdr = append(hdr, byte(len(scid)))
-	hdr = append(hdr, scid...)
-	hdr = appendQuicVarint(hdr, uint64(len(token)))
-	hdr = append(hdr, token...)
-	hdr = appendQuicVarint2(hdr, uint64(pnLen+len(payload)+keys.aead.Overhead()))
-	pnOff := len(hdr)
-	hdr = append(hdr, byte(pn&0xff))
+	hdr := quicInitialHeader(dcid, scid, token, pn, pnLen+len(payload)+keys.aead.Overhead())
+	pnOff := len(hdr) - pnLen
 	nonce := quicNonce(&keys.iv, pn)
-	packet := make([]byte, len(hdr), len(hdr)+len(payload)+keys.aead.Overhead())
+	packet := make([]byte, len(hdr)+len(payload)+keys.aead.Overhead())
 	copy(packet, hdr)
+	packet = packet[:len(hdr)]
 	packet = keys.aead.Seal(packet, nonce[:], payload, hdr)
 	mask := quicHeaderMask(keys.hp, packet[pnOff+4:pnOff+20])
 	packet[0] ^= mask[0] & 0x0f
-	for i := 0; i < pnLen; i++ {
-		packet[pnOff+i] ^= mask[1+i]
-	}
+	packet[pnOff] ^= mask[1]
 	if len(packet) != quicDatagramSize {
 		return nil, fmt.Errorf("tsubasa: QUIC initial datagram size %d", len(packet))
 	}
@@ -269,71 +300,96 @@ type quicLongPacket struct {
 	end   int
 }
 
-func parseQuicLongPacket(b []byte) (quicLongPacket, error) {
+// quicHeaderCursor 逐欄位走過 QUIC 封包標頭。
+type quicHeaderCursor struct {
+	raw []byte
+	at  int
+}
+
+func (c *quicHeaderCursor) bytes(n int) ([]byte, bool) {
+	if n < 0 || n > len(c.raw)-c.at {
+		return nil, false
+	}
+	part := c.raw[c.at : c.at+n]
+	c.at += n
+	return part, true
+}
+
+// lenByte 讀一個長度前綴的 u8，再取出其後最多 max 個 byte 的內容。
+func (c *quicHeaderCursor) lenByte(max int) ([]byte, bool) {
+	l, ok := c.bytes(1)
+	if !ok || int(l[0]) > max {
+		return nil, false
+	}
+	return c.bytes(int(l[0]))
+}
+
+func (c *quicHeaderCursor) varint() (uint64, bool) {
+	v, n := readQuicVarint(c.raw[c.at:])
+	if n == 0 {
+		return 0, false
+	}
+	c.at += n
+	return v, true
+}
+
+func parseQuicLongPacket(raw []byte) (quicLongPacket, error) {
 	var q quicLongPacket
-	if len(b) < 7 || b[0]&0x80 == 0 {
+	c := quicHeaderCursor{raw: raw}
+	first, ok := c.bytes(1)
+	if !ok || first[0]&0x80 == 0 {
 		return q, errors.New("tsubasa: not a QUIC long header")
 	}
-	if binary.BigEndian.Uint32(b[1:5]) != 1 {
+	version, ok := c.bytes(4)
+	if !ok || binary.BigEndian.Uint32(version) != 1 {
 		return q, errors.New("tsubasa: unexpected QUIC version")
 	}
-	q.typ = (b[0] >> 4) & 0x03
-	p := 5
-	if p >= len(b) {
-		return q, errors.New("tsubasa: short QUIC header")
-	}
-	dl := int(b[p])
-	p++
-	if dl > 20 || p+dl > len(b) {
+	q.typ = (first[0] >> 4) & 0x03
+	var okDCID bool
+	if q.dcid, okDCID = c.lenByte(20); !okDCID {
 		return q, errors.New("tsubasa: bad QUIC DCID")
 	}
-	q.dcid = b[p : p+dl]
-	p += dl
-	if p >= len(b) {
-		return q, errors.New("tsubasa: short QUIC header")
-	}
-	sl := int(b[p])
-	p++
-	if sl > 20 || p+sl > len(b) {
+	var okSCID bool
+	if q.scid, okSCID = c.lenByte(20); !okSCID {
 		return q, errors.New("tsubasa: bad QUIC SCID")
 	}
-	q.scid = b[p : p+sl]
-	p += sl
 	if q.typ == 0 || q.typ == 1 {
-		tokLen, n := readQuicVarint(b[p:])
-		if n == 0 || tokLen > uint64(len(b)-p-n) {
+		tokenLen, ok := c.varint()
+		if !ok || tokenLen > uint64(len(raw)-c.at) {
 			return q, errors.New("tsubasa: bad QUIC token")
 		}
-		p += n + int(tokLen)
+		c.at += int(tokenLen)
 	}
 	if q.typ == 3 { // Retry consumes the rest
-		q.end = len(b)
+		q.end = len(raw)
 		return q, nil
 	}
-	length, n := readQuicVarint(b[p:])
-	if n == 0 {
+	length, ok := c.varint()
+	if !ok {
 		return q, errors.New("tsubasa: bad QUIC length")
 	}
-	p += n
-	q.pnOff = p
-	if length > uint64(len(b)-p) || length < 4+16 {
+	q.pnOff = c.at
+	if length > uint64(len(raw)-c.at) || length < 20 {
 		return q, errors.New("tsubasa: truncated QUIC packet")
 	}
-	q.end = p + int(length)
+	q.end = c.at + int(length)
 	return q, nil
 }
 
+// decodeQuicPN 依 RFC 9000 Appendix A.3 把截短的 packet number 還原成最接近
+// largest+1 的完整包號。
 func decodeQuicPN(largest int64, truncated uint64, bits int) uint64 {
-	expected := uint64(largest + 1)
-	win := uint64(1) << bits
-	hwin := win / 2
-	mask := win - 1
-	candidate := (expected &^ mask) | truncated
-	if candidate+hwin <= expected && candidate < (1<<62)-win {
-		return candidate + win
-	}
-	if candidate > expected+hwin && candidate >= win {
-		return candidate - win
+	next := uint64(largest + 1)
+	radius := uint64(1) << bits
+	half := radius >> 1
+	candidate := next&^(radius-1) | truncated
+	if candidate+half <= next {
+		// 候選落在半窗之前：補一個窗，但不得越過 2^62。
+		if candidate < (1<<62)-radius {
+			return candidate + radius
+		}
+	} else if candidate > next+half && candidate >= radius {
+		return candidate - radius
 	}
 	return candidate
 }
@@ -343,31 +399,32 @@ func openQuicInitialPacket(keys *quicInitialKeys, raw []byte, largest *int64) (p
 	if err != nil || info.typ != 0 {
 		return nil, info, errors.New("tsubasa: not an Initial packet")
 	}
-	if info.pnOff+4+16 > len(raw) {
+	if len(raw)-info.pnOff < 20 {
 		return nil, info, errors.New("tsubasa: short Initial packet")
 	}
 	mask := quicHeaderMask(keys.hp, raw[info.pnOff+4:info.pnOff+20])
 	first := raw[0] ^ (mask[0] & 0x0f)
-	pnLen := int(first&0x03) + 1
-	if info.pnOff+pnLen > info.end {
+	pnLen := 1 + int(first&0x03)
+	if pnLen > info.end-info.pnOff {
 		return nil, info, errors.New("tsubasa: bad Initial packet number")
 	}
-	hdr := make([]byte, info.pnOff+pnLen)
-	copy(hdr, raw[:info.pnOff+pnLen])
-	hdr[0] = first
-	var truncated uint64
-	for i := 0; i < pnLen; i++ {
-		b := raw[info.pnOff+i] ^ mask[1+i]
-		hdr[info.pnOff+i] = b
-		truncated = truncated<<8 | uint64(b)
+	// 先還原未被遮蔽的標頭，解密時作為 AAD。
+	header := make([]byte, info.pnOff+pnLen)
+	copy(header, raw[:info.pnOff])
+	header[0] = first
+	var low uint64
+	for j := 0; j < pnLen; j++ {
+		plain := raw[info.pnOff+j] ^ mask[1+j]
+		header[info.pnOff+j] = plain
+		low = low<<8 | uint64(plain)
 	}
-	pn := decodeQuicPN(*largest, truncated, pnLen*8)
+	pn := decodeQuicPN(*largest, low, pnLen*8)
 	nonce := quicNonce(&keys.iv, pn)
-	payload, err = keys.aead.Open(nil, nonce[:], raw[info.pnOff+pnLen:info.end], hdr)
+	payload, err = keys.aead.Open(nil, nonce[:], raw[info.pnOff+pnLen:info.end], header)
 	if err != nil {
 		return nil, info, errors.New("tsubasa: QUIC Initial decryption failed")
 	}
-	// Only advance after authentication so forged packets cannot move the PN window.
+	// 只在認證通過後推進包號，偽造封包不能移動窗口。
 	if int64(pn) > *largest {
 		*largest = int64(pn)
 	}
@@ -379,86 +436,108 @@ type quicCryptoChunk struct {
 	data   []byte
 }
 
+// quicFrameScan 是掃描 QUIC frame 的游標。
+type quicFrameScan struct {
+	payload []byte
+	at      int
+}
+
+func (s *quicFrameScan) more() bool { return s.at < len(s.payload) }
+
+func (s *quicFrameScan) varint() (uint64, bool) {
+	v, n := readQuicVarint(s.payload[s.at:])
+	if n == 0 {
+		return 0, false
+	}
+	s.at += n
+	return v, true
+}
+
+// skipVarintBytes 讀一個 varint 長度，跳過其後那麼多 byte 的內容。
+func (s *quicFrameScan) skipVarintBytes() bool {
+	n, ok := s.varint()
+	if !ok || n > uint64(len(s.payload)-s.at) {
+		return false
+	}
+	s.at += int(n)
+	return true
+}
+
+// skipAck 跳過 ACK/ACK_ECN：largest、delay、range 數、首個 range，之後每
+// 個 range 兩欄；ACK_ECN 再多三個計數器。
+func (s *quicFrameScan) skipAck(ecn bool) bool {
+	var ranges uint64
+	// largest_acked、ack_delay、ack_range_count
+	for i := 0; i < 3; i++ {
+		v, ok := s.varint()
+		if !ok {
+			return false
+		}
+		if i == 2 {
+			if v > 1024 {
+				return false
+			}
+			ranges = v
+		}
+	}
+	// first_ack_range 加每段 range 的 gap/range 兩欄
+	for i := uint64(0); i < 1+2*ranges; i++ {
+		if _, ok := s.varint(); !ok {
+			return false
+		}
+	}
+	if ecn {
+		for i := 0; i < 3; i++ {
+			if _, ok := s.varint(); !ok {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // parseQuicCryptoFrames extracts CRYPTO frames from a QUIC Initial payload.
 // Unknown or non-Initial frames end the scan without discarding earlier data.
 func parseQuicCryptoFrames(payload []byte) []quicCryptoChunk {
 	var out []quicCryptoChunk
-	p := 0
-	next := func() (uint64, bool) {
-		v, n := readQuicVarint(payload[p:])
-		if n == 0 {
-			return 0, false
-		}
-		p += n
-		return v, true
-	}
-	for p < len(payload) {
-		typ, ok := next()
+	scan := quicFrameScan{payload: payload}
+	for scan.more() {
+		kind, ok := scan.varint()
 		if !ok {
 			break
 		}
-		switch typ {
-		case 0x00: // PADDING
-			continue
-		case 0x01: // PING
+		switch kind {
+		case 0x00, 0x01: // PADDING, PING
 			continue
 		case 0x02, 0x03: // ACK / ACK_ECN
-			if _, ok = next(); !ok {
+			if !scan.skipAck(kind == 0x03) {
 				return out
-			}
-			if _, ok = next(); !ok {
-				return out
-			}
-			rangeCount, ok2 := next()
-			if !ok2 || rangeCount > 1024 {
-				return out
-			}
-			if _, ok = next(); !ok {
-				return out
-			}
-			for i := uint64(0); i < rangeCount; i++ {
-				if _, ok = next(); !ok {
-					return out
-				}
-				if _, ok = next(); !ok {
-					return out
-				}
-			}
-			if typ == 0x03 { // ECT0 Count, ECT1 Count, ECN-CE Count
-				for i := 0; i < 3; i++ {
-					if _, ok = next(); !ok {
-						return out
-					}
-				}
 			}
 		case 0x06: // CRYPTO
-			off, ok1 := next()
-			l, ok2 := next()
-			if !ok1 || !ok2 || l > uint64(len(payload)-p) {
+			offset, ok1 := scan.varint()
+			length, ok2 := scan.varint()
+			if !ok1 || !ok2 || length > uint64(len(payload)-scan.at) {
 				return out
 			}
-			out = append(out, quicCryptoChunk{offset: off, data: append([]byte(nil), payload[p:p+int(l)]...)})
-			p += int(l)
+			chunk := append([]byte(nil), payload[scan.at:scan.at+int(length)]...)
+			out = append(out, quicCryptoChunk{offset: offset, data: chunk})
+			scan.at += int(length)
 		case 0x07: // NEW_TOKEN
-			l, ok := next()
-			if !ok || l > uint64(len(payload)-p) {
+			if !scan.skipVarintBytes() {
 				return out
 			}
-			p += int(l)
 		case 0x1c, 0x1d: // CONNECTION_CLOSE
-			if _, ok = next(); !ok {
+			if _, ok := scan.varint(); !ok { // error code
 				return out
 			}
-			if typ == 0x1c {
-				if _, ok = next(); !ok {
+			if kind == 0x1c {
+				if _, ok := scan.varint(); !ok { // frame type
 					return out
 				}
 			}
-			l, ok := next()
-			if !ok || l > uint64(len(payload)-p) {
+			if !scan.skipVarintBytes() { // reason phrase
 				return out
 			}
-			p += int(l)
 		default:
 			return out
 		}
@@ -471,22 +550,26 @@ func parseQuicCryptoFrames(payload []byte) []quicCryptoChunk {
 // nonce || sealed || 64-byte masked ServerHello tail.
 func parseServerHandshakePacket(hp cipher.Block, raw []byte) (payload []byte, ok bool) {
 	info, err := parseQuicLongPacket(raw)
-	if err != nil || info.typ != 2 || info.end != len(raw) || info.pnOff+20 > len(raw) {
+	if err != nil || info.typ != 2 || info.end != len(raw) {
 		return nil, false
 	}
-	mask := quicHeaderMask(hp, raw[info.pnOff+4:info.pnOff+20])
-	first := raw[0] ^ (mask[0] & 0x0f)
-	if (first & 0x03) != 3 { // reply packets use a four-byte packet number
+	sampleAt := info.pnOff + 4
+	if sampleAt+16 > len(raw) {
 		return nil, false
 	}
-	var pn [4]byte
-	for i := range pn {
-		pn[i] = raw[info.pnOff+i] ^ mask[1+i]
+	mask := quicHeaderMask(hp, raw[sampleAt:sampleAt+16])
+	// first byte 與 4-byte packet number 一起還原：長標頭只遮蔽 first byte
+	// 的低 4 bits，packet number 各 byte 依序對應 mask[1..4]。
+	var plain [5]byte
+	plain[0] = raw[0] ^ (mask[0] & 0x0f)
+	for j := 0; j < 4; j++ {
+		plain[j+1] = raw[info.pnOff+j] ^ mask[j+1]
 	}
-	if binary.BigEndian.Uint32(pn[:]) != 0 {
+	// 低 2 bits 為 3 表示 4-byte PN；回覆端固定以 PN 0 送出。
+	if plain[0]&0x03 != 3 || binary.BigEndian.Uint32(plain[1:]) != 0 {
 		return nil, false
 	}
-	return raw[info.pnOff+4 : info.end], true
+	return raw[sampleAt:info.end], true
 }
 
 type quicLookHandshake struct {
@@ -525,7 +608,7 @@ func startQuicLookHandshake(psk []byte, serverName string, path *pathJoin, annou
 	if _, err := rand.Read(cfgID[:]); err != nil {
 		return nil, err
 	}
-	echPayload := buildECHBody(cfgID[0], encKey[:], payload)
+	echPayload := echOuterBody(cfgID[0], encKey[:], payload)
 	hybridKey := append(append([]byte(nil), hi.ek...), hi.x25519.PublicKey().Bytes()...)
 	ch, err := buildLookClientHello(nil, serverName, hybridKey, hi.x25519.PublicKey().Bytes(), echPayload, buildQUICTransportParams())
 	if err != nil {
@@ -559,16 +642,20 @@ func (q *quicLookHandshake) resend() ([][]byte, error) {
 	return flight, nil
 }
 
+// appendUniquePacket 回傳加入 pkt 後的 list：內容已存在時不變；超過 limit
+// 筆時從頭裁掉多餘項目，新項目一律存拷貝。
 func appendUniquePacket(list [][]byte, pkt []byte, limit int) [][]byte {
-	for _, old := range list {
-		if string(old) == string(pkt) {
-			return list
+	if slices.ContainsFunc(list, func(prev []byte) bool { return bytes.Equal(prev, pkt) }) {
+		return list
+	}
+	next := append(list, bytes.Clone(pkt))
+	if over := len(next) - limit; over > 0 {
+		if over > len(next) {
+			over = len(next)
 		}
+		next = slices.Delete(next, 0, over)
 	}
-	if len(list) >= limit {
-		list = list[1:]
-	}
-	return append(list, append([]byte(nil), pkt...))
+	return next
 }
 
 func (q *quicLookHandshake) receiveDatagram(d []byte) {
@@ -625,8 +712,9 @@ func (q *quicLookHandshake) consumeInitials() {
 	}
 }
 
-// tryFinish returns a session once both the ServerHello and reply have
-// arrived and authenticate. Nil,nil means more packets are needed.
+// tryFinish 依序呼叫 consumeInitials、cryptoStream，取到 TLS 訊息後組出
+// 候選 ServerHello，交給 parseLookServerHello 與 openServerReply；成功回傳
+// sessionKeys，資料不足時回傳 (nil, nil)。
 func (q *quicLookHandshake) tryFinish() (*sessionKeys, error) {
 	q.consumeInitials()
 	stream := q.cryptoStream()
@@ -646,55 +734,77 @@ func (q *quicLookHandshake) tryFinish() (*sessionKeys, error) {
 	}
 	var tailMask []byte
 	if missing > 0 {
-		mask := make([]byte, helloTailLen)
-		info := append([]byte("tsubasa hello tail|"), q.x25519Pub...)
-		if _, err := io.ReadFull(hkdf.Expand(sha256.New, q.psk, info), mask); err != nil {
+		tailMask = make([]byte, helloTailLen)
+		label := append([]byte("tsubasa hello tail|"), q.x25519Pub...)
+		if _, err := io.ReadFull(hkdf.Expand(sha256.New, q.psk, label), tailMask); err != nil {
 			return nil, err
 		}
-		tailMask = mask
 	}
 	for _, hsRaw := range q.hsRaw {
-		if missing > 0 && len(hsRaw) < helloTailLen {
-			continue
-		}
-		var hello []byte
-		if missing == 0 {
-			hello = append([]byte(nil), stream[:need]...)
-		} else {
-			hello = append([]byte(nil), stream...)
-			for i := helloTailLen - missing; i < helloTailLen; i++ {
-				hello = append(hello, hsRaw[len(hsRaw)-helloTailLen+i]^tailMask[i])
-			}
-		}
-		if len(hello) != need {
+		hello := q.assembleServerHello(stream, hsRaw, tailMask, need)
+		if hello == nil {
 			continue
 		}
 		_, keyShare, err := parseLookServerHello(hello, q.hello)
 		if err != nil || len(keyShare) != kemCipherLen+32 {
 			continue
 		}
-		ct, ephS := keyShare[:kemCipherLen], keyShare[kemCipherLen:]
-		hpKey := make([]byte, 16)
-		hpInfo := append(append([]byte("tsubasa handshake hp|"), q.x25519Pub...), ephS...)
-		if _, err := io.ReadFull(hkdf.Expand(sha256.New, q.psk, hpInfo), hpKey); err != nil {
-			return nil, err
-		}
-		hpBlock, err := aes.NewCipher(hpKey)
+		sess, err := q.openServerReply(keyShare)
 		if err != nil {
 			return nil, err
 		}
-		for _, hs := range q.hsRaw {
-			body, ok := parseServerHandshakePacket(hpBlock, hs)
-			if !ok || len(body) < echNonceLen+28+helloTailLen {
-				continue
-			}
-			body = body[:len(body)-helloTailLen]
-			sess, _, err := q.hybrid.finish(ephS, ct, body[:echNonceLen], body[echNonceLen:])
-			if err != nil {
-				continue
-			}
+		if sess != nil {
 			return sess, nil
 		}
+	}
+	return nil, nil
+}
+
+// assembleServerHello 組合候選的 ServerHello：前段取 crypto stream，長度
+// 不足 need 的部分從 Handshake 封包尾端的 helloTailLen 位元組補上、再與
+// tailMask 尾端逐 byte XOR。stream 已達 need 時直接拷貝即可。
+func (q *quicLookHandshake) assembleServerHello(stream, hsRaw, tailMask []byte, need int) []byte {
+	if need <= len(stream) {
+		return bytes.Clone(stream[:need])
+	}
+	missing := need - len(stream)
+	if len(hsRaw) < helloTailLen {
+		return nil
+	}
+	hello := make([]byte, need)
+	copy(hello, stream)
+	src := hsRaw[len(hsRaw)-missing:]
+	mask := tailMask[helloTailLen-missing:]
+	for j := 0; j < missing; j++ {
+		hello[len(stream)+j] = src[j] ^ mask[j]
+	}
+	return hello
+}
+
+// openServerReply 用 ServerHello 的 hybrid key share 算出 reply 的標頭保護
+// 金鑰，逐一嘗試已收到的 Handshake 封包，解開並認證 hybrid reply。
+func (q *quicLookHandshake) openServerReply(keyShare []byte) (*sessionKeys, error) {
+	ct, ephS := keyShare[:kemCipherLen], keyShare[kemCipherLen:]
+	hpInfo := append(append([]byte("tsubasa handshake hp|"), q.x25519Pub...), ephS...)
+	hpKey := make([]byte, 16)
+	if _, err := io.ReadFull(hkdf.Expand(sha256.New, q.psk, hpInfo), hpKey); err != nil {
+		return nil, err
+	}
+	hpBlock, err := aes.NewCipher(hpKey)
+	if err != nil {
+		return nil, err
+	}
+	for _, hs := range q.hsRaw {
+		body, ok := parseServerHandshakePacket(hpBlock, hs)
+		if !ok || len(body) < echNonceLen+28+helloTailLen {
+			continue
+		}
+		reply := body[:len(body)-helloTailLen]
+		sess, _, err := q.hybrid.finish(ephS, ct, reply[:echNonceLen], reply[echNonceLen:])
+		if err != nil {
+			continue
+		}
+		return sess, nil
 	}
 	return nil, nil
 }
@@ -837,7 +947,11 @@ func (l *lookQuicShaper) wrapClient(pkt []byte) ([]byte, error) {
 		out[9+i] ^= mask[i]
 	}
 	copy(out[21:], pkt[12:])
-	out[0] = 0x40 | (mask[12] & 0x3f)
+	var low [1]byte
+	if _, err := rand.Read(low[:]); err != nil {
+		return nil, err
+	}
+	out[0] = 0x40 | (low[0] & 0x3f)
 	return out, nil
 }
 

@@ -20,8 +20,8 @@ func TestStreamWire(t *testing.T) {
 		9, 10, 4, 5, 10, 11, 1, 'd', 11, 2, 8, 14, 9, 10,
 	}
 	want := []streamFrame{
-		{kind: frameTally, tally: &ackReport{largest: 10, settled: 0, next: 11, more: true, stripes: []stripeStatus{
-			{first: 1, whole: true}, {first: 6, packets: 256, repairs: 1024}, {first: 10},
+		{kind: frameTally, tally: &ackReport{largest: 10, settled: 0, next: 11, more: true, stripes: []stripeSummary{
+			{first: 1, whole: true}, {first: 6, received: 256, parity: 1024}, {first: 10},
 		}}},
 		{kind: frameGone},
 		{kind: frameData, id: 8, offset: 128, fin: true, data: []byte{1, 2}},

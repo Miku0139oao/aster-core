@@ -33,7 +33,9 @@ func testServerHello(t *testing.T, sessionID []byte, suite uint16, keyShare []by
 	body = binary.BigEndian.AppendUint16(body, suite)
 	body = append(body, 0)
 	body = appendVec16(body, ext)
-	msg := []byte{2, byte(len(body) >> 16), byte(len(body) >> 8), byte(len(body))}
+	msg := make([]byte, 4, 4+len(body))
+	binary.BigEndian.PutUint32(msg, uint32(len(body))&0x00ffffff)
+	msg[0] = 2 // handshake type: ServerHello
 	return append(msg, body...)
 }
 
@@ -47,8 +49,8 @@ func TestLookClientHelloAndServerHello(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ech := buildECHBody(7, bytes.Repeat([]byte{1}, 32), append(append([]byte(nil), nonce...), sealed...))
-	payload, err := parseECHBody(ech)
+	ech := echOuterBody(7, bytes.Repeat([]byte{1}, 32), append(append([]byte(nil), nonce...), sealed...))
+	payload, err := echOuterPayload(ech)
 	if err != nil || len(payload) != 176 || !bytes.Equal(payload[:12], nonce) || !bytes.Equal(payload[12:], sealed) {
 		t.Fatalf("ECH body round trip failed: len=%d err=%v", len(payload), err)
 	}
@@ -139,7 +141,7 @@ func TestLookQuicShaperRoundTrip(t *testing.T) {
 	// connection id and starts with its own short-header byte.
 	mask := shaper.clientMask(pkt)
 	serverWire := make([]byte, quicDataOverheadServer+len(pkt))
-	serverWire[0] = 0x40 | (mask[12] & 0x3f)
+	serverWire[0] = 0x40 | 0x2a
 	for i := 0; i < 12; i++ {
 		serverWire[1+i] = pkt[i] ^ mask[i]
 	}

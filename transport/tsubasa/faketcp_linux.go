@@ -22,10 +22,12 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// Fake-TCP wire (protocol section 9): Tsubasa datagrams carried in IPv4/TCP
-// segments with a synthetic three-way handshake. There is no TCP reliability;
-// the layers above handle loss. Linux needs CAP_NET_RAW and a placeholder TCP
-// socket so the local kernel does not answer our peer's SYN-ACK with a RST.
+// Fake-TCP wire (protocol section 9): Tsubasa datagrams ride in IPv4/TCP
+// segments and we fabricate the handshake instead of using a kernel TCP
+// connection. This layer provides no retransmission and no ordering; the
+// tsubasa stream layer above supplies both. On Linux the raw socket needs
+// CAP_NET_RAW, and holdFakeTCPPort keeps a listener armed with a drop-all
+// BPF so incoming SYN-ACKs do not provoke a kernel RST.
 
 const (
 	fakeTCPFlagFIN = 1 << 0
@@ -47,40 +49,41 @@ type fakeTCPSegment struct {
 	options          []byte
 }
 
-func fakeTCPChecksum(src, dst netip.Addr, data []byte) uint16 {
-	sum := uint32(0)
-	add := func(b []byte) {
-		for i := 0; i+1 < len(b); i += 2 {
-			sum += uint32(b[i])<<8 | uint32(b[i+1])
-		}
-		if len(b)%2 == 1 {
-			sum += uint32(b[len(b)-1]) << 8
-		}
+func sumWords(acc uint32, data []byte) uint32 {
+	for i := 0; i+1 < len(data); i += 2 {
+		acc += uint32(binary.BigEndian.Uint16(data[i:]))
 	}
-	var pseudo [40]byte
-	var plen int
-	if src.Is4() && dst.Is4() {
-		s, d := src.As4(), dst.As4()
-		copy(pseudo[0:4], s[:])
-		copy(pseudo[4:8], d[:])
-		pseudo[8] = 0
+	if len(data)&1 != 0 {
+		acc += uint32(data[len(data)-1]) << 8
+	}
+	return acc
+}
+
+func fold16(sum uint32) uint16 {
+	for sum > 0xffff {
+		sum = sum>>16 + sum&0xffff
+	}
+	return uint16(sum)
+}
+
+func fakeTCPChecksum(src, dst netip.Addr, segment []byte) uint16 {
+	var pseudo []byte
+	if src.Is4() {
+		a, b := src.As4(), dst.As4()
+		pseudo = make([]byte, 12)
+		copy(pseudo[0:4], a[:])
+		copy(pseudo[4:8], b[:])
 		pseudo[9] = 6
-		binary.BigEndian.PutUint16(pseudo[10:12], uint16(len(data)))
-		plen = 12
+		binary.BigEndian.PutUint16(pseudo[10:12], uint16(len(segment)))
 	} else {
-		s, d := src.As16(), dst.As16()
-		copy(pseudo[0:16], s[:])
-		copy(pseudo[16:32], d[:])
-		binary.BigEndian.PutUint32(pseudo[32:36], uint32(len(data)))
+		a, b := src.As16(), dst.As16()
+		pseudo = make([]byte, 40)
+		copy(pseudo[0:16], a[:])
+		copy(pseudo[16:32], b[:])
 		pseudo[39] = 6
-		plen = 40
+		binary.BigEndian.PutUint32(pseudo[32:36], uint32(len(segment)))
 	}
-	add(pseudo[:plen])
-	add(data)
-	for sum>>16 != 0 {
-		sum = sum&0xffff + sum>>16
-	}
-	return ^uint16(sum)
+	return ^fold16(sumWords(0, pseudo) + sumWords(0, segment))
 }
 
 func buildFakeTCPPacket(srcIP, dstIP netip.Addr, srcPort, dstPort uint16, seq, ack uint32, flags byte, options, payload []byte, ipID uint16, window uint16) []byte {
@@ -131,66 +134,55 @@ func buildFakeTCPPacket(srcIP, dstIP netip.Addr, srcPort, dstPort uint16, seq, a
 	return pkt
 }
 
-func checksum16(b []byte) uint16 {
-	sum := uint32(0)
-	for i := 0; i+1 < len(b); i += 2 {
-		sum += uint32(b[i])<<8 | uint32(b[i+1])
-	}
-	if len(b)%2 == 1 {
-		sum += uint32(b[len(b)-1]) << 8
-	}
-	for sum>>16 != 0 {
-		sum = sum&0xffff + sum>>16
-	}
-	return ^uint16(sum)
+func checksum16(data []byte) uint16 {
+	return ^fold16(sumWords(0, data))
 }
 
-func parseFakeTCPPacket(b []byte) (fakeTCPSegment, bool) {
-	var s fakeTCPSegment
-	if len(b) < 20 {
-		return s, false
+func parseFakeTCPPacket(raw []byte) (seg fakeTCPSegment, ok bool) {
+	if len(raw) < 20 {
+		return seg, false
 	}
-	var ip, total int
-	switch b[0] >> 4 {
+	var tcpStart, ipEnd int
+	switch raw[0] >> 4 {
 	case 4:
-		ihl := int(b[0]&0x0f) * 4
-		total = int(binary.BigEndian.Uint16(b[2:4]))
-		if ihl < 20 || total < ihl+20 || total > len(b) || b[9] != 6 {
-			return s, false
+		hdrLen := int(raw[0]&0x0f) << 2
+		ipEnd = int(binary.BigEndian.Uint16(raw[2:4]))
+		if hdrLen < 20 || ipEnd < hdrLen+20 || ipEnd > len(raw) || raw[9] != 6 {
+			return seg, false
 		}
-		ip = ihl
-		s.srcIP = netip.AddrFrom4([4]byte(b[12:16]))
-		s.dstIP = netip.AddrFrom4([4]byte(b[16:20]))
+		tcpStart = hdrLen
+		seg.srcIP = netip.AddrFrom4([4]byte(raw[12:16]))
+		seg.dstIP = netip.AddrFrom4([4]byte(raw[16:20]))
 	case 6:
-		if len(b) < 40 {
-			return s, false
+		if len(raw) < 40 {
+			return seg, false
 		}
-		total = 40 + int(binary.BigEndian.Uint16(b[4:6]))
-		if total < 60 || total > len(b) || b[6] != 6 {
-			return s, false
+		ipEnd = 40 + int(binary.BigEndian.Uint16(raw[4:6]))
+		if ipEnd < 60 || ipEnd > len(raw) || raw[6] != 6 {
+			return seg, false
 		}
-		ip = 40
-		s.srcIP = netip.AddrFrom16([16]byte(b[8:24]))
-		s.dstIP = netip.AddrFrom16([16]byte(b[24:40]))
+		tcpStart = 40
+		seg.srcIP = netip.AddrFrom16([16]byte(raw[8:24]))
+		seg.dstIP = netip.AddrFrom16([16]byte(raw[24:40]))
 	default:
-		return s, false
+		return seg, false
 	}
-	t := b[ip:total]
-	dataOff := int(t[12]>>4) * 4
-	if dataOff < 20 || dataOff > len(t) {
-		return s, false
+	tcp := raw[tcpStart:ipEnd]
+	dataOffset := int(tcp[12]>>4) << 2
+	if dataOffset < 20 || dataOffset > len(tcp) {
+		return seg, false
 	}
-	s.srcPort = binary.BigEndian.Uint16(t[0:2])
-	s.dstPort = binary.BigEndian.Uint16(t[2:4])
-	s.seq = binary.BigEndian.Uint32(t[4:8])
-	s.ack = binary.BigEndian.Uint32(t[8:12])
-	s.flags = t[13]
-	s.options = t[20:dataOff]
-	s.payload = t[dataOff:]
-	if fakeTCPChecksum(s.srcIP, s.dstIP, t) != 0 {
-		return s, false
+	seg.srcPort = binary.BigEndian.Uint16(tcp[0:2])
+	seg.dstPort = binary.BigEndian.Uint16(tcp[2:4])
+	seg.seq = binary.BigEndian.Uint32(tcp[4:8])
+	seg.ack = binary.BigEndian.Uint32(tcp[8:12])
+	seg.flags = tcp[13]
+	seg.options = tcp[20:dataOffset]
+	seg.payload = tcp[dataOffset:]
+	if fakeTCPChecksum(seg.srcIP, seg.dstIP, tcp) != 0 {
+		return fakeTCPSegment{}, false
 	}
-	return s, true
+	return seg, true
 }
 
 func fakeTCPSynOptions() []byte {
@@ -250,104 +242,130 @@ type fakeTCPConn struct {
 	buf     []byte
 }
 
-func holdFakeTCPPort(ip netip.Addr, port uint16) (int, error) {
-	family := unix.AF_INET
-	var at unix.Sockaddr
-	if ip.Is6() {
-		family = unix.AF_INET6
-		at = &unix.SockaddrInet6{Port: int(port), Addr: ip.As16()}
-	} else {
-		at = &unix.SockaddrInet4{Port: int(port), Addr: ip.As4()}
+// rejectAllFilter 是回傳 0（丟棄）的經典 BPF 指令。掛在佔位 socket 上，
+// 核心看不到任何送達的封包，也就不會替它回 RST。
+var rejectAllFilter = unix.SockFilter{Code: 0x06, K: 0}
+
+// bindSockaddr 依位址族別建出要 bind 的 sockaddr。
+func bindSockaddr(ip netip.Addr, port uint16) (int, unix.Sockaddr) {
+	if ip.Is4() {
+		sa := &unix.SockaddrInet4{Port: int(port)}
+		sa.Addr = ip.As4()
+		return unix.AF_INET, sa
 	}
+	sa := &unix.SockaddrInet6{Port: int(port)}
+	sa.Addr = ip.As16()
+	return unix.AF_INET6, sa
+}
+
+func holdFakeTCPPort(ip netip.Addr, port uint16) (int, error) {
+	family, bindAt := bindSockaddr(ip, port)
 	fd, err := unix.Socket(family, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
 	if err != nil {
 		return -1, err
 	}
-	none := unix.SockFilter{Code: 0x06} // BPF_RET|BPF_K: accept nothing
-	prog := unix.SockFprog{Len: 1, Filter: &none}
-	if err = unix.SetsockoptSockFprog(fd, unix.SOL_SOCKET, unix.SO_ATTACH_FILTER, &prog); err == nil && family == unix.AF_INET6 {
-		err = unix.SetsockoptInt(fd, unix.IPPROTO_IPV6, unix.IPV6_V6ONLY, 1)
-	}
-	if err == nil {
-		err = unix.Bind(fd, at)
-	}
-	if err == nil {
-		err = unix.Listen(fd, 1)
-	}
-	if err != nil {
-		unix.Close(fd)
+	cleanup := func(err error) (int, error) {
+		_ = unix.Close(fd)
 		return -1, err
+	}
+	filter := rejectAllFilter
+	prog := unix.SockFprog{Len: 1, Filter: &filter}
+	if err := unix.SetsockoptSockFprog(fd, unix.SOL_SOCKET, unix.SO_ATTACH_FILTER, &prog); err != nil {
+		return cleanup(err)
+	}
+	if family == unix.AF_INET6 {
+		if err := unix.SetsockoptInt(fd, unix.IPPROTO_IPV6, unix.IPV6_V6ONLY, 1); err != nil {
+			return cleanup(err)
+		}
+	}
+	if err := unix.Bind(fd, bindAt); err != nil {
+		return cleanup(err)
+	}
+	if err := unix.Listen(fd, 1); err != nil {
+		return cleanup(err)
 	}
 	return fd, nil
 }
 
-func openFakeTCPRaw(localPort uint16, six bool) (*net.IPConn, syscall.RawConn, error) {
-	network := "ip4:tcp"
+// fakeTCPPortBPF 建立經典 BPF 程式，只讓 TCP 目的埠等於 port 的封包
+// 通過。IPv6 raw socket 的封包從 TCP header 起算，故 X 固定為 0；IPv4
+// socket 則會拿到 IP header，先用 MSH 指令把 IHL 放進 X，再從 [X+2] 讀
+// 目的埠。
+func fakeTCPPortBPF(port uint16, six bool) []unix.SockFilter {
+	var prefix unix.SockFilter
 	if six {
-		network = "ip6:tcp"
+		prefix = unix.SockFilter{Code: 0x01, K: 0} // LDX #0
+	} else {
+		prefix = unix.SockFilter{Code: 0xb1, K: 0} // LDX MSH: IP 標頭長度
 	}
-	c, err := net.ListenIP(network, nil)
-	if err != nil {
-		return nil, nil, fmt.Errorf("tsubasa: fake-TCP socket (need CAP_NET_RAW/root): %w", err)
+	return []unix.SockFilter{
+		prefix,
+		{Code: 0x48, K: 2}, // LDH [X+2]: TCP 目的埠
+		{Code: 0x15, Jt: 0, Jf: 1, K: uint32(port)}, // JEQ port → 收下，否則跳過
+		{Code: 0x06, K: 0xffff},                     // RET -1: 收下整包
+		{Code: 0x06, K: 0},                          // RET 0: 丟棄
 	}
-	rc, err := c.SyscallConn()
+}
+
+func fakeTCPRawNetwork(six bool) string {
+	if six {
+		return "ip6:tcp"
+	}
+	return "ip4:tcp"
+}
+
+func openFakeTCPRaw(localPort uint16, six bool) (*net.IPConn, syscall.RawConn, error) {
+	conn, err := net.ListenIP(fakeTCPRawNetwork(six), nil)
 	if err != nil {
-		c.Close()
+		return nil, nil, fmt.Errorf("tsubasa: raw TCP socket unavailable, grant CAP_NET_RAW (or run as root): %w", err)
+	}
+	rc, err := conn.SyscallConn()
+	if err != nil {
+		_ = conn.Close()
 		return nil, nil, err
 	}
 	var ctlErr error
-	err = rc.Control(func(fd uintptr) {
-		var filters []unix.SockFilter
-		if six {
-			if e := unix.SetsockoptInt(int(fd), unix.IPPROTO_IPV6, unix.IPV6_HDRINCL, 1); e != nil {
-				ctlErr = e
-				return
-			}
-			if e := unix.SetsockoptInt(int(fd), unix.IPPROTO_IPV6, unix.IPV6_RECVPKTINFO, 1); e != nil {
-				ctlErr = e
-				return
-			}
-			// IPv6 raw TCP sockets are handed the TCP segment alone.
-			filters = []unix.SockFilter{
-				{Code: 0x01, K: 0}, // LDX #0
-				{Code: 0x48, K: 2}, // LDH [X+2] = TCP dest port
-				{Code: 0x15, Jt: 0, Jf: 1, K: uint32(localPort)},
-				{Code: 0x06, K: 0xffff},
-				{Code: 0x06, K: 0},
-			}
-		} else {
-			if e := unix.SetsockoptInt(int(fd), unix.IPPROTO_IP, unix.IP_HDRINCL, 1); e != nil {
-				ctlErr = e
-				return
-			}
-			filters = []unix.SockFilter{
-				{Code: 0xb1, K: 0},
-				{Code: 0x48, K: 2},
-				{Code: 0x15, Jt: 0, Jf: 1, K: uint32(localPort)},
-				{Code: 0x06, K: 0xffff},
-				{Code: 0x06, K: 0},
-			}
-		}
-		prog := unix.SockFprog{Len: uint16(len(filters)), Filter: &filters[0]}
-		if e := unix.SetsockoptSockFprog(int(fd), unix.SOL_SOCKET, unix.SO_ATTACH_FILTER, &prog); e != nil {
+	note := func(e error) {
+		if e != nil && ctlErr == nil {
 			ctlErr = e
+		}
+	}
+	err = rc.Control(func(fd uintptr) {
+		sock := int(fd)
+		if six {
+			note(unix.SetsockoptInt(sock, unix.IPPROTO_IPV6, unix.IPV6_HDRINCL, 1))
+			note(unix.SetsockoptInt(sock, unix.IPPROTO_IPV6, unix.IPV6_RECVPKTINFO, 1))
+		} else {
+			note(unix.SetsockoptInt(sock, unix.IPPROTO_IP, unix.IP_HDRINCL, 1))
+		}
+		if ctlErr != nil {
 			return
 		}
-		for opt, force := range map[int]int{unix.SO_RCVBUF: unix.SO_RCVBUFFORCE, unix.SO_SNDBUF: unix.SO_SNDBUFFORCE} {
-			if e := unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, force, fakeTCPRecvBuf); e != nil {
-				_ = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, opt, fakeTCPRecvBuf)
+		bpf := fakeTCPPortBPF(localPort, six)
+		prog := unix.SockFprog{Len: uint16(len(bpf)), Filter: &bpf[0]}
+		note(unix.SetsockoptSockFprog(sock, unix.SOL_SOCKET, unix.SO_ATTACH_FILTER, &prog))
+		if ctlErr != nil {
+			return
+		}
+		buffers := []struct{ plain, forced int }{
+			{unix.SO_RCVBUF, unix.SO_RCVBUFFORCE},
+			{unix.SO_SNDBUF, unix.SO_SNDBUFFORCE},
+		}
+		for _, b := range buffers {
+			if forceErr := unix.SetsockoptInt(sock, unix.SOL_SOCKET, b.forced, fakeTCPRecvBuf); forceErr != nil {
+				note(unix.SetsockoptInt(sock, unix.SOL_SOCKET, b.plain, fakeTCPRecvBuf))
 			}
 		}
 	})
 	if err != nil {
-		c.Close()
+		_ = conn.Close()
 		return nil, nil, err
 	}
 	if ctlErr != nil {
-		c.Close()
+		_ = conn.Close()
 		return nil, nil, fmt.Errorf("tsubasa: fake-TCP socket setup: %w", ctlErr)
 	}
-	return c, rc, nil
+	return conn, rc, nil
 }
 
 func resolveFakeTCPTarget(target string) (remote netip.AddrPort, local netip.Addr, err error) {
@@ -361,24 +379,28 @@ func resolveFakeTCPTarget(target string) (remote netip.AddrPort, local netip.Add
 	}
 	ip = ip.Unmap()
 	remote = netip.AddrPortFrom(ip, uint16(ua.Port))
-	network := "udp4"
+	// 用一個不會實際送出封包的 UDP dial 取得路由選出的來源位址。
+	family := "udp4"
 	if ip.Is6() {
-		network = "udp6"
+		family = "udp6"
 	}
-	probe, err := net.Dial(network, remote.String())
+	dialed, err := net.Dial(family, remote.String())
 	if err != nil {
 		return remote, local, err
 	}
-	uaLocal := probe.LocalAddr().(*net.UDPAddr)
-	_ = probe.Close()
-	if v4 := uaLocal.IP.To4(); v4 != nil {
-		lip, _ := netip.AddrFromSlice(v4)
-		local = lip.Unmap()
-	} else {
-		lip, _ := netip.AddrFromSlice(uaLocal.IP)
-		local = lip
+	source, ok := dialed.LocalAddr().(*net.UDPAddr)
+	if !ok {
+		_ = dialed.Close()
+		return remote, local, errors.New("tsubasa: unexpected local address type")
 	}
-	if local.Is4() != remote.Addr().Is4() || !local.IsValid() {
+	sourceIP := append(net.IP(nil), source.IP...)
+	_ = dialed.Close()
+	parsed, ok := netip.AddrFromSlice(sourceIP)
+	if !ok || !parsed.IsValid() {
+		return remote, local, errors.New("tsubasa: invalid local address")
+	}
+	local = parsed.Unmap()
+	if local.Is4() != remote.Addr().Is4() {
 		return remote, local, errors.New("tsubasa: address family mismatch")
 	}
 	return remote, local, nil
@@ -620,14 +642,17 @@ func (c *fakeTCPConn) Write(b []byte) (int, error) {
 	return len(b), nil
 }
 
-func cutTLSRecord(b []byte) (first, rest []byte) {
-	if len(b) >= 5 && b[0] == 0x17 && b[1] == 3 && b[2] == 3 {
-		n := 5 + int(binary.BigEndian.Uint16(b[3:5]))
-		if n > 5 && n < len(b) {
-			return b[:n], b[n:]
-		}
+// tlsRecordLen 回傳 b 開頭那段完整 TLS 應用資料 record 的總長度（含 5 位元組
+// 標頭）；不是應用資料、長度為零或整個 buffer 還沒收完整時回傳 0。
+func tlsRecordLen(b []byte) int {
+	if len(b) < 5 || b[0] != 0x17 || binary.BigEndian.Uint16(b[1:3]) != 0x0303 {
+		return 0
 	}
-	return b, nil
+	body := int(binary.BigEndian.Uint16(b[3:5]))
+	if body == 0 || 5+body >= len(b) {
+		return 0
+	}
+	return 5 + body
 }
 
 func (c *fakeTCPConn) Read(b []byte) (int, error) {
@@ -696,12 +721,17 @@ func (c *fakeTCPConn) Read(b []byte) (int, error) {
 		}
 		c.pending = payload
 	}
-	data, rest := cutTLSRecord(c.pending)
+	data := c.pending
+	if size := tlsRecordLen(data); size > 0 {
+		data = data[:size]
+	}
 	n := copy(b, data)
 	if n < len(data) {
 		c.pending = c.pending[n:]
+	} else if len(data) < len(c.pending) {
+		c.pending = c.pending[len(data):]
 	} else {
-		c.pending = rest
+		c.pending = nil
 	}
 	return n, nil
 }

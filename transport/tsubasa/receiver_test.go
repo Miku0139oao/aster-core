@@ -58,7 +58,7 @@ func TestReceiverRecovery(t *testing.T) {
 	send(base, appendStreamFrame([]byte{6, 5}, repairFrame(0, 4, packets...)))
 	send(base.Add(time.Millisecond), append([]byte{0, 1, frameGone}, packets[0]...))
 	send(base.Add(2*time.Millisecond), packets[2])
-	if a := r.report(base.Add(2*time.Millisecond), 0); a.next != 2 || len(a.stripes) != 1 || a.stripes[0] != (stripeStatus{first: 1, packets: 2, repairs: 1}) {
+	if a := r.report(base.Add(2*time.Millisecond), 0); a.next != 2 || len(a.stripes) != 1 || a.stripes[0] != (stripeSummary{first: 1, received: 2, parity: 1}) {
 		t.Fatalf("unexpected partial report %+v", a)
 	}
 	last := appendStreamFrame([]byte{7, 6}, repairFrame(1, 4, packets...))
@@ -109,7 +109,7 @@ func TestReceiverReportWindow(t *testing.T) {
 	if a := r.report(now, 0); a.next != 65 || a.more || len(a.stripes) != 1 || a.stripes[0].first != 66 || r.buffered != 5 || r.held != 5 {
 		t.Fatalf("unexpected report after advancing floor %+v buffered %d held %d", a, r.buffered, r.held)
 	}
-	// 超出水位可追踪范围的包被当作丢包：不保留也不确认，连接继续。
+	// 超过水位追踪范围的封包直接放弃：不进状态也不确认，连接照常继续。
 	dropped := uint64(65 + receiveSpan)
 	r.accept(0, dropped, receiveSpan, nil, nil, now, func(streamFrame) {
 		t.Fatal("delivered out-of-span packet")
@@ -173,7 +173,7 @@ func TestReceiverIgnoresConflictingRepairs(t *testing.T) {
 	packets := [][]byte{packetAt(1, 1, 0, "A"), packetAt(2, 1, 1, "B")}
 	first := repairFrame(7, 1, packets...)
 	r.accept(0, 10, 9, []streamFrame{first}, nil, base, deliver)
-	if len(r.stripes) != 1 || r.stripes[0].repairs != 1 || r.buffered != len(first.data) {
+	if len(r.stripes) != 1 || r.stripes[0].parity != 1 || r.buffered != len(first.data) {
 		t.Fatalf("first repair not kept: %+v", r.stripes)
 	}
 	width := len(first.data)
@@ -187,7 +187,7 @@ func TestReceiverIgnoresConflictingRepairs(t *testing.T) {
 		pn := uint64(11 + i)
 		r.accept(0, pn, pn-1, []streamFrame{f}, nil, base, deliver)
 	}
-	if len(r.stripes) != 1 || r.stripes[0].repairs != 1 || r.buffered != width || got != "" {
+	if len(r.stripes) != 1 || r.stripes[0].parity != 1 || r.buffered != width || got != "" {
 		t.Fatalf("conflicting repairs changed stripe: %+v buffered %d got %q", r.stripes[0], r.buffered, got)
 	}
 	for i, seed := range []uint32{8, 9, 10} {
@@ -278,7 +278,7 @@ func TestReceiverIgnoresOutOfRangeMember(t *testing.T) {
 	send(packets[0])
 	// 首个修复到来：k=2、跨度 first+span=2，伪成员的 pn=3 在跨度外应被剔除。
 	r.accept(0, 10, 9, []streamFrame{repairFrame(7, 1, packets...)}, nil, base, deliver)
-	if len(r.stripes) != 1 || r.stripes[0].whole || r.stripes[0].packets != 1 || r.held == 0 {
+	if len(r.stripes) != 1 || r.stripes[0].whole || r.stripes[0].received != 1 || r.held == 0 {
 		t.Fatalf("stripe treated as whole with out-of-range member: %+v held %d", r.stripes, r.held)
 	}
 	// 第二个独立修复符号补足方程后按真实成员重建。
@@ -303,18 +303,19 @@ func TestReceiverAcceptsRepairBeyondSpan(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.accept(0, pn, back, frames, own, base, deliver)
-	// 载体包号远超水位可追踪范围，但修复所属条带在范围内：照收（与上游一致）。
+	// 载体 pn 取 receiveSpan+5（已超出水位追踪范围），但修复指向的条带
+	// first=1、span=1 仍在范围内；下面验证 next/largest/settled 的预期值。
 	beyond := uint64(receiveSpan + 5)
 	for i, seed := range []uint32{0, 1} {
 		p := beyond + uint64(i)
 		r.accept(0, p, p-1, []streamFrame{repairFrame(seed, 1, packets...)}, nil, base, deliver)
 	}
 	if got != "AB" || r.held != 0 || r.buffered != 0 || r.next != 3 ||
-		r.largest != beyond+1 || r.settled != beyond-arrivalSpan {
+		r.largest != beyond+1 || r.settled != beyond-peakMemory {
 		t.Fatalf("repair beyond span not accepted: got %q held %d buffered %d next %d largest %d settled %d",
 			got, r.held, r.buffered, r.next, r.largest, r.settled)
 	}
-	// 超出范围又不带修复的包仍按丢包处理：不保留、不确认。
+	// 范围外又没有任何修复符号的封包仍视为丢失，不留也不确认。
 	var q receiver
 	q.accept(0, 1, 0, []streamFrame{{kind: framePing}}, nil, base, func(streamFrame) {})
 	q.accept(0, receiveSpan+10, receiveSpan+9, []streamFrame{{kind: framePing}}, nil, base, func(streamFrame) {})
@@ -326,13 +327,13 @@ func TestReceiverAcceptsRepairBeyondSpan(t *testing.T) {
 func TestReceiverStripeLimitDropsNewest(t *testing.T) {
 	r := receiver{floor: 1, next: 1}
 	for i := 0; i < receiveStripes; i++ {
-		r.stripes = append(r.stripes, &receiveStripe{stripeStatus: stripeStatus{first: uint64(2 + i)}})
+		r.stripes = append(r.stripes, &receiveStripe{stripeSummary: stripeSummary{first: uint64(2 + i)}})
 	}
 	// 满员时只接收已有条带或比最老条带更靠前的条带，更新的按丢包处理。
-	if r.setFits(uint64(2+receiveStripes), uint64(2+receiveStripes)) {
+	if r.stripeAllowed(uint64(2+receiveStripes), uint64(2+receiveStripes)) {
 		t.Fatal("accepted stripe beyond limit")
 	}
-	if !r.setFits(1, 1) || !r.setFits(uint64(2+receiveStripes-1), uint64(2+receiveStripes-1)) {
+	if !r.stripeAllowed(1, 1) || !r.stripeAllowed(uint64(2+receiveStripes-1), uint64(2+receiveStripes-1)) {
 		t.Fatal("rejected older or existing stripe")
 	}
 }
@@ -487,7 +488,7 @@ func TestReceiverRetriesDependentRepairs(t *testing.T) {
 		send(i, seed)
 	}
 	if len(r.stripes) != 1 || r.stripes[0].whole || r.stripes[0].fails != 1 || got != "" {
-		t.Fatalf("dependent repairs: stripes %+v got %q", r.stripes, got)
+		t.Fatalf("dependent parity: stripes %+v got %q", r.stripes, got)
 	}
 	// 多一个独立的修复符号后重试成功。
 	send(4, extra)
@@ -528,7 +529,7 @@ func TestReceiverMultiPathWaitsRoundTrip(t *testing.T) {
 	base := time.Unix(1700000000, 0)
 	r.accept(0, 1, 0, []streamFrame{{kind: framePing}}, nil, base, deliver)
 	r.accept(1, 2, 1, []streamFrame{{kind: framePing}}, nil, base, deliver)
-	// 两条路径都在最近一个往返内有到达：较慢路径上的包再等一个往返。
+	// 路径 0 与路径 1 的最近新高都在 trip=50ms 内，10ms 时 settled 停在 2。
 	if a := r.report(base.Add(10*time.Millisecond), 50*time.Millisecond); a.largest != 2 || a.settled != 2 {
 		t.Fatalf("settled too early across paths: %+v", a)
 	}
@@ -609,7 +610,8 @@ func TestReceiverSettleTickWaitsRoundTrip(t *testing.T) {
 	r.accept(0, 1, 0, []streamFrame{{kind: framePing}}, nil, base, deliver)
 	r.accept(1, 2, 1, []streamFrame{{kind: framePing}}, nil, base, deliver)
 	r.accept(0, 4, 3, []streamFrame{{kind: framePing}}, nil, base.Add(10*time.Millisecond), deliver) // pn 3 丢失
-	// 两条路径都在最近一个往返内有到达：缺口要等满一个往返才判丢。
+	// pn 3 是缺口：路径 1 在 0ms、路径 0 在 10ms 各有新高，两者在 50ms 的
+	// trip 内都算活跃，30ms 时 settleTick 还不应判丢。
 	if a := r.report(base.Add(10*time.Millisecond), 50*time.Millisecond); a.settled != 3 || a.largest != 4 || a.next != 3 {
 		t.Fatalf("unexpected report %+v", a)
 	}

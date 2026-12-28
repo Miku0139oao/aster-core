@@ -48,10 +48,6 @@ var hrrRandom = [32]byte{
 	0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c,
 }
 
-func isGREASE(v uint16) bool {
-	return v&0x0f0f == 0x0a0a && v>>8 == v&0xff
-}
-
 // randomGREASE returns a fresh RFC 8701 reserved value.
 func randomGREASE() (uint16, error) {
 	var b [1]byte
@@ -79,71 +75,83 @@ func appendTLSHelloExt(b []byte, typ uint16, body []byte) []byte {
 	return appendVec16(b, body)
 }
 
-func buildSNI(name string) []byte {
-	entry := append([]byte{0}, appendVec16(nil, []byte(name))...)
-	return appendVec16(nil, entry)
+func buildSNI(host string) []byte {
+	// server_name 清單：長度 u16 | name_type 0 | host 長度 u16 | host
+	inner := make([]byte, 0, 3+len(host))
+	inner = append(inner, 0, byte(len(host)>>8), byte(len(host)))
+	inner = append(inner, host...)
+	return appendVec16(nil, inner)
 }
 
 func buildKeyShareEntry(group uint16, key []byte) []byte {
-	b := binary.BigEndian.AppendUint16(nil, group)
-	return appendVec16(b, key)
+	entry := make([]byte, 4+len(key))
+	binary.BigEndian.PutUint16(entry[0:2], group)
+	binary.BigEndian.PutUint16(entry[2:4], uint16(len(key)))
+	copy(entry[4:], key)
+	return entry
 }
 
-// buildECHBody encodes the outer encrypted_client_hello extension body.
-func buildECHBody(configID byte, encKey, payload []byte) []byte {
-	b := []byte{0} // outer
-	b = appendU16(b, 0x0001)
-	b = appendU16(b, 0x0001)
-	b = append(b, configID)
-	b = appendVec16(b, encKey)
-	return appendVec16(b, payload)
+// echOuterBody encodes the outer encrypted_client_hello extension body.
+func echOuterBody(configID byte, encKey, payload []byte) []byte {
+	// 外層：type 0 | KDF 1 | AEAD 1 | config id | 封裝公鑰 | payload，
+	// 後兩者各帶 u16 長度前綴。
+	out := make([]byte, 0, 1+4+1+2+len(encKey)+2+len(payload))
+	out = append(out, 0, 0, 1, 0, 1, configID)
+	out = appendVec16(out, encKey)
+	return appendVec16(out, payload)
 }
 
-func parseECHBody(b []byte) ([]byte, error) {
-	if len(b) < 1+2+2+1+2+2 || b[0] != 0 {
-		return nil, errors.New("tsubasa: malformed encrypted_client_hello")
+// echOuterPayload 解析外層 encrypted_client_hello 延伸本體，取出其中的
+// payload（跳過固定標頭、封裝公鑰與各自的長度前綴）。
+func echOuterPayload(b []byte) ([]byte, error) {
+	const headLen = 1 + 2 + 2 + 1 // type u8、KDF u16、AEAD u16、config id u8
+	malformed := errors.New("tsubasa: malformed encrypted_client_hello")
+	if len(b) < headLen+4 || b[0] != 0 {
+		return nil, malformed
 	}
-	p := 1 + 2 + 2 + 1
-	encLen := int(binary.BigEndian.Uint16(b[p:]))
-	p += 2
-	if p+encLen+2 > len(b) {
-		return nil, errors.New("tsubasa: malformed encrypted_client_hello")
+	at := headLen
+	at += 2 + int(binary.BigEndian.Uint16(b[at:]))
+	if at+2 > len(b) {
+		return nil, malformed
 	}
-	p += encLen
-	payLen := int(binary.BigEndian.Uint16(b[p:]))
-	p += 2
-	if p+payLen != len(b) {
+	payLen := int(binary.BigEndian.Uint16(b[at:]))
+	at += 2
+	if at+payLen != len(b) {
 		return nil, errors.New("tsubasa: malformed encrypted_client_hello payload")
 	}
-	return b[p : p+payLen], nil
+	return b[at : at+payLen], nil
 }
 
-// buildQUICTransportParams returns a browser-like set of QUIC transport
-// parameters. The server does not interpret them; they are part of the look.
+// buildQUICTransportParams 產生一組瀏覽器風格的 QUIC transport parameters。
+// 對端不會拿它們做決定，只是外觀的一部分。
 func buildQUICTransportParams() []byte {
-	var b []byte
-	put := func(id uint64, val []byte) {
-		b = appendQuicVarint(b, id)
-		b = appendQuicVarint(b, uint64(len(val)))
-		b = append(b, val...)
+	// version_information: QUIC v1 為 client/server 版本（RFC 9368）。
+	versionInfo := []byte{0, 0, 0, 1, 0, 0, 0, 1}
+	params := []struct {
+		id  uint64
+		val []byte
+	}{
+		{0x0e, []byte{0x02}},                   // active_connection_id_limit = 2
+		{0x01, []byte{0x80, 0x00, 0x4e, 0x20}}, // max_idle_timeout = 20 s
+		{0x04, []byte{0x80, 0xc0, 0x00, 0x00}}, // initial_max_data = 12 MiB
+		{0x05, []byte{0x80, 0x80, 0x00, 0x00}}, // initial_max_stream_data_bidi_local = 8 MiB
+		{0x06, []byte{0x80, 0x80, 0x00, 0x00}}, // initial_max_stream_data_bidi_remote = 8 MiB
+		{0x07, []byte{0x40, 0x40}},             // max_streams_bidi = 64
+		{0x08, []byte{0x40, 0x64}},             // max_streams_uni = 100
+		{0x09, []byte{0x03}},                   // ack_delay_exponent = 3
+		{0x0a, []byte{0x19}},                   // max_ack_delay = 25 ms
+		{0x03, []byte{0x45, 0x78}},             // max_udp_payload_size = 1400
+		{0x20, []byte{0x50, 0x00}},             // max_datagram_frame_size = 4096
+		{0x11, versionInfo},                    // version_information
+		{0x3128, []byte("ORIG")},               // google_connection_options
 	}
-	put(0x01, []byte{0x80, 0x00, 0x75, 0x30}) // max_idle_timeout 30s
-	put(0x03, []byte{0x45, 0xc0})             // max_udp_payload_size 1472
-	put(0x04, []byte{0x80, 0xf0, 0x00, 0x00}) // initial_max_data 15 MiB
-	put(0x05, []byte{0x80, 0x60, 0x00, 0x00})
-	put(0x06, []byte{0x80, 0x60, 0x00, 0x00})
-	put(0x07, []byte{0x80, 0x60, 0x00, 0x00})
-	put(0x08, []byte{0x40, 0x64})
-	put(0x09, []byte{0x40, 0x67})
-	put(0x0f, nil)
-	put(0x20, []byte{0x80, 0x01, 0x00, 0x00})
-	put(0x3128, []byte("ORIG"))
-	vi := binary.BigEndian.AppendUint32(nil, 1)
-	vi = binary.BigEndian.AppendUint32(vi, 1)
-	b = appendQuicVarint(b, 0x11)
-	b = appendQuicVarint(b, uint64(len(vi)))
-	b = append(b, vi...)
-	return b
+	var out []byte
+	for _, p := range params {
+		out = appendQuicVarint(out, p.id)
+		out = appendQuicVarint(out, uint64(len(p.val)))
+		out = append(out, p.val...)
+	}
+	return out
 }
 
 type lookClientHello struct {
@@ -167,8 +175,8 @@ func buildLookClientHello(sessionID []byte, serverName string, hybridKey, x25519
 	if len(sessionID) != 0 && len(sessionID) != 32 {
 		return nil, errors.New("tsubasa: invalid session id length")
 	}
-	var random [32]byte
-	if _, err := rand.Read(random[:]); err != nil {
+	random := make([]byte, 32)
+	if _, err := rand.Read(random); err != nil {
 		return nil, err
 	}
 	grease1, err := randomGREASE()
@@ -181,6 +189,14 @@ func buildLookClientHello(sessionID []byte, serverName string, hybridKey, x25519
 	}
 	for grease2 == grease1 {
 		grease2, _ = randomGREASE()
+	}
+	// 收尾的 GREASE 副檔另抽一個，不與前面兩個重複。
+	greaseTail, err := randomGREASE()
+	if err != nil {
+		return nil, err
+	}
+	for greaseTail == grease1 || greaseTail == grease2 {
+		greaseTail, _ = randomGREASE()
 	}
 	cipherSuites := []uint16{grease1, tlsSuiteAES128GCM, tlsSuiteAES256GCM, tlsSuiteChaCha20}
 	var suites []byte
@@ -233,29 +249,64 @@ func buildLookClientHello(sessionID []byte, serverName string, hybridKey, x25519
 		exts = appendTLSHelloExt(exts, tlsExtQUICTransportParams, quicParams)
 	}
 	exts = appendTLSHelloExt(exts, tlsExtEncryptedClientHello, echPayload)
-	exts = appendTLSHelloExt(exts, grease2^0x1010, nil)
+	exts = appendTLSHelloExt(exts, greaseTail, nil)
 
 	var body []byte
 	body = appendU16(body, tlsVersion12)
-	body = append(body, random[:]...)
+	body = append(body, random...)
 	body = appendVec8(body, sessionID)
 	body = appendVec16(body, suites)
 	body = append(body, 1, 0) // legacy compression: null
 	body = appendVec16(body, exts)
-	raw := []byte{1, byte(len(body) >> 16), byte(len(body) >> 8), byte(len(body))}
+	raw := make([]byte, 4, 4+len(body))
+	binary.BigEndian.PutUint32(raw, uint32(len(body))&0x00ffffff)
+	raw[0] = 1 // handshake type: ClientHello
 	raw = append(raw, body...)
 
 	ch := &lookClientHello{
 		raw: raw, sessionID: append([]byte(nil), sessionID...),
 		offeredSuites: cipherSuites,
 		offeredGroups: []uint16{tlsGroupX25519MLKEM768, tlsGroupX25519, 0x0017, 0x0018},
-		offeredExts:   map[uint16]bool{grease1: true, tlsExtServerName: true, tlsExtSupportedGroups: true, tlsExtSignatureAlgorithms: true, tlsExtALPN: true, tlsExtSupportedVersions: true, tlsExtPSKExchangeModes: true, tlsExtKeyShare: true, tlsExtEncryptedClientHello: true, grease2 ^ 0x1010: true},
+		offeredExts:   map[uint16]bool{grease1: true, tlsExtServerName: true, tlsExtSupportedGroups: true, tlsExtSignatureAlgorithms: true, tlsExtALPN: true, tlsExtSupportedVersions: true, tlsExtPSKExchangeModes: true, tlsExtKeyShare: true, tlsExtEncryptedClientHello: true, greaseTail: true},
 		offersTLS13:   true, offersHybridKey: true,
 	}
 	if quicParams != nil {
 		ch.offeredExts[tlsExtQUICTransportParams] = true
 	}
 	return ch, nil
+}
+
+// tlsMsgReader 把 TLS 訊息內容當成剩餘切片，逐欄位消耗。
+type tlsMsgReader struct {
+	rest []byte
+}
+
+// slice 取走開頭 n 個位元組，並把 rest 指到剩下的部分。
+func (r *tlsMsgReader) slice(n int) ([]byte, error) {
+	if n < 0 || len(r.rest) < n {
+		return nil, errors.New("tsubasa: truncated ServerHello")
+	}
+	head := r.rest[:n]
+	r.rest = r.rest[n:]
+	return head, nil
+}
+
+// u8 消耗一個位元組。
+func (r *tlsMsgReader) u8() (byte, error) {
+	b, err := r.slice(1)
+	if err != nil {
+		return 0, err
+	}
+	return b[0], nil
+}
+
+// u16 消耗一個大端 u16。
+func (r *tlsMsgReader) u16() (uint16, error) {
+	b, err := r.slice(2)
+	if err != nil {
+		return 0, err
+	}
+	return binary.BigEndian.Uint16(b), nil
 }
 
 // parseLookServerHello validates a TLS 1.3 ServerHello against the
@@ -269,51 +320,40 @@ func parseLookServerHello(raw []byte, ch *lookClientHello) (suite uint16, keySha
 	if n > len(raw)-4 {
 		return 0, nil, errors.New("tsubasa: truncated ServerHello")
 	}
-	b := raw[4 : 4+n]
-	p := 0
-	take := func(k int) ([]byte, error) {
-		if k < 0 || p+k > len(b) {
-			return nil, errors.New("tsubasa: truncated ServerHello")
-		}
-		v := b[p : p+k]
-		p += k
-		return v, nil
-	}
-	ver, err := take(2)
-	if err != nil || binary.BigEndian.Uint16(ver) != tlsVersion12 {
+	rd := tlsMsgReader{rest: raw[4 : 4+n]}
+	ver, err := rd.u16()
+	if err != nil || ver != tlsVersion12 {
 		return 0, nil, errors.New("tsubasa: bad ServerHello legacy version")
 	}
-	random, err := take(32)
+	random, err := rd.slice(32)
 	if err != nil || bytes.Equal(random, hrrRandom[:]) {
 		return 0, nil, errors.New("tsubasa: unsupported HelloRetryRequest")
 	}
-	sidLenB, err := take(1)
+	sidLen, err := rd.u8()
 	if err != nil {
 		return 0, nil, err
 	}
-	sid, err := take(int(sidLenB[0]))
+	sid, err := rd.slice(int(sidLen))
 	if err != nil || !bytes.Equal(sid, ch.sessionID) {
-		return 0, nil, errors.New("tsubasa: ServerHello did not echo the session id")
+		return 0, nil, errors.New("tsubasa: server hello session id mismatch")
 	}
-	suiteB, err := take(2)
+	suite, err = rd.u16()
 	if err != nil {
 		return 0, nil, err
 	}
-	suite = binary.BigEndian.Uint16(suiteB)
 	if !slices.Contains(ch.offeredSuites, suite) {
 		return 0, nil, fmt.Errorf("tsubasa: ServerHello chose unoffered suite %#04x", suite)
 	}
-	comp, err := take(1)
-	if err != nil || comp[0] != 0 {
+	comp, err := rd.u8()
+	if err != nil || comp != 0 {
 		return 0, nil, errors.New("tsubasa: invalid ServerHello compression")
 	}
-	extLenB, err := take(2)
+	extLen, err := rd.u16()
 	if err != nil {
 		return 0, nil, err
 	}
-	extLen := int(binary.BigEndian.Uint16(extLenB))
-	extBytes, err := take(extLen)
-	if err != nil || p != len(b) {
+	extBytes, err := rd.slice(int(extLen))
+	if err != nil || len(rd.rest) != 0 {
 		return 0, nil, errors.New("tsubasa: malformed ServerHello extensions")
 	}
 	seen := map[uint16]bool{}
@@ -356,10 +396,10 @@ func parseLookServerHello(raw []byte, ch *lookClientHello) (suite uint16, keySha
 		}
 	}
 	if selectedVersion != tlsVersion13 || !ch.offersTLS13 {
-		return 0, nil, errors.New("tsubasa: ServerHello did not select TLS 1.3")
+		return 0, nil, errors.New("tsubasa: server hello lacks TLS 1.3 selection")
 	}
 	if !slices.Contains(ch.offeredGroups, group) || keyShare == nil {
-		return 0, nil, errors.New("tsubasa: ServerHello has no hybrid key share")
+		return 0, nil, errors.New("tsubasa: server hello carries no hybrid key share")
 	}
 	return suite, keyShare, nil
 }
@@ -370,5 +410,5 @@ func tlsHandshakeMessageLen(b []byte) int {
 	if len(b) < 4 {
 		return 0
 	}
-	return 4 + (int(b[1])<<16 | int(b[2])<<8 | int(b[3]))
+	return 4 + int(binary.BigEndian.Uint32(b[:4])&0x00ffffff)
 }

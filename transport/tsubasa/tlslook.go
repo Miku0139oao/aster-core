@@ -30,9 +30,13 @@ const (
 	tlsRecAppData   = 23
 )
 
-func appendTLSRecord(b []byte, typ byte, version uint16, body []byte) []byte {
-	b = append(b, typ, byte(version>>8), byte(version), byte(len(body)>>8), byte(len(body)))
-	return append(b, body...)
+func appendTLSRecord(dst []byte, contentType byte, legacyVersion uint16, body []byte) []byte {
+	var head [5]byte
+	head[0] = contentType
+	binary.BigEndian.PutUint16(head[1:3], legacyVersion)
+	binary.BigEndian.PutUint16(head[3:5], uint16(len(body)))
+	dst = append(dst, head[:]...)
+	return append(dst, body...)
 }
 
 type tlsLookHandshake struct {
@@ -66,7 +70,7 @@ func startTLSLookHandshake(psk []byte, serverName string, path *pathJoin, announ
 	if _, err := rand.Read(sessionID); err != nil {
 		return nil, err
 	}
-	echPayload := buildECHBody(cfgID[0], encKey[:], payload)
+	echPayload := echOuterBody(cfgID[0], encKey[:], payload)
 	hybridKey := append(append([]byte(nil), hi.ek...), hi.x25519.PublicKey().Bytes()...)
 	ch, err := buildLookClientHello(sessionID, serverName, hybridKey, hi.x25519.PublicKey().Bytes(), echPayload, nil)
 	if err != nil {
@@ -74,10 +78,9 @@ func startTLSLookHandshake(psk []byte, serverName string, path *pathJoin, announ
 	}
 	record := appendTLSRecord(nil, tlsRecHandshake, 0x0301, ch.raw)
 	h := &tlsLookHandshake{psk: psk, hello: ch, hybrid: hi, x25519Pub: hi.x25519.PublicKey().Bytes()}
-	for len(record) > 0 {
-		n := min(len(record), tlsLookSegment)
-		h.segments = append(h.segments, record[:n])
-		record = record[n:]
+	for off := 0; off < len(record); off += tlsLookSegment {
+		end := min(off+tlsLookSegment, len(record))
+		h.segments = append(h.segments, record[off:end])
 	}
 	return h, nil
 }

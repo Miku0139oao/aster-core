@@ -14,7 +14,7 @@ const (
 	retryBatch     = 16
 	stripeSize     = 8
 	stripeWait     = 10 * time.Millisecond
-	// initialRTT 是尚未量到往返样本时使用的往返估计（与上游 InitialRTT 一致）。
+	// initialRTT 是 roundTrip 在 sender.rtt 為 0 時回傳的常數。
 	initialRTT = 300 * time.Millisecond
 
 	// 每个恢复期最多缩窗一次，乘性减少系数与 CUBIC 常数（RFC 9438）。
@@ -23,7 +23,7 @@ const (
 	minSendWindow = 8
 	// minRTT 超过这段时间没有更新就重新取样，避免路径改变后沿用旧值。
 	minRTTMemory = 10 * time.Second
-	// paceCredit 是节流迟到时最多补送的额度（时间）。
+	// paceCredit 是 paceAccount 允許 paceNext 落後 now 的上限。
 	paceCredit = 2 * time.Millisecond
 	// 距离上次重传超过这段时间视为干净路径：整条带省略修复包，有重传就恢复。
 	fecHold = 5 * time.Second
@@ -260,9 +260,9 @@ func (s *sender) paceAccount(now time.Time) {
 	if s.paceNext.IsZero() {
 		s.paceNext = now
 	}
-	// 闲置或长时间迟到时不让补送额度无限累积：最多落后 paceCredit。
-	if earliest := now.Add(-paceCredit); s.paceNext.Before(earliest) {
-		s.paceNext = earliest
+	// paceNext+paceCredit 早於 now 時，把 paceNext 拉回 now-paceCredit。
+	if ceiling := s.paceNext.Add(paceCredit); ceiling.Before(now) {
+		s.paceNext = now.Add(-paceCredit)
 	}
 	s.paceNext = s.paceNext.Add(s.paceGap)
 }
