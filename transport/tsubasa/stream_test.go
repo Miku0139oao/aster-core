@@ -229,3 +229,18 @@ func TestRoundTripFallsBackToInitial(t *testing.T) {
 		t.Fatalf("sampled round trip %v", c.roundTrip())
 	}
 }
+
+func TestReportGapMatchesRoundTripSixteenth(t *testing.T) {
+	c := &Client{}
+	if got, want := c.reportGap(), initialRTT/16; got != want {
+		t.Fatalf("default reportGap = %v, want %v", got, want)
+	}
+	c.sender.rtt = 10 * time.Millisecond
+	if got := c.reportGap(); got != 2*time.Millisecond {
+		t.Fatalf("low reportGap = %v, want 2ms", got)
+	}
+	c.sender.rtt = time.Second
+	if got := c.reportGap(); got != 20*time.Millisecond {
+		t.Fatalf("high reportGap = %v, want 20ms", got)
+	}
+}

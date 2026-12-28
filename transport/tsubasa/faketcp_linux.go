@@ -68,7 +68,7 @@ func fold16(sum uint32) uint16 {
 
 func fakeTCPChecksum(src, dst netip.Addr, segment []byte) uint16 {
 	var pseudo []byte
-	if src.Is4() {
+	if src.Is4() && dst.Is4() {
 		a, b := src.As4(), dst.As4()
 		pseudo = make([]byte, 12)
 		copy(pseudo[0:4], a[:])

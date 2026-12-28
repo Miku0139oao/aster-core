@@ -137,11 +137,21 @@ func TestLookQuicShaperRoundTrip(t *testing.T) {
 	if len(wire) != quicDataOverheadClient+len(pkt) || wire[0]&0xc0 != 0x40 {
 		t.Fatalf("bad client wire len=%d first=%#x", len(wire), wire[0])
 	}
+	if wire[0]&0x1f != 0x01 {
+		t.Fatalf("short header reserved/key-phase/PN-length bits not fixed: %#x", wire[0])
+	}
+	wire2, err := shaper.wrapClient(pkt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if (wire[0]^wire2[0])&0x20 == 0 {
+		t.Fatalf("spin bit did not toggle: %#x then %#x", wire[0], wire2[0])
+	}
 	// A server-to-client wire carries the same masked header without the
 	// connection id and starts with its own short-header byte.
 	mask := shaper.clientMask(pkt)
 	serverWire := make([]byte, quicDataOverheadServer+len(pkt))
-	serverWire[0] = 0x40 | 0x2a
+	serverWire[0] = quicShortHeaderByte(true)
 	for i := 0; i < 12; i++ {
 		serverWire[1+i] = pkt[i] ^ mask[i]
 	}
@@ -290,6 +300,9 @@ func TestQuicTransportParamsVarint(t *testing.T) {
 	}
 	if string(params[0x3128]) != "ORIG" {
 		t.Fatalf("missing 0x3128 parameter: %x", params)
+	}
+	if got, ok := params[0x0f]; !ok || len(got) != 0 {
+		t.Fatalf("missing or non-empty initial_source_connection_id: %x", params)
 	}
 	if got := params[0x11]; !bytes.Equal(got, []byte{0, 0, 0, 1, 0, 0, 0, 1}) {
 		t.Fatalf("unexpected 0x11 parameter: %x", got)

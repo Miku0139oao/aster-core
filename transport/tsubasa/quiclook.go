@@ -16,6 +16,7 @@ import (
 	"net"
 	"os"
 	"slices"
+	"sync/atomic"
 	"time"
 
 	N "github.com/Miku0139oao/aster-core/common/net"
@@ -887,6 +888,7 @@ type lookQuicShaper struct {
 	hpBlock  cipher.Block
 	cidBlock cipher.Block
 	sid      uint32
+	spin     atomic.Uint32
 }
 
 func newLookQuicShaper(psk []byte, sid uint32) (*lookQuicShaper, error) {
@@ -913,6 +915,17 @@ const (
 	quicDataOverheadClient = 9 // first byte + 8-byte connection id
 	quicDataOverheadServer = 1
 )
+
+// quicShortHeaderByte 組出 QUIC short header 的第一個位元組：固定位 0x40，
+// 保留位（0x18）與 key phase（0x04）保持 0，PN 長度欄位固定表示 2-byte
+// packet number（0x01）；spin 位（0x20）由呼叫端決定。
+func quicShortHeaderByte(spin bool) byte {
+	b := byte(0x40 | 0x01)
+	if spin {
+		b |= 0x20
+	}
+	return b
+}
 
 func (l *lookQuicShaper) connID(pathByte byte) [8]byte {
 	var in, out [16]byte
@@ -947,11 +960,7 @@ func (l *lookQuicShaper) wrapClient(pkt []byte) ([]byte, error) {
 		out[9+i] ^= mask[i]
 	}
 	copy(out[21:], pkt[12:])
-	var low [1]byte
-	if _, err := rand.Read(low[:]); err != nil {
-		return nil, err
-	}
-	out[0] = 0x40 | (low[0] & 0x3f)
+	out[0] = quicShortHeaderByte(l.spin.Add(1)&1 != 0)
 	return out, nil
 }
 

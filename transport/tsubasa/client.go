@@ -656,14 +656,14 @@ func (c *Client) roundTrip() time.Duration {
 	return rtt
 }
 
-// reportGap 以 roundTrip()/10 為基準回傳補送間隔，夾在 3ms 與 25ms 之間。
+// reportGap 以 roundTrip()/16 為基準回傳補送間隔，並限制在 2ms 到 20ms 之間。
 func (c *Client) reportGap() time.Duration {
-	gap := c.roundTrip() / 10
-	if gap < 3*time.Millisecond {
-		return 3 * time.Millisecond
-	}
-	if gap > 25*time.Millisecond {
-		return 25 * time.Millisecond
+	gap := c.roundTrip() / 16
+	switch {
+	case gap < 2*time.Millisecond:
+		return 2 * time.Millisecond
+	case gap > 20*time.Millisecond:
+		return 20 * time.Millisecond
 	}
 	return gap
 }

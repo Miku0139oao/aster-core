@@ -131,6 +131,7 @@ func buildQUICTransportParams() []byte {
 		id  uint64
 		val []byte
 	}{
+		{0x0f, nil},                            // initial_source_connection_id（空，與 Initial 的 SCID 相符）
 		{0x0e, []byte{0x02}},                   // active_connection_id_limit = 2
 		{0x01, []byte{0x80, 0x00, 0x4e, 0x20}}, // max_idle_timeout = 20 s
 		{0x04, []byte{0x80, 0xc0, 0x00, 0x00}}, // initial_max_data = 12 MiB
