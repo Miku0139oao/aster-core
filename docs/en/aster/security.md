@@ -29,6 +29,14 @@ aster:
 
 Do not reuse the three.
 
+**Always set the Controller `secret` when Aster is enabled.** The ordinary API can read and change the configuration and connections of the whole core, and `aster.secret` does not protect it. Without it, the core behaves more cautiously:
+
+- `PUT /configs` can only reload the current configuration file. Replacing it with other content gets 403.
+- The ordinary API of the HTTP and HTTPS Controller only accepts IP addresses, local network names, and hosts listed in `external-controller-cors.allow-origins`.
+- Startup and reloads log a reminder.
+
+These restrictions do not replace a `secret`: programs on the same machine or local network can still call the ordinary API.
+
 ## Admin route mount rules
 
 | Controller transport | Aster Admin |
@@ -40,6 +48,8 @@ Do not reuse the three.
 | Windows named pipe | Mounted |
 
 The subscription route is still mounted on the Controller router because remote clients need it.
+
+The ordinary API on Unix sockets and named pipes verifies the Controller `secret` as well. When the Admin API is not mounted, the log shows a warning with alternatives.
 
 ## Same-origin
 
@@ -113,7 +123,7 @@ This avoids half-written JSON after a multi-process crash, but it does not repla
 
 ## Unix permissions
 
-The store parent directory must be owner-only. State files use `0600`. An existing file with an unsafe owner or mode fails to load.
+The store parent directory must belong to the account running the core and must not be writable by its group or other users (`0755` works, `0700` is recommended). State files must be `0600`. An existing file with an unsafe owner or mode fails to load.
 
 Recommended:
 
@@ -162,7 +172,7 @@ Aster already sets `Cache-Control: no-store`. The proxy should not overwrite tha
 
 ## Operational checklist
 
-- [ ] Controller secret and Aster secret are different.
+- [ ] The Controller secret is set and differs from the Aster secret.
 - [ ] Aster secret is at least 32 random bytes.
 - [ ] Plain HTTP admin is loopback only.
 - [ ] The public side exposes only the necessary routes.

@@ -300,6 +300,7 @@ Group=aster-core
 UMask=0077
 Environment=SAFE_PATHS=/etc/aster-core
 ExecStart=/opt/aster-core/current/aster-core -d /var/lib/aster-core -f /etc/aster-core/config.yaml
+ExecReload=/opt/aster-core/current/aster-core -d /var/lib/aster-core -f /etc/aster-core/config.yaml -t
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=5s
@@ -323,6 +324,8 @@ CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 [Install]
 WantedBy=multi-user.target
 ```
+
+重新載入時會先檢查設定，檢查失敗就不會通知核心，服務繼續用原本的設定執行。改了 `ExecStart` 的 `-d` 或 `-f` 時，第一行 `ExecReload` 要一起改。
 
 這個 unit 適用於一般 server listener、Controller 與 outbound。若啟用 TUN、TProxy、透明路由或自動 firewall 管理，還需要額外權限與裝置存取；先閱讀 [Linux 套件與 systemd](/deployment/linux) 與 [路由、DNS、TUN](/reference/routing-dns)，只加入實際需要的 capability。不要為了省事直接授予無關權限。
 

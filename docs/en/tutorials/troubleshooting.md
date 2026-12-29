@@ -602,6 +602,8 @@ sudo journalctl -u aster-core.service --since '-5 minutes' --no-pager
 
 In package mode, replace the first block with `/usr/bin/aster-core -d /etc/mihomo -t`.
 
+With the package unit and the unit from the deployment tutorial, `systemctl reload` runs `-t` first. If the check fails, the core is not signalled, the service keeps running with its current configuration, and the journal shows the reason. A `can't open cache file` warning during the check only means that the running core is using `cache.db`; you can ignore it. `Configuration is valid but could not be applied` in the journal means that the configuration is correct but parts of it could not be applied; follow the cause in the message.
+
 If startup used `--config '<base64>'` or `-f -`, SIGHUP can only reapply the original bytes. It cannot pick up new content from disk. Production deployments that need file reload should use a normal `-f /absolute/config.yaml`.
 
 Only managed credentials such as AnyTLS passwords can be updated live through the Aster API. Transport settings such as REALITY private key, SNI, short ID, and listener port are still managed by a YAML reload.

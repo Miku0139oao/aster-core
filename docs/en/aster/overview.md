@@ -57,6 +57,10 @@ aster:
     - edge-anytls
 ```
 
+Set the Controller `secret` as well when you enable Aster, and use a different value than `aster.secret`. Without it, startup logs a reminder and `PUT /configs` can only reload the current configuration file.
+
+When `external-controller` is bound to a non-loopback address, that address does not serve the Admin API and the log shows a warning. Use `external-controller-tls` or `external-controller-unix`, or bind it to `127.0.0.1`.
+
 ## Configuration fields
 
 | Field | Required | Meaning |
@@ -103,7 +107,7 @@ Each listener state includes:
 - `applied_revision`: the state already applied to the listener runtime.
 - `pending`: the two differ.
 
-Every mutation must carry the current revision so lost updates are avoided.
+Updating and deleting a user must carry the current revision so lost updates are avoided. It is optional for creating a user, resetting traffic, and rotating a subscription; the core then uses the current revision.
 
 Typical flow:
 
@@ -122,7 +126,7 @@ sequenceDiagram
     API-->>UI: revision = 5
 ```
 
-If another client wrote first, the request gets `409 Conflict`. The admin client should reread instead of blindly retrying the old payload.
+If another client wrote first, a request with an old revision gets `409 Conflict`, and `current_revision` in the response is the current one. The admin client should reread instead of blindly retrying the old payload.
 
 ## Traffic model
 
@@ -143,7 +147,9 @@ Resetting traffic increments the generation so an in-flight snapshot from before
 
 ## Subscription
 
-A subscription URL is returned only when `public-base-url` is set. The public hostname becomes the proxy-link server. The port comes from the listener’s actual listen address.
+A subscription URL is returned only when `public-base-url` is set. The public hostname becomes the proxy-link server. The port comes from the listener’s actual listen address. When there is no URL, `subscription_url_unavailable` explains why.
+
+The default body is a Base64-encoded share link. With `?format=clash` the address returns YAML with `proxies` and can be used directly as the URL of a proxy provider.
 
 Eligible:
 

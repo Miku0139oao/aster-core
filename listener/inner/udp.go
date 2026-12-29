@@ -3,7 +3,6 @@ package inner
 import (
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"os"
 	"sync"
@@ -74,6 +73,8 @@ func HandleUdp(tunnel C.Tunnel, network, address, proxy string) (net.PacketConn,
 	return conn, innerUDPAddr{network: network, address: address}, nil
 }
 
+// ReadFrom returns the next datagram. Like a UDP socket, it drops the part of a
+// datagram that does not fit into p.
 func (c *innerUDPPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 	select {
 	case <-c.done:
@@ -83,9 +84,6 @@ func (c *innerUDPPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 	case datagram := <-c.readChan:
 		n := copy(p, datagram.data)
 		_ = pool.Put(datagram.data)
-		if n < len(datagram.data) {
-			return n, datagram.addr, io.ErrShortBuffer
-		}
 		return n, datagram.addr, nil
 	}
 }

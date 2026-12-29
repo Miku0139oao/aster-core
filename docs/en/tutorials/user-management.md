@@ -302,7 +302,7 @@ Both `edge-anytls` and `edge-vless` should look like:
 }
 ```
 
-Revision is a **per-listener** positive integer and is not guaranteed to increment by one. Read the current revision before every mutation. Mutating `edge-anytls` does not change the `edge-vless` revision.
+Revision is a **per-listener** positive integer and is not guaranteed to increment by one. Updating and deleting a user requires the current revision. It is optional for creating a user, resetting traffic, and rotating a subscription; the core then uses the current one. This page always sends it so that conflict handling can be shown. Mutating `edge-anytls` does not change the `edge-vless` revision.
 
 Store the current values in the shell:
 
@@ -614,7 +614,7 @@ VLESS_SUB=$(
 )
 ```
 
-The subscription endpoint does not use a Bearer token. The body is one Base64-encoded proxy URI:
+The subscription endpoint does not use a Bearer token. With `?format=clash` it returns YAML with `proxies` that can be used directly as the URL of a proxy provider. Without it, the body is one Base64-encoded proxy URI:
 
 ```sh
 curl --fail --silent --show-error "${ANYTLS_SUB}" | base64 -d
@@ -733,7 +733,7 @@ Expected:
 HTTP 409
 ```
 
-The error message includes the expected/current revision. The correct recovery is:
+The error message includes the expected/current revision, and `current_revision` in the response is the current one. The correct recovery is:
 
 1. GET the listener or single user again.
 2. Compare the server’s current state with the change you have not sent yet.
@@ -894,7 +894,7 @@ CLI does not need an `Origin` you add yourself. Dashboards should go through a s
 
 ### Mutation returns 400
 
-- `revision` is missing or not a positive integer.
+- `revision` is missing from an update or delete, or is not a positive integer.
 - User name is blank, has leading/trailing space, is longer than 256 characters, or duplicates another name on the same listener (case-insensitive).
 - A credential is duplicated on the same listener.
 - AnyTLS is missing a password, or it also sent UUID/flow.
@@ -906,6 +906,8 @@ CLI does not need an `Origin` you add yourself. Dashboards should go through a s
 Do not continue batch mutations. Check Aster logs, listener sockets, and the current user snapshot first. When start/apply of managed credentials fails, Aster prefers fail-closed. Fix the runtime/store problem first.
 
 ### Subscription returns 404
+
+When `GET /api/admin/users/{id}` has no `subscription_url`, `subscription_url_unavailable` states the reason. Common causes:
 
 - The user is disabled, deleted, or the token was rotated.
 - `public-base-url` is not set.

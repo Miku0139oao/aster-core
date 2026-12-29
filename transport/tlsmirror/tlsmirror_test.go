@@ -326,6 +326,58 @@ func TestTLSMirrorCaptureFirstHandshakeRecordForwardsFragments(t *testing.T) {
 	require.Equal(t, nextRecord, raw)
 }
 
+func TestTLSMirrorCaptureFirstHandshakeRecordForwardsShortNonTLSPrefixOnce(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+
+	src, srcWriter := net.Pipe()
+	dstReader, dst := net.Pipe()
+	t.Cleanup(func() { _ = src.Close() })
+	t.Cleanup(func() { _ = srcWriter.Close() })
+	t.Cleanup(func() { _ = dstReader.Close() })
+	t.Cleanup(func() { _ = dst.Close() })
+
+	deadline := time.Now().Add(time.Second)
+	require.NoError(t, src.SetDeadline(deadline))
+	require.NoError(t, srcWriter.SetDeadline(deadline))
+	require.NoError(t, dstReader.SetDeadline(deadline))
+	require.NoError(t, dst.SetDeadline(deadline))
+
+	mirror := newMirrorConn(ctx, src, dst, Config{}, nil, nil, nil, nil)
+	captured := make(chan error, 1)
+	go func() {
+		_, _, _, err := mirror.captureFirstHandshakeRecord(src, bufio.NewWriterSize(dst, 65536))
+		// Closing dst ends the stream, so the reader sees everything that was forwarded.
+		_ = dst.Close()
+		captured <- err
+	}()
+
+	request := []byte("GET / HTTP/1.1\r\n\r\n")
+	firstPart := request[:2]
+	restPart := request[2:]
+	writeErr := make(chan error, 2)
+	go func() {
+		_, err := srcWriter.Write(firstPart)
+		writeErr <- err
+	}()
+	gotFirstPart := make([]byte, len(firstPart))
+	_, err := io.ReadFull(dstReader, gotFirstPart)
+	require.NoError(t, err)
+	require.Equal(t, firstPart, gotFirstPart)
+	require.NoError(t, <-writeErr)
+
+	go func() {
+		_, err := srcWriter.Write(restPart)
+		_ = srcWriter.Close()
+		writeErr <- err
+	}()
+	gotRestPart, err := io.ReadAll(dstReader)
+	require.NoError(t, err)
+	require.Equal(t, string(request), string(gotFirstPart)+string(gotRestPart))
+	require.NoError(t, <-writeErr)
+	require.Error(t, <-captured)
+}
+
 func TestTLSMirrorRoundTripWithEmbeddedTrafficGenerator(t *testing.T) {
 	for _, tc := range []struct {
 		name                         string
@@ -884,7 +936,7 @@ func TestTLSMirrorEnrollmentControlHandler(t *testing.T) {
 
 	t.Run("rejects oversized body", func(t *testing.T) {
 		recorder := httptest.NewRecorder()
-		req := httptest.NewRequest(http.MethodPost, "http://control/", bytes.NewReader(make([]byte, maxEnrollmentRequestBodySize+1)))
+		req := httptest.NewRequest(http.MethodPost, "http://control/", bytes.NewReader(make([]byte, maxEnrollmentBodySize+1)))
 		handler.ServeHTTP(recorder, req)
 		require.Equal(t, http.StatusRequestEntityTooLarge, recorder.Code)
 	})

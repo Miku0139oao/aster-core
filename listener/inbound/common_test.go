@@ -53,6 +53,15 @@ var (
 	winGo120                                         = runtime.GOOS == "windows" && strings.HasPrefix(runtime.Version(), "go1.20")
 )
 
+// maxConcurrentStressTests is how many "Concurrent" subtests of the whole package may run at the same time.
+// Each of them already issues dozens of parallel requests. When every parallel test does that at once, the
+// client may need more than the fixed 2 seconds the HTTP/2 server waits for its SETTINGS frame, and the
+// server then drops a connection which the proxy under test handled correctly.
+const maxConcurrentStressTests = 2
+
+// concurrentStressSlots holds one element for every running "Concurrent" subtest.
+var concurrentStressSlots = make(chan struct{}, maxConcurrentStressTests)
+
 func init() {
 	rand.Read(httpData)
 	privateKey, err := generator.GenX25519PrivateKey()
@@ -301,6 +310,8 @@ func NewHttpTestTunnel() *TestTunnel {
 			if skip, _ := strconv.ParseBool(os.Getenv("SKIP_CONCURRENT_TEST")); skip {
 				t.Skip("skip concurrent test")
 			}
+			concurrentStressSlots <- struct{}{}
+			defer func() { <-concurrentStressSlots }()
 			wg := sync.WaitGroup{}
 			num := len(httpData) / 1024
 			for i := 1; i <= num; i++ {

@@ -1,0 +1,3 @@
+# Local configuration and secrets used by compose.yaml.
+/config/
+.env

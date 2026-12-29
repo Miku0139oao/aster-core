@@ -3,6 +3,7 @@ package openvpn
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"testing"
 )
 
@@ -140,5 +141,48 @@ func TestParseServerKeyMethod2Record(t *testing.T) {
 	}
 	if record.Sources.Server.Random1[0] != 1 || record.Sources.Server.Random2[0] != 2 {
 		t.Fatalf("unexpected server randoms")
+	}
+}
+
+// TestParseServerKeyMethod2RecordInPieces cuts a record at every position. The
+// parser has to wait for the rest, except where a shorter record would end.
+func TestParseServerKeyMethod2RecordInPieces(t *testing.T) {
+	packet := binary.BigEndian.AppendUint32(nil, 0)
+	packet = append(packet, KeyMethod2)
+	packet = append(packet, bytes.Repeat([]byte{1}, 2*keySourceRandomSize)...)
+	complete := make(map[int]bool)
+	for _, field := range []string{"server-options", "server-user", "", "IV_VER=server\n"} {
+		packet = appendOpenVPNString(packet, field)
+		complete[len(packet)] = true
+	}
+
+	for size := range len(packet) + 1 {
+		_, consumed, err := parseServerKeyMethod2Record(packet[:size])
+		if !complete[size] {
+			if !errors.Is(err, errKeyMethod2Truncated) {
+				t.Fatalf("%d of %d bytes: error = %v, want errKeyMethod2Truncated", size, len(packet), err)
+			}
+			continue
+		}
+		if err != nil || consumed != size {
+			t.Fatalf("%d of %d bytes: consumed %d, %v; want all of them", size, len(packet), consumed, err)
+		}
+
+		// A control message right after the record is not a part of it.
+		for _, message := range []string{"PUSH_REPLY,ifconfig 10.8.0.2 255.255.255.0\x00", "AUTH_FAILED\x00"} {
+			_, consumed, err := parseServerKeyMethod2Record(append(bytes.Clone(packet[:size]), message...))
+			if err != nil || consumed != size {
+				t.Fatalf("%d bytes and a message: consumed %d, %v; want only the record", size, consumed, err)
+			}
+		}
+	}
+}
+
+func TestParseServerKeyMethod2RecordRejectsOtherData(t *testing.T) {
+	for _, packet := range []string{"AUTH_FAILED\x00", "\x00\x00\x00\x00\x01"} {
+		_, err := ParseServerKeyMethod2Record([]byte(packet))
+		if err == nil || errors.Is(err, errKeyMethod2Truncated) {
+			t.Fatalf("error for %q = %v, want a final error", packet, err)
+		}
 	}
 }

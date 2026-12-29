@@ -2,10 +2,12 @@ package http
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"sync"
+	"time"
 
 	"github.com/Miku0139oao/aster-core/adapter/inbound"
 	N "github.com/Miku0139oao/aster-core/common/net"
@@ -15,6 +17,20 @@ import (
 
 	"github.com/metacubex/http"
 )
+
+const (
+	// maxRequestHeaderBytes bounds the request line and headers of one request.
+	// Request bodies and tunneled data are not limited.
+	maxRequestHeaderBytes = 1 << 20
+
+	// headerLimitReplyTimeout bounds the best-effort reply to a request whose
+	// headers are too large. The peer may still be sending and never read it.
+	headerLimitReplyTimeout = time.Second
+)
+
+// handshakeTimeout is how long a connection may take to send its first accepted
+// request. Tests shorten it.
+var handshakeTimeout = N.HandshakeTimeout
 
 type bodyWrapper struct {
 	io.ReadCloser
@@ -33,6 +49,7 @@ func (b *bodyWrapper) Read(p []byte) (n int, err error) {
 var (
 	connectEstablishedHTTP10 = []byte("HTTP/1.0 200 Connection established\r\n\r\n")
 	connectEstablishedHTTP11 = []byte("HTTP/1.1 200 Connection established\r\n\r\n")
+	requestHeaderTooLarge    = []byte("HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
 )
 
 func writeConnectEstablished(w io.Writer, protoMajor, protoMinor int) error {
@@ -55,6 +72,12 @@ func newClientWithContext(c net.Conn, tunnel C.Tunnel, additions []inbound.Addit
 
 func HandleConn(c net.Conn, tunnel C.Tunnel, store auth.AuthStore, additions ...inbound.Addition) {
 	conn := N.NewBufferedConn(c)
+
+	// Both directions are bounded until the first accepted request: replies to
+	// rejected requests must not wait forever for a peer that never reads them.
+	finishHandshake := N.SetHandshakeDeadline(conn, handshakeTimeout)
+	_ = conn.SetWriteDeadline(time.Now().Add(handshakeTimeout))
+	handshaking := true
 
 	authenticator := store.Authenticator()
 	trusted := authenticator == nil // disable authenticate if lru is nil
@@ -81,11 +104,19 @@ func HandleConn(c net.Conn, tunnel C.Tunnel, store auth.AuthStore, additions ...
 		if client != nil {
 			peekMutex.Lock()
 		}
+		// The background read shares this reader, so the limit may only change
+		// while the mutex is held.
+		conn.SetReadLimit(maxRequestHeaderBytes)
 		request, err := ReadRequest(conn.Reader())
+		conn.ClearReadLimit()
 		if client != nil {
 			peekMutex.Unlock()
 		}
 		if err != nil {
+			if errors.Is(err, N.ErrReadLimitExceeded) {
+				_ = conn.SetWriteDeadline(time.Now().Add(headerLimitReplyTimeout))
+				_, _ = conn.Write(requestHeaderTooLarge)
+			}
 			break
 		}
 
@@ -101,6 +132,12 @@ func HandleConn(c net.Conn, tunnel C.Tunnel, store auth.AuthStore, additions ...
 		}
 
 		if trusted {
+			if handshaking {
+				handshaking = false
+				finishHandshake()
+				_ = conn.SetWriteDeadline(time.Time{})
+			}
+
 			if request.Method == http.MethodConnect {
 				// Manual writing to support CONNECT for http 1.0 (workaround for uplay client)
 				if err = writeConnectEstablished(conn, request.ProtoMajor, request.ProtoMinor); err != nil {

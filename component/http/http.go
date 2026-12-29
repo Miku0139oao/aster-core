@@ -38,12 +38,12 @@ func HttpRequest(ctx context.Context, url, method string, header map[string][]st
 	method = strings.ToUpper(method)
 	urlRes, err := URL.Parse(url)
 	if err != nil {
-		return nil, err
+		return nil, RedactURLError(err)
 	}
 
 	req, err := http.NewRequest(method, urlRes.String(), body)
 	if err != nil {
-		return nil, err
+		return nil, RedactURLError(err)
 	}
 
 	for k, v := range header {
@@ -91,7 +91,13 @@ func HttpRequest(ctx context.Context, url, method string, header map[string][]st
 	}
 
 	client := http.Client{Transport: transport}
-	return client.Do(req)
+	resp, err := client.Do(req)
+	if err != nil {
+		// Addresses often carry credentials in their path or query, and callers
+		// log this error or return it from the API.
+		return resp, RedactURLError(err)
+	}
+	return resp, nil
 }
 
 type Option func(opt *option)

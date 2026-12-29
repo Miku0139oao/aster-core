@@ -2,7 +2,7 @@
 
 ## Go 版本
 
-`go.mod` 宣告最低 Go 1.27.4。CI 在 Linux、Windows、macOS 上皆使用 Go 1.27.4。
+`go.mod` 宣告最低 Go 1.27.5，CI 也從 `go.mod` 讀取版本。`test.yml` 在 Linux 與 Windows 上測試，macOS 由 `portability.yml` 測試。
 
 ```sh
 go version
@@ -81,23 +81,78 @@ GVisor：
 SKIP_INTEROP_TEST=1 go test ./... -count=1 -tags with_gvisor
 ```
 
+低記憶體版本的上限與佇列大小不同，CI 另外測這幾個 package：
+
+```sh
+SKIP_INTEROP_TEST=1 go test -count=1 -tags "with_gvisor,with_low_memory" \
+  ./tunnel/... \
+  ./component/nat/... \
+  ./component/resource/... \
+  ./component/wgbind/... \
+  ./adapter/outbound/... \
+  ./adapter/provider/... \
+  ./dns/...
+```
+
 要執行 VMess interoperability test，移除 `SKIP_INTEROP_TEST`。測試會在 temp directory 下載並建置外部依賴，所需時間較長。
 
 ## Race tests
 
-CI 的 targeted set：
+CI 的 targeted set，以 `.github/workflows/test.yml` 的 `race` 工作為準：
 
 ```sh
-CGO_ENABLED=1 SKIP_INTEROP_TEST=1 go test -race \
+CGO_ENABLED=1 SKIP_INTEROP_TEST=1 go test -race -count=1 \
+  ./adapter \
+  ./adapter/inbound \
+  ./adapter/outbound \
+  ./adapter/outboundgroup \
+  ./adapter/provider \
   ./common/net \
+  ./common/observable \
+  ./common/singleflight \
   ./component/aster \
+  ./component/ca \
+  ./component/fakeip \
+  ./component/geodata \
+  ./component/kerneldirect \
+  ./component/mmdb \
+  ./component/nat \
+  ./component/profile/cachefile \
+  ./component/resource \
+  ./component/trafficcontrol \
+  ./component/updater \
+  ./dns \
+  ./hub/executor \
   ./hub/route \
+  ./listener \
   ./listener/anytls \
+  ./listener/shadowsocks \
+  ./listener/sing_tun \
   ./listener/sing_vless \
+  ./listener/sing_vmess \
+  ./listener/socks \
+  ./listener/tproxy \
+  ./listener/trojan \
+  ./log \
+  ./rules/provider \
+  ./rules/wrapper \
+  ./transport/anytls/session \
+  ./transport/gun \
+  ./transport/masque \
+  ./transport/mekya \
+  ./transport/mkcp \
+  ./transport/openvpn \
+  ./transport/shadowquic \
+  ./transport/snell \
+  ./transport/sudoku/... \
+  ./transport/tsubasa \
+  ./transport/vless \
+  ./transport/xhttp \
+  ./tunnel \
   ./tunnel/statistic
 ```
 
-這些 package 涵蓋高併發資料結構、Aster state/API、managed credentials 與 traffic。
+這些 package 涵蓋連線與佇列、節點與規則資源更新、Controller 與 Aster 狀態，以及自行管理工作階段的傳輸協定。
 
 ## Lint 與 format
 
@@ -170,3 +225,4 @@ DOCS_BASE=/aster-core/ npm run build
 - Code examples 可解析。
 - `config.yaml` raw link 正常。
 - Mobile table 可水平捲動。
+- 繁體中文（`/`）與英文（`/en/`）都能建置。

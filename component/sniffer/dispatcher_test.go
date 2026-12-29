@@ -7,9 +7,12 @@ package sniffer
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"io"
 	"net"
 	"net/netip"
+	"os"
+	"syscall"
 	"testing"
 	"time"
 
@@ -18,6 +21,7 @@ import (
 	"github.com/Miku0139oao/aster-core/constant/sniffer"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // chunkedConn hands out one chunk per Read, so a sniffer only ever sees the
@@ -82,6 +86,18 @@ func (*chunkedConn) LocalAddr() net.Addr              { return &net.TCPAddr{} }
 func (*chunkedConn) RemoteAddr() net.Addr             { return &net.TCPAddr{} }
 func (*chunkedConn) SetDeadline(time.Time) error      { return nil }
 func (*chunkedConn) SetWriteDeadline(time.Time) error { return nil }
+
+// readErrorConn remembers the result of the last Read on a real connection.
+type readErrorConn struct {
+	net.Conn
+	readErr error
+}
+
+func (c *readErrorConn) Read(b []byte) (int, error) {
+	n, err := c.Conn.Read(b)
+	c.readErr = err
+	return n, err
+}
 
 // stubSniffer records the size of every buffer it is handed and replies with a
 // scripted answer, so the feeding loop can be tested without any real protocol.
@@ -482,5 +498,149 @@ func TestDispatcherMultipleSniffers(t *testing.T) {
 			protocols = append(protocols, current.Protocol())
 		}
 		assert.Equal(t, []string{"tls", "http", "quic"}, protocols)
+	})
+}
+
+func TestEmptyConnDoesNotSkipSniffing(t *testing.T) {
+	const host = "cdn.example.com"
+	destination := netip.MustParseAddrPort("192.0.2.1:443")
+	clientHello := makeTestTLSRecords(makeTestClientHello(host, 0))
+	notTLS := []byte("SSH-2.0-OpenSSH_9.0\r\n")
+
+	newDispatcher := func(t *testing.T) *Dispatcher {
+		t.Helper()
+		sd, err := NewDispatcher(&Config{
+			Enable:      true,
+			ParsePureIp: true,
+			Sniffers: map[sniffer.Type]SnifferConfig{
+				sniffer.TLS: {OverrideDest: true},
+			},
+		})
+		require.NoError(t, err)
+		return sd
+	}
+	// sniff runs a new connection to the shared destination and returns the
+	// sniffed host, which is empty when sniffing failed or was skipped.
+	sniff := func(t *testing.T, sd *Dispatcher, raw *chunkedConn) string {
+		t.Helper()
+		raw.t = t
+		t.Cleanup(raw.stopTimer)
+		metadata := &C.Metadata{
+			NetWork: C.TCP,
+			DstIP:   destination.Addr(),
+			DstPort: destination.Port(),
+		}
+		sniffed := sd.TCPSniff(N.NewBufferedConn(raw), metadata)
+		assert.Equal(t, metadata.SniffHost != "", sniffed)
+		assert.True(t, raw.deadline.IsZero(), "read deadline was not cleared")
+		return metadata.SniffHost
+	}
+	readError := func(err error) error {
+		return &net.OpError{Op: "read", Net: "tcp", Err: err}
+	}
+	// Windows reports a reset with its own code, not with syscall.ECONNRESET.
+	windowsReset := readError(os.NewSyscallError("wsarecv", syscall.Errno(10054)))
+
+	for _, test := range []struct {
+		name    string
+		readErr error
+	}{
+		{name: "EOF", readErr: io.EOF},
+		{name: "unexpected EOF", readErr: io.ErrUnexpectedEOF},
+		{name: "closed connection", readErr: readError(net.ErrClosed)},
+		{name: "connection reset", readErr: readError(syscall.ECONNRESET)},
+		{name: "Windows connection reset", readErr: windowsReset},
+		{name: "canceled", readErr: context.Canceled},
+	} {
+		t.Run("ignores "+test.name, func(t *testing.T) {
+			sd := newDispatcher(t)
+			for i := 0; i < 8; i++ {
+				assert.Empty(t, sniff(t, sd, &chunkedConn{readErr: test.readErr}))
+				_, cached := sd.skipList.Get(destination)
+				assert.False(t, cached)
+			}
+
+			assert.Equal(t, host, sniff(t, sd, &chunkedConn{chunks: [][]byte{clientHello}}))
+		})
+	}
+
+	for _, test := range []struct {
+		name string
+		conn func() *chunkedConn
+	}{
+		{name: "read timeouts", conn: func() *chunkedConn {
+			return &chunkedConn{readErr: readError(os.ErrDeadlineExceeded)}
+		}},
+		{name: "unrecognized data", conn: func() *chunkedConn {
+			return &chunkedConn{chunks: [][]byte{notTLS}}
+		}},
+		{name: "truncated data", conn: func() *chunkedConn {
+			return &chunkedConn{chunks: [][]byte{clientHello[:3]}, readErr: io.EOF}
+		}},
+		{name: "data cut off by a reset", conn: func() *chunkedConn {
+			return &chunkedConn{chunks: [][]byte{clientHello[:3]}, readErr: windowsReset}
+		}},
+	} {
+		t.Run("counts "+test.name, func(t *testing.T) {
+			sd := newDispatcher(t)
+			for i := 0; i < 6; i++ {
+				assert.Empty(t, sniff(t, sd, test.conn()))
+				failures, cached := sd.skipList.Get(destination)
+				assert.True(t, cached)
+				assert.Equal(t, uint8(i+1), failures)
+			}
+
+			skipped := &chunkedConn{chunks: [][]byte{clientHello}}
+			assert.Empty(t, sniff(t, sd, skipped))
+			assert.Empty(t, skipped.deadlines, "a skipped connection must not wait for data")
+			assert.Len(t, skipped.chunks, 1, "a skipped connection must not be read")
+		})
+	}
+
+	// The operating system chooses the error here, so this covers the value the
+	// current platform really returns.
+	t.Run("ignores a real connection reset", func(t *testing.T) {
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		defer listener.Close()
+		require.NoError(t, listener.(*net.TCPListener).SetDeadline(time.Now().Add(5*time.Second)))
+		client, err := net.DialTimeout("tcp", listener.Addr().String(), 5*time.Second)
+		require.NoError(t, err)
+		defer client.Close()
+		server, err := listener.Accept()
+		require.NoError(t, err)
+		defer server.Close()
+		// Without a linger time, Close sends a reset instead of a normal close.
+		require.NoError(t, client.(*net.TCPConn).SetLinger(0))
+		require.NoError(t, client.Close())
+
+		sd := newDispatcher(t)
+		raw := &readErrorConn{Conn: server}
+		metadata := &C.Metadata{
+			NetWork: C.TCP,
+			DstIP:   destination.Addr(),
+			DstPort: destination.Port(),
+		}
+		assert.False(t, sd.TCPSniff(N.NewBufferedConn(raw), metadata))
+
+		require.Error(t, raw.readErr)
+		assert.NotErrorIs(t, raw.readErr, io.EOF, "the connection must end with a reset")
+		_, cached := sd.skipList.Get(destination)
+		assert.False(t, cached, "read error: %v", raw.readErr)
+	})
+
+	t.Run("keeps earlier failures unchanged", func(t *testing.T) {
+		sd := newDispatcher(t)
+		for i := 0; i < 5; i++ {
+			assert.Empty(t, sniff(t, sd, &chunkedConn{chunks: [][]byte{notTLS}}))
+		}
+		assert.Empty(t, sniff(t, sd, &chunkedConn{readErr: io.EOF}))
+		failures, cached := sd.skipList.Get(destination)
+		assert.True(t, cached)
+		assert.Equal(t, uint8(5), failures)
+
+		assert.Equal(t, host, sniff(t, sd, &chunkedConn{chunks: [][]byte{clientHello}}))
+		_, cached = sd.skipList.Get(destination)
+		assert.False(t, cached)
 	})
 }

@@ -40,6 +40,16 @@ Common rules:
 | `AND`, `OR`, `NOT` | Logical rules |
 | `MATCH` | Unconditional final |
 
+### Index for domain rules
+
+16 or more consecutive `DOMAIN` and `DOMAIN-SUFFIX` rules are indexed automatically, without any setting. Order and results do not change. A rule of another type between them splits them into two runs, and each run needs 16 rules of its own, so large lists match faster when the domain rules are kept together. Rules inside `sub-rules` and `with_low_memory` builds have no index.
+
+### Viewing and disabling rules
+
+The `extra` object of each rule in `GET /rules` holds `disabled`, `hitCount`, `hitAt`, `missCount`, and `missAt`. A time that never happened is 1970-01-01T00:00:00Z, shown in the local time zone.
+
+The body of `PATCH /rules/disable` maps rule indexes to their disabled state, for example `{"0": true, "3": false}`, and the response is 204. Indexes outside the rule list are ignored. The `X-Aster-Warning` header and the log list the first 10 of them, their total number, and the number of loaded rules, for example `ignored rule indexes out of range: 120, 121 (2 in total, 100 rules loaded)`.
+
 ## Rule providers
 
 ```yaml
@@ -61,7 +71,7 @@ Behaviors:
 
 - `domain`
 - `ipcidr`
-- `classical`
+- `classical`: runs of 8 or more `IP-CIDR`, `IP-CIDR6`, and `SRC-IP-CIDR` rules are looked up together; order and results do not change
 
 Format depends on the provider parser and includes text, YAML, and MRS. MRS is a compressed binary format that fits large rule sets.
 
@@ -91,6 +101,16 @@ Supported upstreams include:
 - DoQ
 - DHCP
 - System resolver
+
+### Shared DoT connections
+
+Concurrent queries to a DoT upstream (`tls://`) share connections:
+
+- At most 2 per server. The second one opens when more than 32 queries are waiting on the first, and idle connections close after 30 seconds.
+- A reused connection without any answer for 2 seconds is replaced, and each unfinished query is retried once.
+- If a server twice in a row closes the connection while queries are waiting, the core switches to one query per connection and tries sharing again after 10 minutes.
+
+Append `#disable-reuse=true`, for example `tls://8.8.8.8#disable-reuse=true`, to use a new connection for every query.
 
 ## Fake-IP
 

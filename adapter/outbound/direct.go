@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"net/netip"
+	"runtime"
 
 	"github.com/Miku0139oao/aster-core/component/dialer"
 	"github.com/Miku0139oao/aster-core/component/loopback"
@@ -50,11 +52,41 @@ func (d *Direct) ListenPacketContext(ctx context.Context, metadata *C.Metadata) 
 	if err := d.ResolveUDP(ctx, metadata); err != nil {
 		return nil, err
 	}
-	pc, err := dialer.NewDialer(d.DialOptions()...).ListenPacket(ctx, "udp", "", metadata.AddrPort())
+	packetDialer := dialer.NewDialer(d.DialOptions()...)
+	listen := func() (net.PacketConn, error) {
+		return packetDialer.ListenPacket(ctx, "udp", "", metadata.AddrPort())
+	}
+	if runtime.GOOS == "darwin" || runtime.GOOS == "ios" {
+		// These systems can assign an ephemeral port that the client of this
+		// session already uses on another address.
+		listenAny := listen
+		listen = func() (net.PacketConn, error) {
+			return listenAvoidingPort(metadata.SrcPort, listenAny)
+		}
+	}
+	pc, err := listen()
 	if err != nil {
 		return nil, err
 	}
 	return d.loopBack.NewPacketConn(NewPacketConn(pc, d)), nil
+}
+
+// listenAvoidingPort returns a socket from listen whose local port differs from
+// port. The socket listens on the wildcard address, so sharing the port of the
+// session's client would make it receive the replies written back to that
+// client. A conflicting socket stays open until listen has run again, which
+// keeps the system from assigning the same port twice.
+func listenAvoidingPort(port uint16, listen func() (net.PacketConn, error)) (net.PacketConn, error) {
+	pc, err := listen()
+	if err != nil {
+		return nil, err
+	}
+	addr, ok := pc.LocalAddr().(interface{ AddrPort() netip.AddrPort })
+	if !ok || addr.AddrPort().Port() != port {
+		return pc, nil
+	}
+	defer pc.Close()
+	return listen()
 }
 
 func (d *Direct) ResolveUDP(ctx context.Context, metadata *C.Metadata) error {

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -24,8 +25,13 @@ var (
 	// extraCertPool holds the custom certificates currently applied on top of
 	// the base roots. Guarded by mutex.
 	extraCertPool []string
-	mutex         sync.Mutex
-	errNotMatch   = errors.New("certificate fingerprints do not match")
+	// lastCertificates and lastCertPool are the most recent list and pool built
+	// by ReplaceCertificates. They outlive a rollback, so a list that is applied
+	// after it was parsed is published with the same pool. Guarded by mutex.
+	lastCertificates []string
+	lastCertPool     *x509.CertPool
+	mutex            sync.Mutex
+	errNotMatch      = errors.New("certificate fingerprints do not match")
 )
 
 //go:embed ca-certificates.crt
@@ -120,6 +126,63 @@ func SetTrustCertificates(certificates []string) error {
 	extraCertPool = extra
 	globalCertPool.Store(pool)
 	return nil
+}
+
+// ReplaceCertificates makes certs the complete list of custom certificates and
+// publishes the resulting pool once, so readers never see a partly built one.
+// Certificates that cannot be parsed are skipped and reported in errs. Pools are
+// compared by address when a proxy provider is reused, so an unchanged list
+// keeps the published pool, and a list that is applied after it was parsed gets
+// the pool built for the parse. rollback puts the previous list and pool back;
+// it is never nil and calling it twice has no further effect.
+func ReplaceCertificates(certs []string) (errs []error, rollback func()) {
+	valid := make([]string, 0, len(certs))
+	for i, certificate := range certs {
+		// The content is left out of the errors because they end up in the log.
+		if certificate == "" {
+			errs = append(errs, fmt.Errorf("custom certificate #%d is empty", i+1))
+			continue
+		}
+		if !appendCertificate(x509.NewCertPool(), certificate) {
+			errs = append(errs, fmt.Errorf("custom certificate #%d is not a valid PEM or DER certificate", i+1))
+			continue
+		}
+		valid = append(valid, certificate)
+	}
+	// AddCertificate appends to the current list. Clipping the lists kept here
+	// makes it copy them instead of writing into a shared backing array.
+	valid = slices.Clip(valid)
+
+	mutex.Lock()
+	defer mutex.Unlock()
+
+	previousCertificates := slices.Clip(extraCertPool)
+	previousPool := globalCertPool.Load()
+	if previousPool == nil {
+		previousPool = buildCertPool(previousCertificates)
+		globalCertPool.Store(previousPool)
+	}
+
+	if !slices.Equal(valid, previousCertificates) {
+		if lastCertPool == nil || !slices.Equal(valid, lastCertificates) {
+			lastCertPool = buildCertPool(valid)
+			lastCertificates = valid
+		}
+		extraCertPool = lastCertificates
+		globalCertPool.Store(lastCertPool)
+	}
+
+	rolledBack := false
+	return errs, func() {
+		mutex.Lock()
+		defer mutex.Unlock()
+		if rolledBack {
+			return
+		}
+		rolledBack = true
+		extraCertPool = previousCertificates
+		globalCertPool.Store(previousPool)
+	}
 }
 
 // ResetCertificate clears every custom certificate and publishes a pool built

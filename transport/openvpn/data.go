@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"hash"
 	"sync"
+	"sync/atomic"
 
 	"golang.org/x/crypto/chacha20poly1305"
 )
@@ -72,6 +73,10 @@ type DataChannel struct {
 	keyID  uint8
 	peerID uint32
 	header []byte
+
+	// peerActive is set once a packet from the peer was decrypted with this
+	// channel, which shows that the peer already uses its keys.
+	peerActive atomic.Bool
 
 	mu           sync.Mutex
 	sendPacketID uint32

@@ -33,6 +33,18 @@ import (
 	"golang.org/x/exp/slices"
 )
 
+// xhttpMaxHeaderValues replaces the default limit of 500 header values per
+// request when XHTTP uploads are carried in headers or cookies: a client may
+// split them into chunks of 64 bytes. The total size of the headers stays
+// limited by MaxHeaderBytes.
+const xhttpMaxHeaderValues = 1 << 14
+
+// handshakeTimeout bounds how long a connection may take to finish the
+// decryption handshake and to send its VLESS request. HTTP based transports use
+// the same limit for the time until the first request arrives, and for the body
+// of a request that does not belong to a stream.
+var handshakeTimeout = N.HandshakeTimeout
+
 type Listener struct {
 	closed     atomic.Bool
 	closeOnce  sync.Once
@@ -56,6 +68,24 @@ func (l *closeOnceListener) Close() error {
 		l.err = l.Listener.Close()
 	})
 	return l.err
+}
+
+// limitRequestBody bounds how long a client may take to send the body of a
+// request to next. An HTTP/1 server reads the rest of the body before it answers,
+// so a refused request would otherwise keep its connection for as long as the
+// client stays silent. Do not use it for handlers that receive a stream in the
+// body.
+func limitRequestBody(next http.Handler, timeout time.Duration) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Without a body the server is already watching the connection for a
+		// disconnect, and that read must keep its own deadline. The server removes
+		// the deadline before the next request and when the connection is hijacked.
+		if r.Body != http.NoBody {
+			// This only fails on a connection that is already closed.
+			_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(timeout))
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func New(config LC.VlessServer, lc C.InboundListenConfig, tunnel C.Tunnel, additions ...inbound.Addition) (sl *Listener, err error) {
@@ -104,8 +134,10 @@ func New(config LC.VlessServer, lc C.InboundListenConfig, tunnel C.Tunnel, addit
 	}
 
 	httpServer := http.Server{
-		IdleTimeout: 30 * time.Second,
-		Protocols:   new(http.Protocols),
+		ReadHeaderTimeout: N.ReadHeaderTimeout,
+		IdleTimeout:       30 * time.Second,
+		ConnContext:       N.HandshakeConnContext(handshakeTimeout, nil),
+		Protocols:         new(http.Protocols),
 	}
 	sl.httpServer = &httpServer
 	tlsConfig := &tls.Config{Time: ntp.Now}
@@ -189,17 +221,24 @@ func New(config LC.VlessServer, lc C.InboundListenConfig, tunnel C.Tunnel, addit
 			return nil, err
 		}
 	}
+	// The mux answers every request that gRPC and XHTTP do not take. Without a
+	// WebSocket path it refuses all of them.
+	httpMux := http.NewServeMux()
+	muxHandler := limitRequestBody(httpMux, handshakeTimeout)
 	if config.WsPath != "" {
-		httpMux := http.NewServeMux()
 		httpMux.HandleFunc(config.WsPath, func(w http.ResponseWriter, r *http.Request) {
 			conn, err := mihomoVMess.StreamUpgradedWebsocketConn(w, r)
+			if errors.Is(err, mihomoVMess.ErrNotWebSocketUpgrade) {
+				http.Error(w, http.StatusText(http.StatusBadRequest), http.StatusBadRequest)
+				return
+			}
 			if err != nil {
-				http.Error(w, err.Error(), 500)
+				http.Error(w, err.Error(), http.StatusInternalServerError)
 				return
 			}
 			sl.HandleConn(conn, tunnel, additions...)
 		})
-		httpServer.Handler = httpMux
+		httpServer.Handler = muxHandler
 		httpServer.Protocols.SetHTTP1(true)
 		tlsConfig.NextProtos = append(tlsConfig.NextProtos, "http/1.1")
 	}
@@ -209,7 +248,7 @@ func New(config LC.VlessServer, lc C.InboundListenConfig, tunnel C.Tunnel, addit
 			ConnHandler: func(conn net.Conn) {
 				sl.HandleConn(conn, tunnel, additions...)
 			},
-			HttpHandler: httpServer.Handler,
+			HttpHandler: muxHandler,
 		})
 		httpServer.Protocols.SetHTTP2(true)
 		// SetUnencryptedHTTP2 to ensure we can work in plain http2 and some tls conn is not *tls.Conn (like *reality.Conn)
@@ -278,6 +317,17 @@ func New(config LC.VlessServer, lc C.InboundListenConfig, tunnel C.Tunnel, addit
 		if !slices.Contains(tlsConfig.NextProtos, "h2") {
 			tlsConfig.NextProtos = append([]string{"h2"}, tlsConfig.NextProtos...)
 		}
+		switch config.XHTTPConfig.UplinkDataPlacement {
+		case xhttp.PlacementHeader, xhttp.PlacementCookie:
+			httpServer.MaxHeaderValueCount = xhttpMaxHeaderValues
+		}
+	}
+	if handler := httpServer.Handler; handler != nil {
+		httpServer.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			// The request has arrived, from here on HandleConn sets its own deadline.
+			N.FinishHandshake(r.Context())
+			handler.ServeHTTP(w, r)
+		})
 	}
 	for _, addr := range strings.Split(config.Listen, ",") {
 		addr := addr
@@ -388,6 +438,10 @@ func (l *Listener) AddrList() (addrList []net.Addr) {
 func (l *Listener) HandleConn(conn net.Conn, tunnel C.Tunnel, additions ...inbound.Addition) {
 	rawConn := conn
 	defer rawConn.Close()
+	// The deadline is set on the accepted connection itself, because Vision looks
+	// for the type of the TLS connection. The handler removes it once the service
+	// passes on an authenticated connection.
+	finishHandshake := N.SetHandshakeDeadline(rawConn, handshakeTimeout)
 	pending, err := l.service.trackPendingConnection(rawConn)
 	if err != nil {
 		return
@@ -395,6 +449,7 @@ func (l *Listener) HandleConn(conn net.Conn, tunnel C.Tunnel, additions ...inbou
 	defer l.service.untrackPendingConnection(pending)
 
 	ctx := sing.WithAdditions(context.TODO(), additions...)
+	ctx = sing.WithHandshakeFinish(ctx, finishHandshake)
 	if l.decryption != nil {
 		conn, err = l.decryption.Handshake(conn, nil)
 		if err != nil {

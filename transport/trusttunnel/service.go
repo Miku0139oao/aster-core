@@ -2,6 +2,8 @@ package trusttunnel
 
 import (
 	"context"
+	"crypto/sha256"
+	"crypto/subtle"
 	"errors"
 	"net"
 	"sync"
@@ -50,6 +52,7 @@ type Service struct {
 	quicCongestionControl string
 	quicCwnd              int
 	quicBBRProfile        string
+	handshakeTimeout      time.Duration // how long a TCP connection may stay unauthenticated
 	httpServer            *http.Server
 	h3Server              *http3.Server
 	tcpListener           net.Listener
@@ -66,6 +69,7 @@ func NewService(options ServiceOptions) *Service {
 		quicCongestionControl: options.QUICCongestionControl,
 		quicCwnd:              options.QUICCwnd,
 		quicBBRProfile:        options.QUICBBRProfile,
+		handshakeTimeout:      N.HandshakeTimeout,
 	}
 }
 
@@ -82,13 +86,17 @@ func (s *Service) Start(tcpListener net.Listener, udpConn net.PacketConn, tlsCon
 		// The standard library also needs to mask the tls.Conn type for the conn returned by the Listener.
 		// see: https://github.com/golang/go/issues/79293#issuecomment-4426393534
 		protocols.SetUnencryptedHTTP2(true)
+		// Do not add a ReadTimeout or WriteTimeout: one request carries a whole
+		// tunnelled session.
 		s.httpServer = &http.Server{
-			Handler:     s,
-			IdleTimeout: DefaultSessionTimeout,
+			Handler:           s,
+			ReadHeaderTimeout: N.ReadHeaderTimeout,
+			IdleTimeout:       DefaultSessionTimeout,
 			BaseContext: func(net.Listener) context.Context {
 				return s.ctx
 			},
-			Protocols: protocols,
+			ConnContext: N.HandshakeConnContext(s.handshakeTimeout, nil),
+			Protocols:   protocols,
 		}
 		listener := tcpListener
 		if tlsConfig != nil {
@@ -184,6 +192,9 @@ func (s *Service) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 		s.badRequest(request.Context(), request, E.New("authorization failed"))
 		return
 	}
+	// Only an authenticated request ends the handshake, so a connection that
+	// never presents valid credentials is still closed when the timeout expires.
+	N.FinishHandshake(request.Context())
 	if request.Method != http.MethodConnect {
 		writer.WriteHeader(http.StatusMethodNotAllowed)
 		s.badRequest(request.Context(), request, E.New("unexpected HTTP method ", request.Method))
@@ -283,16 +294,25 @@ func (s *Service) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 	}
 }
 
+// unknownUserHash replaces the hash of the recorded password for names that are
+// not configured.
+var unknownUserHash [sha256.Size]byte
+
+// verify does the same amount of work for an unknown name as for a wrong
+// password, so the response time does not tell the two apart.
 func (s *Service) verify(authorization string) (username string, loaded bool) {
 	username, password, loaded := parseBasicAuth(authorization)
 	if !loaded {
 		return "", false
 	}
 	recordedPassword, loaded := s.users[username]
+	passwordHash := sha256.Sum256([]byte(password))
+	recordedHash := sha256.Sum256([]byte(recordedPassword))
 	if !loaded {
-		return "", false
+		recordedHash = unknownUserHash
 	}
-	if password != recordedPassword {
+	matched := subtle.ConstantTimeCompare(passwordHash[:], recordedHash[:]) == 1
+	if !loaded || !matched {
 		return "", false
 	}
 	return username, true

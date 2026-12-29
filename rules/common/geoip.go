@@ -186,17 +186,19 @@ func (g *GEOIP) GetIPMatcher() (router.IPMatcher, error) {
 }
 
 func (g *GEOIP) getIPMatcher() (router.IPMatcher, error) {
-	return g.getIPMatcherWith(geodata.CurrentSettings())
+	return g.getIPMatcherWith(geodata.CurrentSettings)
 }
 
-func (g *GEOIP) getIPMatcherWith(settings geodata.Settings) (router.IPMatcher, error) {
+// getIPMatcherWith calls settings only when it has to load the list, which keeps
+// reading them off the matching path.
+func (g *GEOIP) getIPMatcherWith(settings func() geodata.Settings) (router.IPMatcher, error) {
 	gen := geodata.GeoIPGeneration()
 	g.matcherMu.Lock()
 	defer g.matcherMu.Unlock()
 	if g.matcherResolved && g.matcherGen == gen {
 		return g.matcher, nil
 	}
-	geoIPMatcher, err := settings.LoadGeoIPMatcher(g.country)
+	geoIPMatcher, err := settings().LoadGeoIPMatcher(g.country)
 	if err != nil {
 		return nil, fmt.Errorf("[GeoIP] %w", err)
 	}
@@ -246,7 +248,7 @@ func NewGEOIPWithSettings(settings geodata.Settings, country string, adapter str
 	}
 
 	if settings.Mode {
-		geoIPMatcher, err := geoip.getIPMatcherWith(settings) // test load
+		geoIPMatcher, err := geoip.getIPMatcherWith(func() geodata.Settings { return settings }) // test load
 		if err != nil {
 			return nil, err
 		}

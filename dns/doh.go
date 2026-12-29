@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Miku0139oao/aster-core/common/httputils"
 	"github.com/Miku0139oao/aster-core/common/pool"
 	"github.com/Miku0139oao/aster-core/component/ca"
 	"github.com/Miku0139oao/aster-core/component/resolver"
@@ -206,16 +207,8 @@ func (doh *dnsOverHTTPS) ResetConnection() {
 
 // closeClient cleans up resources used by client if necessary.
 func (doh *dnsOverHTTPS) closeClient(client *http.Client) (err error) {
-	client.CloseIdleConnections()
-
-	if tr, ok := client.Transport.(*http.Transport); ok { // HTTP/2 may leak due to keep-alive connections.
-		tr.CloseHttp2Connections()
-	}
-
-	if isHTTP3(client) { // HTTP/3 may leak due to keep-alive connections.
-		return client.Transport.(io.Closer).Close()
-	}
-
+	// Idle, HTTP/2 and HTTP/3 connections may all leak due to keep-alive.
+	httputils.CloseTransport(client.Transport)
 	return nil
 }
 

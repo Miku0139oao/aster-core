@@ -268,7 +268,11 @@ func (s *Service[T]) newConnection(ctx context.Context, conn net.Conn, metadata 
 		}
 		return s.handler.NewPacketConnection(ctx, newServerPacketConn(bufio.NewExtendedConn(conn), destination), metadata)
 	case vless.CommandMux:
-		return vmess.HandleMuxConnection(ctx, conn, metadata, s.handler)
+		// Pass the connection on under the address reserved for mux instead of
+		// serving it here. The handler then learns that authentication is over
+		// before the client opens its first stream.
+		metadata.Destination = vmess.MuxDestination
+		return s.handler.NewConnection(ctx, conn, metadata)
 	default:
 		return E.New("unknown command: ", command)
 	}
@@ -362,6 +366,26 @@ func readPacketLength(r io.Reader) (uint16, error) {
 	return binary.BigEndian.Uint16(header[:]), nil
 }
 
+// readPayload reads a payload of packetLen bytes into buffer. Like a UDP socket,
+// it truncates a packet that does not fit and drops the rest, so that the next
+// read starts at a packet boundary.
+func (c *serverPacketConn) readPayload(buffer *buf.Buffer, packetLen int) error {
+	size := min(packetLen, buffer.FreeLen())
+	if _, err := buffer.ReadFullFrom(c.ExtendedConn, size); err != nil {
+		return err
+	}
+	return discardPayload(c.ExtendedConn, packetLen-size)
+}
+
+// discardPayload drops the n bytes of a packet that did not fit.
+func discardPayload(r io.Reader, n int) error {
+	if n <= 0 {
+		return nil
+	}
+	_, err := io.CopyN(io.Discard, r, int64(n))
+	return err
+}
+
 func (c *serverPacketConn) InitializeReadWaiter(options N.ReadWaitOptions) (needCopy bool) {
 	c.readWaitOptions = options
 	return false
@@ -374,7 +398,7 @@ func (c *serverPacketConn) WaitReadPacket() (buffer *buf.Buffer, destination M.S
 	}
 
 	buffer = c.readWaitOptions.NewPacketBuffer()
-	_, err = buffer.ReadFullFrom(c.ExtendedConn, int(packetLen))
+	err = c.readPayload(buffer, int(packetLen))
 	if err != nil {
 		buffer.Release()
 		return
@@ -390,11 +414,12 @@ func (c *serverPacketConn) ReadFrom(p []byte) (n int, addr net.Addr, err error) 
 	if err != nil {
 		return
 	}
-	if len(p) < int(packetLen) {
-		err = io.ErrShortBuffer
+	size := min(int(packetLen), len(p))
+	n, err = io.ReadFull(c.ExtendedConn, p[:size])
+	if err != nil {
 		return
 	}
-	n, err = io.ReadFull(c.ExtendedConn, p[:packetLen])
+	err = discardPayload(c.ExtendedConn, int(packetLen)-size)
 	if err != nil {
 		return
 	}
@@ -409,10 +434,13 @@ func (c *serverPacketConn) ReadFrom(p []byte) (n int, addr net.Addr, err error) 
 // records, two AEAD seals and two syscalls per datagram. WritePacket above
 // already builds one buffer; do the same here.
 func (c *serverPacketConn) WriteTo(p []byte, addr net.Addr) (n int, err error) {
+	// Reserve headroom for the length prefix and for the headers of everything
+	// below: the first response carries the VLESS response header, and framing
+	// transports such as WebSocket prepend theirs to every write.
 	headroom := N.CalculateFrontHeadroom(c)
-	buffer := buf.NewSize(len(p) + headroom)
+	buffer := buf.NewSize(headroom + len(p))
 	defer buffer.Release()
-	buffer.Resize(headroom, 0) // reserve headroom for the length prefix and upstream headers
+	buffer.Resize(headroom, 0)
 	if _, err = buffer.Write(p); err != nil {
 		return
 	}
@@ -429,7 +457,7 @@ func (c *serverPacketConn) ReadPacket(buffer *buf.Buffer) (destination M.Socksad
 		return
 	}
 
-	_, err = buffer.ReadFullFrom(c.ExtendedConn, int(packetLen))
+	err = c.readPayload(buffer, int(packetLen))
 	if err != nil {
 		return
 	}

@@ -2,6 +2,7 @@ package tunnel
 
 import (
 	"context"
+	"math/rand"
 	"net"
 	"net/netip"
 	"sync/atomic"
@@ -204,6 +205,223 @@ func TestClassifyKernelDirectUsesSpecialRules(t *testing.T) {
 	metadata := C.Metadata{SpecialRules: "named-direct"}
 	if !Tunnel.ClassifyKernelDirect(metadata, "example.cn", netip.MustParseAddr("203.0.113.14")) {
 		t.Fatal("named TUN special rules were not used")
+	}
+}
+
+// referenceClassifyKernelDirect is the previous classifier, which looked at
+// every rule in order.
+func referenceClassifyKernelDirect(state *routingSnapshot, baseMetadata C.Metadata, host string, addr netip.Addr) bool {
+	if baseMetadata.SpecialProxy != "" {
+		return kernelDirectAdapterIsDirect(state, baseMetadata.SpecialProxy)
+	}
+	switch state.mode {
+	case Direct:
+		return true
+	case Global:
+		return false
+	}
+
+	metadata := &baseMetadata
+	metadata.Host = host
+	metadata.DstIP = addr.Unmap()
+	metadata.NetWork = C.TCP
+	metadata.Type = C.TUN
+	unsafeProxyRuleBefore := false
+	for _, wrappedRule := range referenceGetRules(metadata, state) {
+		if wrapper, ok := wrappedRule.(C.RuleWrapper); ok && wrapper.IsDisabled() {
+			continue
+		}
+		rule := unwrapKernelDirectRule(wrappedRule)
+		if !kernelDirectRuleSafe(rule) {
+			if !kernelDirectAdapterIsDirect(state, rule.Adapter()) {
+				unsafeProxyRuleBefore = true
+			}
+			continue
+		}
+
+		matched, adapterName := rule.Match(metadata, C.RuleMatchHelper{})
+		if !matched {
+			continue
+		}
+		adapter, found := state.proxies[adapterName]
+		if !found {
+			continue
+		}
+		switch adapter.Type() {
+		case C.Pass, C.PassRule:
+			continue
+		case C.Direct:
+			return !unsafeProxyRuleBefore
+		default:
+			return false
+		}
+	}
+	return !unsafeProxyRuleBefore
+}
+
+func TestKernelDirectClassifyMatchesReference(t *testing.T) {
+	const (
+		baseSeed = int64(20261229)
+		groups   = 1000
+		queries  = 20
+	)
+	t.Cleanup(func() {
+		configMux.Lock()
+		publishRoutingState()
+		configMux.Unlock()
+	})
+
+	// The random groups are only worth something when they reach these cases.
+	var direct, proxied, jumps, unsafeBeforeRun int
+	for group := 0; group < groups; group++ {
+		seed := baseSeed + int64(group)
+		rng := rand.New(rand.NewSource(seed))
+		scan := newRuleScanCase(t, rng, true)
+		state := scan.current
+		switch rng.Intn(20) {
+		case 0:
+			state.mode = Direct
+		case 1:
+			state.mode = Global
+		}
+		routingState.Store(state)
+		if len(state.ruleIndex) != 0 {
+			for _, rule := range state.rules[:state.ruleIndex[0].start] {
+				if !kernelDirectRuleSafe(unwrapKernelDirectRule(rule)) {
+					unsafeBeforeRun++
+					break
+				}
+			}
+		}
+
+		for query := 0; query < queries; query++ {
+			if rng.Intn(4) == 0 {
+				scan.toggleRandomRules(rng)
+			}
+			metadata := randomScanMetadata(rng, scan.domains)
+			if rng.Intn(20) == 0 {
+				metadata.SpecialProxy = randomRuleTarget(rng)
+			}
+			host, addr := randomScanHost(rng, scan.domains), randomScanAddr(rng)
+
+			got := Tunnel.ClassifyKernelDirect(metadata, host, addr)
+			want := referenceClassifyKernelDirect(state, metadata, host, addr)
+			if got != want {
+				t.Fatalf("seed %d query %d: host %q (sniffed %q) address %s classified as direct=%t, want %t",
+					seed, query, host, metadata.SniffHost, addr, got, want)
+			}
+			if got {
+				direct++
+			} else {
+				proxied++
+			}
+			for i := range state.ruleIndex {
+				if run := &state.ruleIndex[i]; run.next(host) != run.start {
+					jumps++
+				}
+			}
+		}
+
+		// Classifying an address is not a connection.
+		evaluated, _ := state.ruleStats.Snapshot()
+		if evaluated[0] != 0 {
+			t.Fatalf("seed %d: classification recorded %d scans", seed, evaluated[0])
+		}
+		for i, rule := range state.rules {
+			if hits := rule.(C.RuleWrapper).HitCount(); hits != 0 {
+				t.Fatalf("seed %d: classification counted %d hits on rule %d", seed, hits, i)
+			}
+		}
+	}
+	if direct == 0 || proxied == 0 || jumps == 0 || unsafeBeforeRun == 0 {
+		t.Errorf("%d direct, %d not direct, %d jumps, %d unsafe rules before a run", direct, proxied, jumps, unsafeBeforeRun)
+	}
+}
+
+// publishKernelDirectMissState publishes a routing state with count domain rules
+// that do not match www.example.com, followed by MATCH,DIRECT. It builds the
+// index directly, so low memory builds measure it as well. The previous routing
+// state returns when tb ends.
+func publishKernelDirectMissState(tb testing.TB, count int) *routingSnapshot {
+	tb.Helper()
+	testRules := wrapTestRules(append(newMissRules(count), RC.NewMatch("DIRECT")))
+	state := &routingSnapshot{
+		proxies:   newRuleScanProxies(),
+		rules:     testRules,
+		ruleStats: RW.BindStats(testRules),
+		ruleIndex: buildDomainIndex(testRules),
+		mode:      Rule,
+	}
+	if indexed := len(state.ruleIndex) != 0; indexed != (count >= minDomainRunLength) {
+		tb.Fatalf("%d domain rules: indexed = %t", count, indexed)
+	}
+	tb.Cleanup(func() {
+		configMux.Lock()
+		publishRoutingState()
+		configMux.Unlock()
+	})
+	routingState.Store(state)
+	return state
+}
+
+func TestKernelDirectClassifyDoesNotAddAllocations(t *testing.T) {
+	const host = "www.example.com"
+	addr := netip.MustParseAddr("203.0.113.10")
+	for _, count := range []int{minDomainRunLength - 1, 1000} {
+		state := publishKernelDirectMissState(t, count)
+		oldDirect, newDirect := true, true
+		oldAllocs := testing.AllocsPerRun(200, func() {
+			oldDirect = referenceClassifyKernelDirect(state, C.Metadata{}, host, addr) && oldDirect
+		})
+		newAllocs := testing.AllocsPerRun(200, func() {
+			newDirect = Tunnel.ClassifyKernelDirect(C.Metadata{}, host, addr) && newDirect
+		})
+		if !oldDirect || !newDirect {
+			t.Fatalf("%d domain rules: classified as direct=%t, reference %t, want both true", count, newDirect, oldDirect)
+		}
+		if newAllocs > oldAllocs {
+			t.Errorf("%d domain rules: %.0f allocations per classification, the reference needs %.0f", count, newAllocs, oldAllocs)
+		}
+	}
+}
+
+// BenchmarkKernelDirectClassify classifies an address whose host matches none of
+// the domain rules, in lists below and above the length that gets an index: the
+// previous classifier that looks at every rule (old) and the current one (new).
+func BenchmarkKernelDirectClassify(b *testing.B) {
+	const host = "www.example.com"
+	addr := netip.MustParseAddr("203.0.113.10")
+	for _, variant := range []struct {
+		name     string
+		classify func(state *routingSnapshot) bool
+	}{
+		{"old", func(state *routingSnapshot) bool {
+			return referenceClassifyKernelDirect(state, C.Metadata{}, host, addr)
+		}},
+		{"new", func(*routingSnapshot) bool {
+			return Tunnel.ClassifyKernelDirect(C.Metadata{}, host, addr)
+		}},
+	} {
+		b.Run(variant.name, func(b *testing.B) {
+			for _, size := range []struct {
+				name  string
+				count int
+			}{
+				{"15", minDomainRunLength - 1},
+				{"1k", 1000},
+				{"10k", 10000},
+			} {
+				state := publishKernelDirectMissState(b, size.count)
+				b.Run(size.name, func(b *testing.B) {
+					b.ReportAllocs()
+					for i := 0; i < b.N; i++ {
+						if !variant.classify(state) {
+							b.Fatal("the address was not classified as direct")
+						}
+					}
+				})
+			}
+		})
 	}
 }
 

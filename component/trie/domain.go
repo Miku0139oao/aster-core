@@ -86,11 +86,14 @@ func splitDomainTo(domain string, dst []string) ([]string, bool) {
 // 3. subdomain.*.example.com
 // 4. .example.com
 // 5. +.example.com
+//
+// A rejected domain leaves the trie unchanged. The error matches
+// ErrInvalidDomain and says why it was rejected.
 func (t *DomainTrie[T]) Insert(domain string, data T) error {
 	var stack [8]string
 	parts, valid := splitDomainTo(domain, stack[:0])
 	if !valid {
-		return ErrInvalidDomain
+		return explainInvalidDomain(domain)
 	}
 
 	if parts[0] == complexWildcard {

@@ -9,6 +9,10 @@ on:
     paths-ignore:
       - "docs/**"
       - "README.md"
+      - "README.zh-TW.md"
+      - "UPSTREAM.md"
+      - "NOTICE.md"
+      - "openwrt/**"
       - ".github/ISSUE_TEMPLATE/**"
     branches:
       - main
@@ -22,377 +26,320 @@ permissions:
 env:
   REGISTRY: docker.io
 jobs:
+  test:
+    uses: ./.github/workflows/test.yml
+
   build:
+    name: build (${{ matrix.group }})
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        jobs:
-          - { goos: linux, goarch: '386', go386: sse2, output: '386', debian: i386, rpm: i386}
-          - { goos: linux, goarch: '386', go386: softfloat, output: '386-softfloat' }
-          - { goos: linux, goarch: amd64, goamd64: v1, output: amd64-compatible}
-          - { goos: linux, goarch: amd64, goamd64: v3, output: amd64, debian: amd64, rpm: x86_64, pacman: x86_64, tarball: tarball}
-          - { goos: linux, goarch: amd64, goamd64: v1, output: amd64-v1, debian: amd64, rpm: x86_64, pacman: x86_64, test: test }
-          - { goos: linux, goarch: amd64, goamd64: v2, output: amd64-v2, debian: amd64, rpm: x86_64, pacman: x86_64}
-          - { goos: linux, goarch: amd64, goamd64: v3, output: amd64-v3, debian: amd64, rpm: x86_64, pacman: x86_64}
-          - { goos: linux, goarch: arm64, output: arm64, debian: arm64, rpm: aarch64, pacman: aarch64}
-          - { goos: linux, goarch: arm, goarm: '5', output: armv5 }
-          - { goos: linux, goarch: arm, goarm: '6', output: armv6, debian: armel, rpm: armv6hl}
-          - { goos: linux, goarch: arm, goarm: '7', output: armv7, debian: armhf, rpm: armv7hl, pacman: armv7hl}
-          - { goos: linux, goarch: mips, gomips: hardfloat, output: mips-hardfloat }
-          - { goos: linux, goarch: mips, gomips: softfloat, output: mips-softfloat }
-          - { goos: linux, goarch: mipsle, gomips: hardfloat, output: mipsle-hardfloat }
-          - { goos: linux, goarch: mipsle, gomips: softfloat, output: mipsle-softfloat }
-          - { goos: linux, goarch: mips64, output: mips64 }
-          - { goos: linux, goarch: mips64le, output: mips64le, debian: mips64el, rpm: mips64el }
-          - { goos: linux, goarch: loong64, output: loong64, debian: loong64, rpm: loong64 }
-          - { goos: linux, goarch: riscv64, output: riscv64, debian: riscv64, rpm: riscv64 }
-          - { goos: linux, goarch: s390x, output: s390x, debian: s390x, rpm: s390x }
-          - { goos: linux, goarch: ppc64le, output: ppc64le, debian: ppc64el, rpm: ppc64le }
-
-          - { goos: darwin, goarch: amd64, goamd64: v1, output: amd64-compatible }
-          - { goos: darwin, goarch: amd64, goamd64: v3, output: amd64 }
-          - { goos: darwin, goarch: amd64, goamd64: v1, output: amd64-v1 }
-          - { goos: darwin, goarch: amd64, goamd64: v2, output: amd64-v2 }
-          - { goos: darwin, goarch: amd64, goamd64: v3, output: amd64-v3 }
-          - { goos: darwin, goarch: arm64, output: arm64 }
-
-          - { goos: windows, goarch: '386', output: '386' }
-          - { goos: windows, goarch: amd64, goamd64: v1, output: amd64-compatible }
-          - { goos: windows, goarch: amd64, goamd64: v3, output: amd64 }
-          - { goos: windows, goarch: amd64, goamd64: v1, output: amd64-v1 }
-          - { goos: windows, goarch: amd64, goamd64: v2, output: amd64-v2 }
-          - { goos: windows, goarch: amd64, goamd64: v3, output: amd64-v3 }
-          - { goos: windows, goarch: arm64, output: arm64 }
-
-          - { goos: freebsd, goarch: '386', output: '386' }
-          - { goos: freebsd, goarch: amd64, goamd64: v1, output: amd64-compatible }
-          - { goos: freebsd, goarch: amd64, goamd64: v3, output: amd64 }
-          - { goos: freebsd, goarch: amd64, goamd64: v1, output: amd64-v1 }
-          - { goos: freebsd, goarch: amd64, goamd64: v2, output: amd64-v2 }
-          - { goos: freebsd, goarch: amd64, goamd64: v3, output: amd64-v3 }
-          - { goos: freebsd, goarch: arm64, output: arm64 }
-
-          - { goos: android, goarch: '386', ndk: i686-linux-android34, output: '386' }
-          - { goos: android, goarch: amd64, ndk: x86_64-linux-android34, output: amd64 }
-          - { goos: android, goarch: arm, ndk: armv7a-linux-androideabi34, output: armv7 }
-          - { goos: android, goarch: arm64, ndk: aarch64-linux-android34, output: arm64-v8 }
-
+        # One row per runner. What each group builds is in
+        # .github/build-targets.txt; targets that differ only in their asset
+        # name share a group so the second one is just a relink.
+        include:
+          - { group: linux-amd64, packages: true, pacman: true }
+          - { group: linux-v1-arm64, packages: true, pacman: true, nikki: true }
+          - { group: linux-386-armv5, packages: true }
+          - { group: linux-armv67-riscv64, packages: true, pacman: true }
+          - { group: linux-mips }
+          - { group: linux-mipsle, packages: true }
+          - { group: linux-misc, packages: true }
+          - { group: darwin-amd64 }
+          - { group: windows-amd64 }
+          - { group: freebsd-amd64 }
+          - { group: others-arm64 }
+          - { group: others-386, bundle: true }
+          - { group: android-arm, ndk: true }
+          - { group: android-x86, ndk: true }
+    env:
+      GOTOOLCHAIN: local
     steps:
-    - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
 
-    - name: Set up Go
-      uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c
-      with:
-        go-version: "1.27.4"
+      - id: go
+        uses: ./.github/actions/setup-go-cached
+        with:
+          scope: build-${{ matrix.group }}
+          # Tagged releases compile everything from source.
+          restore: ${{ github.event_name != 'workflow_dispatch' }}
 
-    - name: Verify Go installation
-      run: go version
-
-    - name: Verify Go env
-      run: go env
-
-    - name: Set variables
-      env:
-        INPUT_VERSION: ${{ github.event.inputs.version }}
-      run: |
-        VERSION="alpha-${GITHUB_REF_NAME,,}-$(git rev-parse --short HEAD)"
-        VERSION="${VERSION//\//-}"
-        PackageVersion="0.0.0.alpha.${GITHUB_RUN_NUMBER}"
-        if [ -n "${INPUT_VERSION}" ]; then
-          VERSION="${INPUT_VERSION}"
-          PackageVersion="${VERSION#v}"
-          if [[ ! "${VERSION}" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
-            echo "Stable release version must use vMAJOR.MINOR.PATCH: ${VERSION}" >&2
+      - name: Set variables
+        env:
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+        run: |
+          VERSION="alpha-${GITHUB_REF_NAME,,}-$(git rev-parse --short HEAD)"
+          VERSION="${VERSION//\//-}"
+          PACKAGE_VERSION="0.0.0.alpha.${GITHUB_RUN_NUMBER}"
+          if [ -n "${INPUT_VERSION}" ]; then
+            if [ "${GITHUB_REF}" != "refs/heads/main" ]; then
+              echo "Releases are only built from main, not ${GITHUB_REF}" >&2
+              exit 1
+            fi
+            VERSION="${INPUT_VERSION}"
+            PACKAGE_VERSION="${VERSION#v}"
+            if [[ ! "${VERSION}" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+              echo "Stable release version must use vMAJOR.MINOR.PATCH: ${VERSION}" >&2
+              exit 1
+            fi
+          fi
+          if [[ ! "${VERSION}" =~ ^[0-9A-Za-z][0-9A-Za-z._-]*$ ]]; then
+            echo "Invalid release version: ${VERSION}" >&2
             exit 1
           fi
-        fi
-        if [[ ! "${VERSION}" =~ ^[0-9A-Za-z][0-9A-Za-z._-]*$ ]]; then
-          echo "Invalid release version: ${VERSION}" >&2
-          exit 1
-        fi
-        {
-          echo "VERSION=${VERSION}"
-          echo "PackageVersion=${PackageVersion}"
-          echo "BUILDTIME=$(git show -s --format=%cI HEAD)"
-          echo "CGO_ENABLED=0"
-          echo "BUILDTAG=-extldflags --static"
-          echo "GOTOOLCHAIN=local"
-        } >> "$GITHUB_ENV"
+          {
+            echo "VERSION=${VERSION}"
+            echo "PACKAGE_VERSION=${PACKAGE_VERSION}"
+            echo "BUILDTIME=$(git show -s --format=%cI HEAD)"
+          } >> "$GITHUB_ENV"
 
-    - name: Setup NDK
-      if: ${{ matrix.jobs.goos == 'android' }}
-      uses: nttld/setup-ndk@2817442ee7c3346c1eb7d2ec60263c93206ba14f # v1
-      id: setup-ndk
-      with:
-        ndk-version: r29-beta1
+      - name: Install Android NDK
+        if: ${{ matrix.ndk }}
+        env:
+          NDK_VERSION: r29-beta1
+          NDK_SHA256: 0bbaf4d0632152dcdcf3d0a5d385c760949898c88488375b18971dd669094388
+        run: |
+          set -euo pipefail
+          archive="${RUNNER_TEMP}/ndk.zip"
+          curl -fsSL --retry 5 --retry-all-errors -o "$archive" \
+            "https://dl.google.com/android/repository/android-ndk-${NDK_VERSION}-linux.zip"
+          echo "${NDK_SHA256}  $archive" | sha256sum -c -
+          prebuilt="android-ndk-${NDK_VERSION}/toolchains/llvm/prebuilt/linux-x86_64"
+          unzip -q "$archive" "$prebuilt/*" -d "${RUNNER_TEMP}/ndk"
+          rm "$archive"
+          echo "ANDROID_NDK_BIN=${RUNNER_TEMP}/ndk/$prebuilt/bin" >> "$GITHUB_ENV"
 
-    - name: Set NDK path
-      if: ${{ matrix.jobs.goos == 'android' }}
-      run: |
-        {
-          echo "CC=${{steps.setup-ndk.outputs.ndk-path}}/toolchains/llvm/prebuilt/linux-x86_64/bin/${{matrix.jobs.ndk}}-clang"
-          echo "CGO_ENABLED=1"
-          echo "BUILDTAG="
-        } >> "$GITHUB_ENV"
+      - name: Install fpm
+        if: ${{ matrix.packages }}
+        run: sudo gem install fpm --no-document --version 1.17.0
 
-    - name: Test
-      if: ${{ matrix.jobs.test == 'test' }}
-      run: |
-        export SKIP_CONCURRENT_TEST=1
-        export SKIP_INTEROP_TEST=1
-        go test ./...
-        echo "---test with_gvisor---"
-        go test ./... -tags "with_gvisor" -count=1
+      # Do not apt-get update: Ubuntu mirrors hang for tens of minutes and a
+      # single stuck matrix job skips Upload-Prerelease.
+      - name: Install bsdtar for pacman packages
+        if: ${{ matrix.pacman }}
+        run: |
+          command -v bsdtar >/dev/null 2>&1 ||
+            sudo timeout 90 apt-get install -y libarchive-tools ||
+            echo "::warning::libarchive-tools unavailable; pacman packages will be skipped"
 
-    - name: Update CA
-      run: |
-        # Runners already ship ca-certificates. Do not apt-get: Ubuntu
-        # mirrors regularly hang this step for 30–60 minutes and a single
-        # timed-out matrix job skips Upload-Prerelease.
-        sudo update-ca-certificates || true
-        cp -f /etc/ssl/certs/ca-certificates.crt component/ca/ca-certificates.crt
+      - name: Update CA
+        run: |
+          # Runners already ship ca-certificates. Do not apt-get: Ubuntu
+          # mirrors regularly hang this step for 30–60 minutes and a single
+          # timed-out matrix job skips Upload-Prerelease.
+          sudo update-ca-certificates || true
+          cp -f /etc/ssl/certs/ca-certificates.crt component/ca/ca-certificates.crt
+          sha256sum component/ca/ca-certificates.crt
 
-    - name: Build core
-      env:
-        GOOS: ${{matrix.jobs.goos}}
-        GOARCH: ${{matrix.jobs.goarch}}
-        GOAMD64: ${{matrix.jobs.goamd64}}
-        GO386: ${{matrix.jobs.go386}}
-        GOARM: ${{matrix.jobs.goarm}}
-        GOMIPS: ${{matrix.jobs.gomips}}
-      run: |
-        go env
-        OUTPUT=aster-core
-        if [ "${{matrix.jobs.goos}}" = "windows" ]; then
-          OUTPUT=aster-core.exe
-        fi
-        LDFLAGS="${BUILDTAG} -X 'github.com/Miku0139oao/aster-core/constant.Version=${VERSION}' -X 'github.com/Miku0139oao/aster-core/constant.BuildTime=${BUILDTIME}' -X 'github.com/Miku0139oao/aster-core/constant.ReleaseAsset=aster-core-${{matrix.jobs.goos}}-${{matrix.jobs.output}}' -w -s -buildid="
-        go build -o "${OUTPUT}" -v -tags "with_gvisor" -trimpath -ldflags "${LDFLAGS}"
-        if [ "${{matrix.jobs.goos}}" = "windows" ]; then
-          cp aster-core.exe "aster-core-${{matrix.jobs.goos}}-${{matrix.jobs.output}}.exe"
-          zip -r "aster-core-${{matrix.jobs.goos}}-${{matrix.jobs.output}}-${VERSION}.zip" "aster-core-${{matrix.jobs.goos}}-${{matrix.jobs.output}}.exe"
-        else
-          cp aster-core "aster-core-${{matrix.jobs.goos}}-${{matrix.jobs.output}}"
-          gzip -c "aster-core-${{matrix.jobs.goos}}-${{matrix.jobs.output}}" > "aster-core-${{matrix.jobs.goos}}-${{matrix.jobs.output}}-${VERSION}.gz"
-          rm "aster-core-${{matrix.jobs.goos}}-${{matrix.jobs.output}}"
-        fi
+      - name: Build
+        run: bash .github/scripts/build-group.sh "${{ matrix.group }}"
 
-    - name: Verify Nikki compatibility
-      if: ${{ matrix.jobs.goos == 'linux' && matrix.jobs.output == 'amd64-v1' }}
-      run: |
-        test "$(./aster-core -v | awk '/^Mihomo Meta / { print $3; exit }')" = "${VERSION}"
-        ./aster-core -d "$PWD/.github/release" -t
+      - name: Verify Nikki compatibility
+        if: ${{ matrix.nikki }}
+        run: |
+          # The updater looks for the name stored in the gzip header.
+          gzip -lN "dist/aster-core-linux-amd64-v1-${VERSION}.gz" | grep -q 'aster-core-linux-amd64-v1$'
+          gzip -dc "dist/aster-core-linux-amd64-v1-${VERSION}.gz" > nikki-check
+          chmod 0755 nikki-check
+          test "$(./nikki-check -v | awk '/^Mihomo Meta / { print $3; exit }')" = "${VERSION}"
+          ./nikki-check -d "$PWD/.github/release" -t
 
-    - name: Package DEB
-      if: matrix.jobs.debian != ''
-      run: |
-        set -xeuo pipefail
-        sudo gem install fpm --no-document --version 1.17.0
-        cp .github/release/.fpm_systemd .fpm
-        chmod 0644 .github/release/config.yaml .github/release/aster-core.service .github/release/aster-core@.service LICENSE
-        ln -sfn aster-core mihomo
+      # systemd-analyze checks that ExecStart exists, so the binary has to be
+      # installed first, and a template needs an instance name. Without
+      # --recursive-errors=no it exits with 0 even when it prints warnings.
+      - name: Verify systemd units and packaged config mode
+        if: ${{ matrix.nikki }}
+        run: |
+          set -euo pipefail
+          sudo install -m 0755 nikki-check /usr/bin/aster-core
+          cp ".github/release/aster-core@.service" "${RUNNER_TEMP}/aster-core@test.service"
+          systemd-analyze verify --recursive-errors=no \
+            "$PWD/.github/release/aster-core.service" \
+            "${RUNNER_TEMP}/aster-core@test.service"
+          # Users keep secrets in this file.
+          dpkg-deb -c "dist/aster-core-linux-amd64-v1-${VERSION}.deb" |
+            grep -E '^-rw------- .* \./etc/mihomo/config\.yaml$'
 
-        fpm -t deb \
-          -v "${PackageVersion}" \
-          -p "aster-core-${{matrix.jobs.goos}}-${{matrix.jobs.output}}-${VERSION}.deb" \
-          --architecture ${{ matrix.jobs.debian }} \
-          aster-core=/usr/bin/aster-core \
-          mihomo=/usr/bin/mihomo
+      # Runs after the build: a vendor directory would switch go build to
+      # vendor mode. The GOROOT copy must stay outside the repository: go mod
+      # vendor scans every directory of the main module and fails on the
+      # relative imports in GOROOT/test.
+      - name: Pack toolchain, vendor and version
+        if: ${{ matrix.bundle }}
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/toolchain/go"
+          cp -r "$(go env GOROOT)"/. "${RUNNER_TEMP}/toolchain/go/"
+          tar -C "${RUNNER_TEMP}/toolchain" -czf dist/toolchain.tar.gz .
+          go mod vendor
+          tar -czf dist/vendor.tar.gz vendor
+          echo "${VERSION}" > dist/version.txt
 
-    - name: Package RPM
-      if: matrix.jobs.rpm != ''
-      run: |
-        set -xeuo pipefail
-        sudo gem install fpm --no-document --version 1.17.0
-        cp .github/release/.fpm_systemd .fpm
-        chmod 0644 .github/release/config.yaml .github/release/aster-core.service .github/release/aster-core@.service LICENSE
-        ln -sfn aster-core mihomo
+      - name: Archive production artifacts
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: dist-${{ matrix.group }}
+          path: dist/*
+          compression-level: 0 # everything in here is already compressed
+          if-no-files-found: error
+          retention-days: 7
 
-        fpm -t rpm \
-          -v "${PackageVersion}" \
-          -p "aster-core-${{matrix.jobs.goos}}-${{matrix.jobs.output}}-${VERSION}.rpm" \
-          --architecture ${{ matrix.jobs.rpm }} \
-          aster-core=/usr/bin/aster-core \
-          mihomo=/usr/bin/mihomo
+      - name: Report cache size
+        run: du -sh "$(go env GOCACHE)" "$(go env GOMODCACHE)/cache/download"
 
-    - name: Package Pacman
-      if: matrix.jobs.pacman != ''
-      run: |
-        set -xeuo pipefail
-        sudo gem install fpm --no-document --version 1.17.0
-        # Do not apt-get update: Ubuntu mirrors hang for tens of minutes
-        # and a single stuck matrix job skips Upload-Prerelease.
-        if ! command -v bsdtar >/dev/null 2>&1; then
-          if ! sudo timeout 90 apt-get install -y libarchive-tools; then
-            echo "libarchive-tools unavailable; skip pacman package" >&2
-            exit 0
-          fi
-        fi
-        cp .github/release/.fpm_systemd .fpm
-        chmod 0644 .github/release/config.yaml .github/release/aster-core.service .github/release/aster-core@.service LICENSE
-        ln -sfn aster-core mihomo
+      - name: Save build cache
+        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go.outputs.build-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.go.outputs.build-path }}
+          key: ${{ steps.go.outputs.build-key }}
 
-        fpm -t pacman \
-          -v "${PackageVersion}" \
-          -p "aster-core-${{matrix.jobs.goos}}-${{matrix.jobs.output}}-${VERSION}.pkg.tar.zst" \
-          --architecture ${{ matrix.jobs.pacman }} \
-          aster-core=/usr/bin/aster-core \
-          mihomo=/usr/bin/mihomo
-
-    - name: Pack Golang Toolchain
-      if: ${{ matrix.jobs.tarball == 'tarball' }}
-      run: |
-        GOROOT_PATH="$(go env GOROOT)"
-        mkdir -p "$GITHUB_WORKSPACE/toolchain/go"
-        cp -r "$GOROOT_PATH"/. "$GITHUB_WORKSPACE/toolchain/go/"
-        tar -C "$GITHUB_WORKSPACE/toolchain" -czf "$GITHUB_WORKSPACE/toolchain.tar.gz" .
-        rm -rf "$GITHUB_WORKSPACE/toolchain"
-
-    - name: Pack GoMod Vendor
-      if: ${{ matrix.jobs.tarball == 'tarball' }}
-      run: |
-        go mod vendor
-        tar -czf "$GITHUB_WORKSPACE/vendor.tar.gz" vendor
-
-    - name: Save version
-      run: |
-        echo "${VERSION}" > version.txt
-      shell: bash
-
-    - name: Archive production artifacts
-      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
-      with:
-        name: "${{ matrix.jobs.goos }}-${{ matrix.jobs.output }}"
-        path: |
-          aster-core*.gz
-          aster-core*.deb
-          aster-core*.rpm
-          aster-core*.pkg.tar.zst
-          aster-core*.zip
-          toolchain.tar.gz
-          vendor.tar.gz
-          version.txt
+      - name: Save module cache
+        if: ${{ matrix.bundle && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go.outputs.mod-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.go.outputs.mod-path }}
+          key: ${{ steps.go.outputs.mod-key }}
 
   Upload-Prerelease:
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     if: ${{ github.event_name != 'workflow_dispatch' && github.ref_type == 'branch' && !startsWith(github.event_name, 'pull_request') }}
-    needs: [build]
+    needs: [test, build]
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      # "true" when the prerelease already points at a newer commit.
+      skip: ${{ steps.prepare.outputs.skip }}
+    env:
+      TAG: Prerelease-${{ github.ref_name }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
-    # Checkout first. download-artifact writes bin/; a later checkout
-    # with the default clean:true deletes that directory and Upload
-    # then fails with "Pattern 'bin/*' does not match any files".
-    - name: Checkout for release notes
-      uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-      with:
-        fetch-depth: 0
-        fetch-tags: true
+      # Checkout first. download-artifact writes bin/; a later checkout
+      # with the default clean:true deletes that directory and Upload
+      # then fails with "Pattern 'bin/*' does not match any files".
+      - name: Checkout for release notes
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
 
-    - name: Download all workflow run artifacts
-      uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
-      with:
-        path: bin/
-        merge-multiple: true
+      - name: Prepare
+        id: prepare
+        run: bash .github/scripts/publish-prerelease.sh prepare
 
-    - name: Calculate checksums
-      run: |
-        test -n "$(find bin -type f -print -quit)"
-        cd bin/
-        find . -type f -not -name "checksums.*" -not -name "version.txt" -print0 \
-          | sort -z \
-          | xargs -0 -r sha256sum > checksums.txt
-        test -s checksums.txt
-        # --ignore-missing is required for a single-asset download; here
-        # every listed file is present, so this is a self-check of the list.
-        sha256sum --check --ignore-missing checksums.txt
-        cat checksums.txt
-      shell: bash
+      - name: Download all workflow run artifacts
+        if: ${{ steps.prepare.outputs.skip != 'true' }}
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: dist-*
+          path: bin/
+          merge-multiple: true
 
-    - name: Set Env
-      run: |
-        echo "BUILDTIME=$(TZ=Asia/Shanghai date)" >> "$GITHUB_ENV"
-      shell: bash
+      - name: Verify assets and calculate checksums
+        if: ${{ steps.prepare.outputs.skip != 'true' }}
+        run: |
+          set -euo pipefail
+          touch bin/checksums.txt
+          VERSION="$(cat bin/version.txt)" bash .github/scripts/verify-assets.sh bin
+          cd bin/
+          find . -type f -not -name "checksums.*" -not -name "version.txt" -print0 \
+            | sort -z \
+            | xargs -0 -r sha256sum > checksums.txt
+          test -s checksums.txt
+          # --ignore-missing is required for a single-asset download; here
+          # every listed file is present, so this is a self-check of the list.
+          sha256sum --check --ignore-missing checksums.txt
 
-    - name: Generate prerelease notes
-      env:
-        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      run: |
-        set -euo pipefail
-        RANGE_END="${GITHUB_SHA}"
-        git fetch --tags --force origin || true
-        # Aster forked at mihomo v1.19.29 (e26714a1). Never fall back to
-        # the repo root: git describe without tags did that once and
-        # dumped 1800+ upstream commits into Prerelease-main.
-        ASTER_BASELINE="e26714a1"
-        if git rev-parse --verify --quiet "refs/tags/v1.19.29^{commit}" >/dev/null; then
-          RANGE="v1.19.29..${RANGE_END}"
-        elif git cat-file -e "${ASTER_BASELINE}^{commit}" 2>/dev/null; then
-          RANGE="${ASTER_BASELINE}..${RANGE_END}"
-        else
-          echo "Aster baseline tag/commit missing; using last 80 commits" >&2
-          RANGE="${RANGE_END}~80..${RANGE_END}"
-        fi
-        echo "Release notes range: ${RANGE}"
-        # The range starts at the fixed baseline, so the notes grow with
-        # every push to main; genReleaseNote.sh caps each section instead
-        # and points at Full Changelog for the rest. Keep this as a
-        # warning only: a long body must never block the upload.
-        bash ./.github/genReleaseNote.sh -v "${RANGE}"
-        if [ "$(wc -l < release.md)" -gt 250 ]; then
-          echo "::warning::Generated notes are longer than 250 lines for range ${RANGE}"
-        fi
-        {
-          echo "Release created at ${BUILDTIME}"
-          echo "Synchronize ${GITHUB_REF_NAME} at \`${RANGE_END:0:7}\`."
-          echo
-          echo "[Aster Core 文件](https://astercore.fubukishop.app/) · [OpenWrt 與 Nikki](https://astercore.fubukishop.app/deployment/openwrt) · [與 Mihomo 的差異](https://astercore.fubukishop.app/reference/mihomo-differences)"
-          echo
-          echo "Verify a downloaded asset with \`sha256sum --check --ignore-missing checksums.txt\` (the list covers every file in this release)."
-          echo
-          cat release.md
-        } > release.txt
+      - name: Generate prerelease notes
+        if: ${{ steps.prepare.outputs.skip != 'true' }}
+        run: |
+          set -euo pipefail
+          BUILDTIME="$(TZ=Asia/Shanghai date)"
+          RANGE_END="${GITHUB_SHA}"
+          git fetch --tags --force origin || true
+          # Aster forked at mihomo v1.19.29 (e26714a1). Never fall back to
+          # the repo root: git describe without tags did that once and
+          # dumped 1800+ upstream commits into Prerelease-main.
+          ASTER_BASELINE="e26714a1"
+          if git rev-parse --verify --quiet "refs/tags/v1.19.29^{commit}" >/dev/null; then
+            RANGE="v1.19.29..${RANGE_END}"
+          elif git cat-file -e "${ASTER_BASELINE}^{commit}" 2>/dev/null; then
+            RANGE="${ASTER_BASELINE}..${RANGE_END}"
+          else
+            echo "Aster baseline tag/commit missing; using last 80 commits" >&2
+            RANGE="${RANGE_END}~80..${RANGE_END}"
+          fi
+          echo "Release notes range: ${RANGE}"
+          # The range starts at the fixed baseline, so the notes grow with
+          # every push to main; genReleaseNote.sh caps each section instead
+          # and points at Full Changelog for the rest. Keep this as a
+          # warning only: a long body must never block the upload.
+          bash ./.github/genReleaseNote.sh -v "${RANGE}"
+          if [ "$(wc -l < release.md)" -gt 250 ]; then
+            echo "::warning::Generated notes are longer than 250 lines for range ${RANGE}"
+          fi
+          {
+            echo "Release created at ${BUILDTIME}"
+            echo "Synchronize ${GITHUB_REF_NAME} at \`${RANGE_END:0:7}\`."
+            echo
+            echo "[Aster Core 文件](https://astercore.fubukishop.app/) · [OpenWrt 與 Nikki](https://astercore.fubukishop.app/deployment/openwrt) · [與 Mihomo 的差異](https://astercore.fubukishop.app/reference/mihomo-differences)"
+            echo
+            echo "Verify a downloaded asset with \`sha256sum --check --ignore-missing checksums.txt\` (the list covers every file in this release)."
+            echo
+            cat release.md
+          } > release.txt
 
-    # Delete only after the notes are generated: this used to run first,
-    # so any later failure (notes too long, bad range) left the repo with
-    # no prerelease at all until the next green push. Deleting moves the
-    # tag onto this commit, which the upload step relies on.
-    - name: Delete current prerelease
-      env:
-        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      run: |
-        set -euo pipefail
-        TAG="Prerelease-${GITHUB_REF_NAME}"
-        RELEASE_ID="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" --jq ".[] | select(.tag_name == \"${TAG}\") | .id")"
-        if [ -n "${RELEASE_ID}" ]; then
-          gh api --method DELETE "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}"
-        fi
-        TAG_REF="$(gh api "repos/${GITHUB_REPOSITORY}/git/matching-refs/tags/${TAG}" --jq ".[] | select(.ref == \"refs/tags/${TAG}\") | .ref")"
-        if [ -n "${TAG_REF}" ]; then
-          gh api --method DELETE "repos/${GITHUB_REPOSITORY}/git/refs/tags/${TAG}"
-        fi
+      # A Sigstore outage must not hold back the rolling prerelease.
+      - name: Attest build provenance
+        if: ${{ steps.prepare.outputs.skip != 'true' }}
+        continue-on-error: true
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            bin/aster-core-*
+            bin/*.tar.gz
+            bin/checksums.txt
 
-    - name: Upload Prerelease
-      uses: softprops/action-gh-release@c12583777ecdfd3be55c69cf75464299dc01057e # v3
-      if: ${{  success() }}
-      with:
-        tag_name: Prerelease-${{ github.ref_name }}
-        target_commitish: ${{ github.sha }}
-        files: |
-          bin/*
-        prerelease: true
-        generate_release_notes: false
-        body_path: release.txt
-        fail_on_unmatched_files: true
+      # The published prerelease stays untouched while this uploads.
+      - name: Upload draft
+        id: draft
+        if: ${{ steps.prepare.outputs.skip != 'true' }}
+        uses: softprops/action-gh-release@3d0d9888cb7fd7b750713d6e236d1fcb99157228 # v3.0.2
+        with:
+          tag_name: ${{ env.TAG }}-next
+          name: ${{ env.TAG }}
+          target_commitish: ${{ github.sha }}
+          files: |
+            bin/*
+          draft: true
+          prerelease: true
+          generate_release_notes: false
+          body_path: release.txt
+          fail_on_unmatched_files: true
+
+      - name: Swap prerelease
+        if: ${{ steps.prepare.outputs.skip != 'true' }}
+        env:
+          NEW_ID: ${{ steps.draft.outputs.id }}
+        run: bash .github/scripts/publish-prerelease.sh swap "${NEW_ID}"
 
   Upload-Release:
     permissions:
       contents: write
-    if: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.version != '' }}
-    needs: [build]
+      id-token: write
+      attestations: write
+    if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.event.inputs.version != '' }}
+    needs: [test, build]
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -482,11 +429,19 @@ jobs:
             cat release.md
           } > release.md.tmp
           mv release.md.tmp release.md
-  
+
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
         with:
+          pattern: dist-*
           path: bin/
           merge-multiple: true
+
+      - name: Verify the asset list
+        env:
+          VERSION: ${{ github.event.inputs.version }}
+        run: |
+          touch bin/checksums.txt
+          bash .github/scripts/verify-assets.sh bin
 
       - name: Calculate checksums
         working-directory: bin
@@ -497,13 +452,21 @@ jobs:
             | xargs -0 -r sha256sum > checksums.txt
           test -s checksums.txt
           sha256sum --check --ignore-missing checksums.txt
-  
+
       - name: Display structure of downloaded files
         run: ls -R
         working-directory: bin
-  
+
+      - name: Attest build provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            bin/aster-core-*
+            bin/*.tar.gz
+            bin/checksums.txt
+
       - name: Upload Release
-        uses: softprops/action-gh-release@c12583777ecdfd3be55c69cf75464299dc01057e # v3
+        uses: softprops/action-gh-release@3d0d9888cb7fd7b750713d6e236d1fcb99157228 # v3.0.2
         if: ${{ success() }}
         with:
           tag_name: ${{ github.event.inputs.version }}
@@ -524,66 +487,17 @@ jobs:
           diff -u expected-assets.txt uploaded-assets.txt
           gh release edit "${RELEASE_VERSION}" --draft=false --latest
 
+  # One of the two upload jobs is always skipped, hence always(). A push only
+  # publishes an image when Upload-Prerelease found that this commit is not
+  # older than the published one, so re-running an old run cannot roll it back.
   Docker:
-    if: ${{ always() && needs.build.result == 'success' && !startsWith(github.event_name, 'pull_request') && (github.event_name != 'workflow_dispatch' || needs.Upload-Release.result == 'success') }}
+    if: ${{ always() && needs.build.result == 'success' && needs.test.result == 'success' && !startsWith(github.event_name, 'pull_request') && ((github.event_name == 'workflow_dispatch' && needs.Upload-Release.result == 'success') || (github.event_name != 'workflow_dispatch' && needs.Upload-Prerelease.outputs.skip == 'false')) }}
     permissions:
       contents: read
-    needs: [build, Upload-Release]
+    needs: [test, build, Upload-Prerelease, Upload-Release]
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          fetch-depth: 0
-
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
-        with:
-          path: bin/
-          merge-multiple: true
-
-      - name: Display structure of downloaded files
-        run: ls -R
-        working-directory: bin
-
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@96fe6ef7f33517b61c61be40b68a1882f3264fb8 # v4
-        with:
-          image: docker.io/tonistiigi/binfmt@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0
-
-      - name: Setup Docker buildx
-        uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4
-        with:
-          version: v0.35.0
-          driver-opts: image=moby/buildkit@sha256:2f5adac4ecd194d9f8c10b7b5d7bceb5186853db1b26e5abd3a657af0b7e26ec
-      
-      # Extract metadata (tags, labels) for Docker
-      # https://github.com/docker/metadata-action
-      - name: Extract Docker metadata
-        if: ${{ github.event_name != 'workflow_dispatch' }}
-        id: meta_alpha
-        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6
-        with:
-          images: '${{ env.REGISTRY }}/${{ github.repository }}'
-      
-      # Extract metadata (tags, labels) for Docker
-      # https://github.com/docker/metadata-action
-      - name: Extract Docker metadata
-        if: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.version != '' }}
-        id: meta_release
-        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6
-        with:
-          images: '${{ env.REGISTRY }}/${{ github.repository }}'
-          tags: |
-            ${{ github.event.inputs.version }}
-          flavor: |
-            latest=true
-          labels: org.opencontainers.image.version=${{ github.event.inputs.version }}
-      
-      - name: Show files
-        run: |
-          ls .
-          ls bin/
-
       - name: Check Docker Hub credentials
         id: docker_auth
         env:
@@ -596,7 +510,67 @@ jobs:
             echo "available=false" >> "$GITHUB_OUTPUT"
             echo "Docker Hub credentials are not set; skip image push."
           fi
-      
+
+      - name: Checkout repository
+        if: ${{ steps.docker_auth.outputs.available == 'true' }}
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        if: ${{ steps.docker_auth.outputs.available == 'true' }}
+        with:
+          pattern: dist-*
+          path: bin/
+          merge-multiple: true
+
+      - name: Display structure of downloaded files
+        if: ${{ steps.docker_auth.outputs.available == 'true' }}
+        run: ls -R
+        working-directory: bin
+
+      - name: Set up QEMU
+        if: ${{ steps.docker_auth.outputs.available == 'true' }}
+        uses: docker/setup-qemu-action@96fe6ef7f33517b61c61be40b68a1882f3264fb8 # v4
+        with:
+          image: docker.io/tonistiigi/binfmt@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0
+
+      - name: Setup Docker buildx
+        if: ${{ steps.docker_auth.outputs.available == 'true' }}
+        uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4
+        with:
+          version: v0.35.0
+          driver-opts: image=moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
+
+      # Extract metadata (tags, labels) for Docker
+      # https://github.com/docker/metadata-action
+      - name: Extract Docker metadata
+        if: ${{ steps.docker_auth.outputs.available == 'true' && github.event_name != 'workflow_dispatch' }}
+        id: meta_alpha
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6
+        with:
+          images: '${{ env.REGISTRY }}/${{ github.repository }}'
+
+      # Extract metadata (tags, labels) for Docker
+      # https://github.com/docker/metadata-action
+      - name: Extract Docker metadata
+        if: ${{ steps.docker_auth.outputs.available == 'true' && github.event_name == 'workflow_dispatch' && github.event.inputs.version != '' }}
+        id: meta_release
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6
+        with:
+          images: '${{ env.REGISTRY }}/${{ github.repository }}'
+          tags: |
+            ${{ github.event.inputs.version }}
+          flavor: |
+            latest=true
+          labels: org.opencontainers.image.version=${{ github.event.inputs.version }}
+
+      - name: Show files
+        if: ${{ steps.docker_auth.outputs.available == 'true' }}
+        run: |
+          ls .
+          ls bin/
+
       - name: login to docker REGISTRY
         if: ${{ steps.docker_auth.outputs.available == 'true' }}
         uses: docker/login-action@abd2ef45e78c5afb21d64d4ca52ee8550d9572c7 # v4
@@ -621,7 +595,7 @@ jobs:
             linux/arm/v7
           tags: ${{ steps.meta_alpha.outputs.tags }}
           labels: ${{ steps.meta_alpha.outputs.labels }}
-      
+
       - name: Build and push Docker image
         if: ${{ steps.docker_auth.outputs.available == 'true' && github.event_name == 'workflow_dispatch' && github.event.inputs.version != '' }}
         uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7

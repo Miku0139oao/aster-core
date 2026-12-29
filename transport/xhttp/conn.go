@@ -12,9 +12,19 @@ import (
 )
 
 type Conn struct {
-	writer  io.WriteCloser
-	reader  io.ReadCloser
+	writer io.WriteCloser
+	reader io.ReadCloser
+
+	// abort ends the requests that reader depends on. Close calls it before it
+	// closes reader: closing an HTTP/2 response body waits until the stream is
+	// cleaned up or its request is canceled, and a stalled connection holds the
+	// cleanup up until the connection itself fails.
+	abort func()
+
+	// onClose releases what has to outlive reader. Close calls it last, so it may
+	// take locks that must not be held while reader is still closing.
 	onClose func()
+
 	httputils.NetAddr
 
 	closeOnce  sync.Once
@@ -42,7 +52,11 @@ func (c *Conn) Close() error {
 		}
 		c.deadlineMu.Unlock()
 
-		c.closeErr = errors.Join(c.writer.Close(), c.reader.Close())
+		writerErr := c.writer.Close()
+		if c.abort != nil {
+			c.abort()
+		}
+		c.closeErr = errors.Join(writerErr, c.reader.Close())
 		if c.onClose != nil {
 			c.onClose()
 		}

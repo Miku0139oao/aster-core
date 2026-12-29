@@ -40,6 +40,9 @@ type TunnelServerOptions struct {
 	PullReadTimeout time.Duration
 	// SessionTTL is a best-effort TTL to prevent leaked sessions. 0 uses a conservative default.
 	SessionTTL time.Duration
+	// HandshakeTimeout is the time limit the caller applies to the protocol handshake on returned conns. Sessions
+	// that have not finished their handshake are kept a little longer than this, and never less than the default.
+	HandshakeTimeout time.Duration
 	// EarlyHandshake optionally folds the protocol handshake into the initial HTTP/WS round trip.
 	EarlyHandshake *TunnelServerEarlyHandshake
 }
@@ -51,10 +54,14 @@ type TunnelServer struct {
 	// auth is used only by the WebSocket transport.
 	auth *tunnelAuth
 
-	pullReadTimeout   time.Duration
-	sessionTTL        time.Duration
-	uploadReadTimeout time.Duration
-	earlyHandshake    *TunnelServerEarlyHandshake
+	pullReadTimeout time.Duration
+	sessionTTL      time.Duration
+	earlyHandshake  *TunnelServerEarlyHandshake
+
+	// Fixed after construction; tests shrink them.
+	maxSessions       int
+	handshakeTTL      time.Duration
+	uploadBodyTimeout time.Duration
 
 	mu       sync.Mutex
 	sessions map[string]*tunnelSession
@@ -62,17 +69,16 @@ type TunnelServer struct {
 
 const (
 	tunnelHeaderReadTimeout = 15 * time.Second
-	// tunnelUploadReadTimeout bounds how long an upload request may hold its connection while sending
-	// its body, so a stalled peer cannot pin a handler goroutine and buffer indefinitely. It stays
-	// above the client's per-request timeout (splitRequestTimeout) so a slow but live upload is not
-	// answered with a non-retryable 400 mid-transfer.
-	tunnelUploadReadTimeout = 75 * time.Second
 	minReapInterval         = 50 * time.Millisecond
 )
 
 type tunnelSession struct {
-	conn           *halfPipeConn
-	lastActive     time.Time   // guarded by TunnelServer.mu
+	conn       *halfPipeConn
+	created    time.Time
+	lastActive time.Time // guarded by TunnelServer.mu
+	// established means the handshake has finished: tunnel data went out to the client, or the handshake was part
+	// of the authorize request. Guarded by TunnelServer.mu.
+	established    bool
 	uplinkClosed   bool        // guarded by TunnelServer.mu
 	downlinkClosed bool        // guarded by TunnelServer.mu
 	reaper         *time.Timer // set under TunnelServer.mu before the session is visible
@@ -145,14 +151,17 @@ func NewTunnelServer(opts TunnelServerOptions) *TunnelServer {
 		auth:                auth,
 		pullReadTimeout:     timeout,
 		sessionTTL:          ttl,
-		uploadReadTimeout:   tunnelUploadReadTimeout,
 		earlyHandshake:      opts.EarlyHandshake,
+		maxSessions:         maxTunnelSessions,
+		handshakeTTL:        handshakeTTLFor(opts.HandshakeTimeout),
+		uploadBodyTimeout:   uploadBodyTimeout,
 		sessions:            make(map[string]*tunnelSession),
 	}
 }
 
 // HandleConn inspects rawConn. If it is an HTTP tunnel request (stream/poll), it is handled here and:
-//   - returns HandleStartTunnel + a net.Conn that carries the raw Sudoku stream (stream or poll session pipe)
+//   - returns HandleStartTunnel + a net.Conn that carries the raw Sudoku stream (stream or poll session pipe); a
+//     session pipe implements HandshakeAborter
 //   - or returns HandleDone if the HTTP request is a poll control request (push/pull) and no Sudoku handshake should run on this TCP conn
 //
 // If it is not an HTTP tunnel request (or server mode is legacy), it returns HandlePassThrough with a conn that replays any pre-read bytes.
@@ -761,9 +770,10 @@ func (s *TunnelServer) sessionAuthorize(req *tunnelRequest, earlyPayload []byte)
 	}
 
 	c1, c2 := newHalfPipe()
-	outConn := net.Conn(c1)
+	abort := func() { s.sessionClose(token) }
+	outConn := net.Conn(&tunnelSessionConn{halfPipeConn: c1, abort: abort})
 	var responsePayload []byte
-	var userHash string
+	established := false
 	if len(earlyPayload) > 0 && s.earlyHandshake != nil && s.earlyHandshake.Prepare != nil {
 		prepared, err := s.earlyHandshake.Prepare(earlyPayload)
 		if err != nil {
@@ -772,7 +782,6 @@ func (s *TunnelServer) sessionAuthorize(req *tunnelRequest, earlyPayload []byte)
 			return s.rejectOrRespond(req, http.StatusNotFound, "not found")
 		}
 		responsePayload = prepared.ResponsePayload
-		userHash = prepared.UserHash
 		if prepared.WrapConn != nil {
 			wrapped, err := prepared.WrapConn(c1)
 			if err != nil {
@@ -781,12 +790,21 @@ func (s *TunnelServer) sessionAuthorize(req *tunnelRequest, earlyPayload []byte)
 				return replyDone(rawConn, http.StatusInternalServerError, "internal error")
 			}
 			if wrapped != nil {
-				outConn = wrapEarlyHandshakeConn(wrapped, userHash)
+				outConn = &earlyHandshakeConn{Conn: wrapped, userHash: prepared.UserHash, abort: abort}
+				established = true
 			}
 		}
 	}
 
-	s.sessionAdd(token, c2)
+	sess, err := s.sessionAdd(token, c2)
+	if err != nil {
+		_ = c1.Close()
+		_ = c2.Close()
+		return replyDone(rawConn, http.StatusServiceUnavailable, "service unavailable")
+	}
+	if established {
+		s.sessionEstablish(token, sess)
+	}
 
 	if err := writeTokenHTTPResponse(rawConn, token, responsePayload); err != nil {
 		s.sessionClose(token)
@@ -805,14 +823,19 @@ func newSessionToken() (string, error) {
 	return base64.RawURLEncoding.EncodeToString(b[:]), nil
 }
 
-// sessionAdd registers a session for conn and arms its idle reaper.
-func (s *TunnelServer) sessionAdd(token string, conn *halfPipeConn) *tunnelSession {
-	sess := &tunnelSession{conn: conn, lastActive: time.Now(), nextUploadSeq: 1}
+// sessionAdd registers a session for conn and arms its reaper. It fails with
+// errTooManySessions once the server is full; conn then stays with the caller.
+func (s *TunnelServer) sessionAdd(token string, conn *halfPipeConn) (*tunnelSession, error) {
+	now := time.Now()
+	sess := &tunnelSession{conn: conn, created: now, lastActive: now, nextUploadSeq: 1}
 	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.sessions) >= s.maxSessions {
+		return nil, errTooManySessions
+	}
 	s.sessions[token] = sess
-	sess.reaper = time.AfterFunc(s.sessionTTL, func() { s.reap(token, sess) })
-	s.mu.Unlock()
-	return sess
+	sess.reaper = time.AfterFunc(min(s.sessionTTL, s.handshakeTTL), func() { s.reap(token, sess) })
+	return sess, nil
 }
 
 // shutdown disarms the reaper, stops the active pull and closes the tunnel pipe.
@@ -843,16 +866,9 @@ func (s *TunnelServer) reap(token string, sess *tunnelSession) {
 }
 
 // reapIfIdle closes sess once it has been idle for the TTL with no active pull,
-// otherwise it returns how long to wait before checking again.
+// or once its handshake is overdue whatever the client is doing. Otherwise it
+// returns how long to wait before checking again.
 func (s *TunnelServer) reapIfIdle(token string, sess *tunnelSession) (next time.Duration, done bool) {
-	s.mu.Lock()
-	if s.sessions[token] != sess {
-		s.mu.Unlock()
-		return 0, true
-	}
-	idle := time.Since(sess.lastActive)
-	s.mu.Unlock()
-
 	// Pull ownership has its own lock. Do not take it while holding s.mu:
 	// pull takeover validates the session while holding pullMu.
 	sess.pullMu.Lock()
@@ -864,18 +880,24 @@ func (s *TunnelServer) reapIfIdle(token string, sess *tunnelSession) (next time.
 		s.mu.Unlock()
 		return 0, true
 	}
-	if idle >= s.sessionTTL && !pulling {
-		delete(s.sessions, token)
+	now := time.Now()
+	// A pull that started after the check above has just touched the session, so
+	// its idle time is short and it is not mistaken for an abandoned one.
+	next = s.sessionTTL
+	if !pulling {
+		next -= now.Sub(sess.lastActive)
+	}
+	if !sess.established {
+		next = min(next, s.handshakeTTL-now.Sub(sess.created))
+	}
+	if next > 0 {
 		s.mu.Unlock()
-		sess.shutdown()
-		return 0, true
+		return next, false
 	}
-	next = s.sessionTTL - idle
-	if pulling && next < s.sessionTTL {
-		next = s.sessionTTL
-	}
+	delete(s.sessions, token)
 	s.mu.Unlock()
-	return next, false
+	sess.shutdown()
+	return 0, true
 }
 
 func (s *TunnelServer) sessionHas(token string) bool {
@@ -899,6 +921,22 @@ func (s *TunnelServer) sessionGet(token string) (*tunnelSession, bool) {
 func (s *TunnelServer) sessionTouch(token string, sess *tunnelSession) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.touchLocked(token, sess)
+}
+
+// sessionEstablish touches sess and records that its handshake has finished, so
+// from now on only the idle TTL applies to it.
+func (s *TunnelServer) sessionEstablish(token string, sess *tunnelSession) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.touchLocked(token, sess) {
+		return false
+	}
+	sess.established = true
+	return true
+}
+
+func (s *TunnelServer) touchLocked(token string, sess *tunnelSession) bool {
 	current, ok := s.sessions[token]
 	if !ok || current != sess {
 		return false
@@ -1002,9 +1040,9 @@ func (s *TunnelServer) writeSessionUpload(token string, sess *tunnelSession, seq
 
 const (
 	maxUploadBytes = 1 << 20 // per request
-	// presizedUploadBytes bounds how much of a declared Content-Length is allocated before any byte arrives; it
-	// matches the largest batch a stream client sends.
-	presizedUploadBytes = 256 << 10
+	// presizedUploadBytes bounds how much of a declared Content-Length is allocated before any byte arrives. Larger
+	// bodies grow the buffer as they come in.
+	presizedUploadBytes = 16 << 10
 )
 
 // readUpload reads up to limit bytes of r into a pooled buffer. length is the declared body size, or -1 when
@@ -1012,17 +1050,20 @@ const (
 func readUpload(r io.Reader, length int64, limit int) ([]byte, error) {
 	size := 4096
 	if length >= 0 {
-		// One spare byte lets the final Read report EOF without growing the buffer.
 		size = presizedUploadBytes
 		if length < int64(size) {
-			size = int(length)
+			// One spare byte lets the final Read report EOF without growing the buffer.
+			size = int(length) + 1
 		}
-		size++
 	}
 	buf := pool.Get(size)[:0]
 	for len(buf) < limit {
 		if len(buf) == cap(buf) {
-			grown := pool.Get(2 * cap(buf))
+			size = 2 * cap(buf)
+			if length == int64(size) {
+				size++ // the same spare byte: full client batches are a power of two
+			}
+			grown := pool.Get(size)
 			grown = grown[:copy(grown, buf)]
 			_ = pool.Put(buf)
 			buf = grown
@@ -1095,17 +1136,17 @@ func (s *TunnelServer) push(rawConn net.Conn, token string, sequence uint64, bod
 		return replyDone(rawConn, http.StatusForbidden, "forbidden")
 	}
 
-	timeout := s.uploadReadTimeout
-	if timeout <= 0 {
-		timeout = tunnelUploadReadTimeout
-	}
 	// Bound the body read: a stalled peer must not pin this goroutine and its upload buffer forever.
-	_ = rawConn.SetReadDeadline(time.Now().Add(timeout))
+	_ = rawConn.SetReadDeadline(time.Now().Add(s.uploadBodyTimeout))
 	payload, err := codec.readUpload(body, length)
 	_ = rawConn.SetReadDeadline(time.Time{})
 	defer func() { _ = pool.Put(payload) }()
 	if errors.Is(err, errUploadTooLarge) {
 		return replyDone(rawConn, http.StatusRequestEntityTooLarge, "too large")
+	}
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		// Nothing was applied, so the client may send the same sequence again.
+		return replyDone(rawConn, http.StatusRequestTimeout, "request timeout")
 	}
 	if err != nil {
 		return replyDone(rawConn, http.StatusBadRequest, "bad request")
@@ -1222,7 +1263,8 @@ func (s *TunnelServer) pull(rawConn net.Conn, token string, codec sessionCodec) 
 			payload = read[:n]
 		}
 		if len(payload) > 0 {
-			if !s.sessionTouch(token, sess) {
+			// The tunnel side only writes once its handshake has produced an answer.
+			if !s.sessionEstablish(token, sess) {
 				_ = pool.Put(read)
 				return HandleDone, nil, nil
 			}

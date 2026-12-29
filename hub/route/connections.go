@@ -111,12 +111,16 @@ type connectionSubscriber struct {
 // /connections WebSocket client, so CPU and allocation cost per tick scales
 // with active connections rather than clients times connections.
 type connectionHub struct {
+	tick    time.Duration // how often run looks for due subscribers
 	mu      sync.Mutex
 	clients map[*connectionSubscriber]struct{}
-	started bool
+	started bool // guarded by mu; true while run is active
 }
 
-var liveConnectionsHub = &connectionHub{clients: make(map[*connectionSubscriber]struct{})}
+var liveConnectionsHub = &connectionHub{
+	tick:    minConnectionInterval,
+	clients: make(map[*connectionSubscriber]struct{}),
+}
 
 func (h *connectionHub) subscribe(interval time.Duration) *connectionSubscriber {
 	sub := &connectionSubscriber{interval: interval, notify: make(chan struct{}, 1)}
@@ -136,12 +140,29 @@ func (h *connectionHub) unsubscribe(sub *connectionSubscriber) {
 	h.mu.Unlock()
 }
 
+// run publishes snapshots until the last subscriber has left. The next call to
+// subscribe starts it again.
 func (h *connectionHub) run() {
-	ticker := time.NewTicker(minConnectionInterval)
+	ticker := time.NewTicker(h.tick)
 	defer ticker.Stop()
 	for now := range ticker.C {
+		if h.stopIfIdle() {
+			return
+		}
 		h.publishDue(now)
 	}
+}
+
+// stopIfIdle clears started when there are no subscribers. Both happen under one
+// lock, so a new subscriber either keeps the current publisher or starts another.
+func (h *connectionHub) stopIfIdle() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if len(h.clients) > 0 {
+		return false
+	}
+	h.started = false
+	return true
 }
 
 // publishDue builds one snapshot if any subscriber is due, then hands the same

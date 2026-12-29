@@ -164,8 +164,22 @@ type ruleProviderSchema struct {
 	PathInBundle string              `provider:"path-in-bundle,omitempty"`
 }
 
-func ParseRuleProvider(name string, mapping map[string]any, parse common.ParseRuleFunc, makeBundleFile func(pathInBundle string) resource.BundleFile) (P.RuleProvider, error) {
-	return parseRuleProvider(name, mapping, parse, "", makeBundleFile)
+type parseOption struct {
+	onUnusedKey structure.UnusedKeyFunc
+}
+
+// ParseOption customizes ParseRuleProvider.
+type ParseOption func(opt *parseOption)
+
+// WithUnusedKeyReporter reports configuration keys the provider ignores.
+func WithUnusedKeyReporter(report structure.UnusedKeyFunc) ParseOption {
+	return func(opt *parseOption) {
+		opt.onUnusedKey = report
+	}
+}
+
+func ParseRuleProvider(name string, mapping map[string]any, parse common.ParseRuleFunc, makeBundleFile func(pathInBundle string) resource.BundleFile, options ...ParseOption) (P.RuleProvider, error) {
+	return parseRuleProvider(name, mapping, parse, "", makeBundleFile, options...)
 }
 
 // ParseRuleProviderWithParseKey is like ParseRuleProvider but includes parseKey
@@ -173,13 +187,17 @@ func ParseRuleProvider(name string, mapping map[string]any, parse common.ParseRu
 // configuration state (for example candidate geodata settings while parsing a
 // config) pass a key describing that state so providers parsed with different
 // state are not reused.
-func ParseRuleProviderWithParseKey(name string, mapping map[string]any, parse common.ParseRuleFunc, parseKey string, makeBundleFile func(pathInBundle string) resource.BundleFile) (P.RuleProvider, error) {
-	return parseRuleProvider(name, mapping, parse, parseKey, makeBundleFile)
+func ParseRuleProviderWithParseKey(name string, mapping map[string]any, parse common.ParseRuleFunc, parseKey string, makeBundleFile func(pathInBundle string) resource.BundleFile, options ...ParseOption) (P.RuleProvider, error) {
+	return parseRuleProvider(name, mapping, parse, parseKey, makeBundleFile, options...)
 }
 
-func parseRuleProvider(name string, mapping map[string]any, parse common.ParseRuleFunc, parseKey string, makeBundleFile func(pathInBundle string) resource.BundleFile) (P.RuleProvider, error) {
+func parseRuleProvider(name string, mapping map[string]any, parse common.ParseRuleFunc, parseKey string, makeBundleFile func(pathInBundle string) resource.BundleFile, options ...ParseOption) (P.RuleProvider, error) {
+	opt := parseOption{}
+	for _, o := range options {
+		o(&opt)
+	}
 	schema := &ruleProviderSchema{}
-	decoder := structure.NewDecoder(structure.Option{TagName: "provider", WeaklyTypedInput: true})
+	decoder := structure.NewDecoder(structure.Option{TagName: "provider", WeaklyTypedInput: true, OnUnusedKey: opt.onUnusedKey})
 	if err := decoder.Decode(mapping, schema); err != nil {
 		return nil, err
 	}

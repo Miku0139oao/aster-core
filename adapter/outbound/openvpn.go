@@ -61,6 +61,7 @@ type OpenVPNOption struct {
 	PeerInfo           map[string]string `proxy:"peer-info,omitempty"`
 	Ping               int               `proxy:"ping,omitempty"`
 	PingRestart        int               `proxy:"ping-restart,omitempty"`
+	TranWindow         *int              `proxy:"tran-window,omitempty"`
 	HandshakeTimeout   int               `proxy:"handshake-timeout,omitempty"`
 	MTU                int               `proxy:"mtu,omitempty"`
 	UDP                bool              `proxy:"udp,omitempty"`
@@ -77,6 +78,10 @@ func NewOpenVPN(option OpenVPNOption) (*OpenVPN, error) {
 	}
 	if option.Port <= 0 || option.Port > 65535 {
 		return nil, errors.New("openvpn port must be between 1 and 65535")
+	}
+	transitionWindow, transitionWindowSet, err := openVPNTransitionWindow(option.TranWindow)
+	if err != nil {
+		return nil, err
 	}
 	option.IPStack.normalize()
 	if err := option.IPStack.validate(); err != nil {
@@ -104,6 +109,9 @@ func NewOpenVPN(option OpenVPNOption) (*OpenVPN, error) {
 		PeerInfo:       option.PeerInfo,
 		PingInterval:   time.Duration(option.Ping) * time.Second,
 		PingRestart:    time.Duration(option.PingRestart) * time.Second,
+
+		TransitionWindow:    transitionWindow,
+		TransitionWindowSet: transitionWindowSet,
 	}
 	if err := cfg.Prepare(); err != nil {
 		return nil, err
@@ -136,6 +144,22 @@ func NewOpenVPN(option OpenVPNOption) (*OpenVPN, error) {
 	outbound.dialer = option.NewDialer(outbound.DialOptions())
 	outbound.runCtx, outbound.runCancel = context.WithCancel(context.Background())
 	return outbound, nil
+}
+
+// openVPNTransitionWindow converts the tran-window option, in seconds. set is
+// false when the option is absent and the OpenVPN default applies; an explicit
+// zero drops the previous key right after a rekey.
+func openVPNTransitionWindow(seconds *int) (window time.Duration, set bool, err error) {
+	const maxSeconds = int64((1<<63 - 1) / time.Second)
+	switch {
+	case seconds == nil:
+		return 0, false, nil
+	case *seconds < 0:
+		return 0, false, errors.New("openvpn tran-window must be non-negative")
+	case int64(*seconds) > maxSeconds:
+		return 0, false, errors.New("openvpn tran-window is too large")
+	}
+	return time.Duration(*seconds) * time.Second, true, nil
 }
 
 func (o *OpenVPN) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.Conn, err error) {
@@ -379,6 +403,11 @@ func (o *OpenVPN) startPacketLoops() {
 	var stopOnce sync.Once
 	stop := func() {
 		stopOnce.Do(func() {
+			// Report the reason here, because any of the loops may be the
+			// first one to notice that the link is closed.
+			if err := client.LastRekeyError(); err != nil {
+				log.Warnln("[OpenVPN](%s) OpenVPN link closed by the control channel: %v", o.name, err)
+			}
 			runCancel()
 			_ = client.Close()
 			_ = tunDevice.Close()
@@ -419,7 +448,10 @@ func (o *OpenVPN) startPacketLoops() {
 			packet, err := client.ReadIPPacket(runCtx)
 			if err != nil {
 				if runCtx.Err() == nil && (errors.Is(err, net.ErrClosed) || errors.Is(err, os.ErrClosed)) {
-					log.Warnln("[OpenVPN](%s) OpenVPN link closed while reading packet: %v", o.name, err)
+					// stop reports a close that has a known reason.
+					if client.LastRekeyError() == nil {
+						log.Warnln("[OpenVPN](%s) OpenVPN link closed while reading packet: %v", o.name, err)
+					}
 				} else if !errors.Is(err, context.Canceled) && !errors.Is(err, net.ErrClosed) && !errors.Is(err, os.ErrClosed) {
 					log.Warnln("[OpenVPN](%s) error reading packet from OpenVPN link: %v", o.name, err)
 				}

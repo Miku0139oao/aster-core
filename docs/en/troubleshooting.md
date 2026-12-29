@@ -21,6 +21,14 @@ ls -l /absolute/config.yaml
 
 `<home>/config.yaml` is read only when `-f` is omitted.
 
+`-t` creates no files. For a mistyped path, it suggests a YAML file with a similar name in the same directory.
+
+## The check passes, but startup fails
+
+`Configuration is valid but could not be applied` in the log means that the configuration itself is correct but applying it failed, for example because of missing TUN privileges or an occupied port. The message includes the cause and what to do.
+
+By default the core exits. Add `-keep-running` to keep it up so that you can inspect and fix the problem through the Controller. A failed `SIGHUP` reload does not end the core; it only logs the error.
+
 ## `path is not subpath of home directory or SAFE_PATHS`
 
 A certificate, provider, or store referenced by the configuration sits outside home.
@@ -44,6 +52,8 @@ Possible causes:
 - The Controller is plaintext TCP bound off loopback.
 - The route/host points at the wrong Controller.
 - Managed listener initialization failed.
+
+The log message `Aster admin API is not available on external-controller` means that `external-controller` is plaintext and not loopback, for example `0.0.0.0:9090`. `/api/admin/*` always returns `404` on that address. Use `external-controller-tls` or `external-controller-unix`, or bind `external-controller` to `127.0.0.1`. `/sub/aster/*` is not affected.
 
 Confirm:
 
@@ -86,7 +96,7 @@ Dashboards should go through a same-origin backend/BFF. Do not let the browser c
 
 ## Mutation returns 409
 
-The revision is stale:
+The revision is stale; `current_revision` in the response is the current value:
 
 1. GET `/api/admin/inbounds` again.
 2. GET the user again.
@@ -111,7 +121,7 @@ Check:
 
 Common causes:
 
-- Parent directory permissions are too open.
+- The parent directory is writable by group or other.
 - The state file is not `0600`.
 - Wrong owner.
 - The file is a symlink.

@@ -59,6 +59,7 @@ anytls://<password>@proxy.example.com:443?security=reality&sni=www.microsoft.com
 | `fp` | Browser fingerprint |
 | `pbk` | REALITY public key |
 | `sid` | short ID |
+| `support-x25519mlkem768` | Optional, `true` or `false`; maps to `reality-opts.support-x25519mlkem768` |
 | `#AnyTLS-REALITY` | Display name; you can change it |
 
 If the userinfo is written as `username:password@host`, Aster uses the part after the colon as the password.

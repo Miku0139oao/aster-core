@@ -31,7 +31,7 @@ type RawConfig struct {
 	Enabled            bool              `yaml:"enabled" json:"enabled"`
 	Store              string            `yaml:"store,omitempty" json:"store,omitempty"`
 	CheckpointInterval string            `yaml:"checkpoint-interval,omitempty" json:"checkpoint-interval,omitempty"`
-	MaxStoreSize       int64             `yaml:"max-store-size,omitempty" json:"max-store-size,omitempty"`
+	MaxStoreSize       ByteSize          `yaml:"max-store-size,omitempty" json:"max-store-size,omitempty"`
 	Portal             RawPortalConfig   `yaml:"portal,omitempty" json:"portal,omitempty"`
 	Reports            RawReportsConfig  `yaml:"reports,omitempty" json:"reports,omitempty"`
 	Global             *RawPolicy        `yaml:"global,omitempty" json:"global,omitempty"`
@@ -57,19 +57,19 @@ type RawPolicy struct {
 	ID          string         `yaml:"id,omitempty" json:"id,omitempty"`
 	Name        string         `yaml:"name,omitempty" json:"name,omitempty"`
 	Enabled     *bool          `yaml:"enabled,omitempty" json:"enabled,omitempty"`
-	UploadBPS   int64          `yaml:"upload-bps,omitempty" json:"upload-bps,omitempty"`
-	DownloadBPS int64          `yaml:"download-bps,omitempty" json:"download-bps,omitempty"`
+	UploadBPS   BitRate        `yaml:"upload-bps,omitempty" json:"upload-bps,omitempty"`
+	DownloadBPS BitRate        `yaml:"download-bps,omitempty" json:"download-bps,omitempty"`
 	Quota       RawQuotaConfig `yaml:"quota,omitempty" json:"quota,omitempty"`
 }
 
 type RawQuotaConfig struct {
-	TotalBytes         int64  `yaml:"total-bytes,omitempty" json:"total-bytes,omitempty"`
-	UploadBytes        int64  `yaml:"upload-bytes,omitempty" json:"upload-bytes,omitempty"`
-	DownloadBytes      int64  `yaml:"download-bytes,omitempty" json:"download-bytes,omitempty"`
-	Window             string `yaml:"window,omitempty" json:"window,omitempty"`
-	OverageUploadBPS   int64  `yaml:"overage-upload-bps,omitempty" json:"overage-upload-bps,omitempty"`
-	OverageDownloadBPS int64  `yaml:"overage-download-bps,omitempty" json:"overage-download-bps,omitempty"`
-	Portal             *bool  `yaml:"portal,omitempty" json:"portal,omitempty"`
+	TotalBytes         ByteSize `yaml:"total-bytes,omitempty" json:"total-bytes,omitempty"`
+	UploadBytes        ByteSize `yaml:"upload-bytes,omitempty" json:"upload-bytes,omitempty"`
+	DownloadBytes      ByteSize `yaml:"download-bytes,omitempty" json:"download-bytes,omitempty"`
+	Window             string   `yaml:"window,omitempty" json:"window,omitempty"`
+	OverageUploadBPS   BitRate  `yaml:"overage-upload-bps,omitempty" json:"overage-upload-bps,omitempty"`
+	OverageDownloadBPS BitRate  `yaml:"overage-download-bps,omitempty" json:"overage-download-bps,omitempty"`
+	Portal             *bool    `yaml:"portal,omitempty" json:"portal,omitempty"`
 }
 
 type RawDevicePolicy struct {
@@ -195,7 +195,7 @@ func ParseConfig(raw *RawConfig, resolvePath func(string) (string, error)) (*Con
 	if err != nil || checkpoint < time.Minute || checkpoint > time.Hour {
 		return nil, fmt.Errorf("traffic-control checkpoint-interval must be between 1m and 1h")
 	}
-	maxStoreSize := raw.MaxStoreSize
+	maxStoreSize := int64(raw.MaxStoreSize)
 	if maxStoreSize == 0 {
 		maxStoreSize = DefaultStoreLimit
 	}
@@ -304,7 +304,7 @@ func ParseConfig(raw *RawConfig, resolvePath func(string) (string, error)) (*Con
 }
 
 func parsePolicy(kind PolicyKind, raw RawPolicy) (Policy, error) {
-	policy := Policy{ID: strings.TrimSpace(raw.ID), Name: strings.TrimSpace(raw.Name), Kind: kind, Enabled: true, UploadBPS: raw.UploadBPS, DownloadBPS: raw.DownloadBPS}
+	policy := Policy{ID: strings.TrimSpace(raw.ID), Name: strings.TrimSpace(raw.Name), Kind: kind, Enabled: true, UploadBPS: int64(raw.UploadBPS), DownloadBPS: int64(raw.DownloadBPS)}
 	if raw.Enabled != nil {
 		policy.Enabled = *raw.Enabled
 	}
@@ -320,7 +320,10 @@ func parsePolicy(kind PolicyKind, raw RawPolicy) (Policy, error) {
 }
 
 func parseQuota(raw RawQuotaConfig) (QuotaConfig, error) {
-	quota := QuotaConfig{TotalBytes: raw.TotalBytes, UploadBytes: raw.UploadBytes, DownloadBytes: raw.DownloadBytes, OverageUploadBPS: raw.OverageUploadBPS, OverageDownloadBPS: raw.OverageDownloadBPS, Portal: true}
+	quota := QuotaConfig{
+		TotalBytes: int64(raw.TotalBytes), UploadBytes: int64(raw.UploadBytes), DownloadBytes: int64(raw.DownloadBytes),
+		OverageUploadBPS: int64(raw.OverageUploadBPS), OverageDownloadBPS: int64(raw.OverageDownloadBPS), Portal: true,
+	}
 	if raw.Portal != nil {
 		quota.Portal = *raw.Portal
 	}
@@ -508,7 +511,7 @@ func (c *Config) Raw() RawConfig {
 		Enabled:            true,
 		Store:              store,
 		CheckpointInterval: formatFlexibleDuration(c.CheckpointInterval),
-		MaxStoreSize:       c.MaxStoreSize,
+		MaxStoreSize:       ByteSize(c.MaxStoreSize),
 		Portal:             RawPortalConfig{Listen: c.Portal.Listen, URL: c.Portal.URL},
 		Reports: RawReportsConfig{
 			HourlyRetention:  formatFlexibleDuration(c.Reports.HourlyRetention),
@@ -525,15 +528,15 @@ func (c *Config) Raw() RawConfig {
 			ID:          policy.ID,
 			Name:        policy.Name,
 			Enabled:     &enabled,
-			UploadBPS:   policy.UploadBPS,
-			DownloadBPS: policy.DownloadBPS,
+			UploadBPS:   BitRate(policy.UploadBPS),
+			DownloadBPS: BitRate(policy.DownloadBPS),
 			Quota: RawQuotaConfig{
-				TotalBytes:         policy.Quota.TotalBytes,
-				UploadBytes:        policy.Quota.UploadBytes,
-				DownloadBytes:      policy.Quota.DownloadBytes,
+				TotalBytes:         ByteSize(policy.Quota.TotalBytes),
+				UploadBytes:        ByteSize(policy.Quota.UploadBytes),
+				DownloadBytes:      ByteSize(policy.Quota.DownloadBytes),
 				Window:             formatFlexibleDuration(policy.Quota.Window),
-				OverageUploadBPS:   policy.Quota.OverageUploadBPS,
-				OverageDownloadBPS: policy.Quota.OverageDownloadBPS,
+				OverageUploadBPS:   BitRate(policy.Quota.OverageUploadBPS),
+				OverageDownloadBPS: BitRate(policy.Quota.OverageDownloadBPS),
 			},
 		}
 		portal := policy.Quota.Portal

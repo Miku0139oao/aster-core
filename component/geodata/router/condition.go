@@ -120,7 +120,7 @@ func (m *succinctDomainMatcher) Count() int {
 }
 
 func NewSuccinctMatcherGroup(domains []*Domain) (DomainMatcher, error) {
-	t := trie.New[struct{}]()
+	var set trie.DomainSetBuilder
 	m := &succinctDomainMatcher{
 		count: len(domains),
 	}
@@ -145,19 +145,19 @@ func NewSuccinctMatcherGroup(domains []*Domain) (DomainMatcher, error) {
 			}
 
 		case Domain_Domain:
-			err := t.Insert("+."+d.Value, struct{}{})
+			err := set.Insert("+." + d.Value)
 			if err != nil {
 				return nil, err
 			}
 
 		case Domain_Full:
-			err := t.Insert(d.Value, struct{}{})
+			err := set.Insert(d.Value)
 			if err != nil {
 				return nil, err
 			}
 		}
 	}
-	m.set = t.NewDomainSet()
+	m.set = set.Build()
 	return m, nil
 }
 

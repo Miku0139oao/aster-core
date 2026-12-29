@@ -126,6 +126,7 @@ func (s *SingMux) Close() error {
 	return s.ProxyAdapter.Close()
 }
 
+// NewSingMux takes ownership of proxy and closes it when it returns an error.
 func NewSingMux(option SingMuxOption, proxy ProxyAdapter) (ProxyAdapter, error) {
 	// TODO
 	// "TCP Brutal is only supported on Linux-based systems"

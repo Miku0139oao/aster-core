@@ -1,10 +1,11 @@
+# List files one by one: allowing a directory would allow everything in it.
 **
-!Dockerfile
-!docker/
 !docker/file-name.sh
-!bin/
+!docker/fetch-geodata.sh
+!docker/entrypoint.sh
 !bin/version.txt
 !bin/aster-core-linux-386-*.gz
 !bin/aster-core-linux-amd64-v1-*.gz
 !bin/aster-core-linux-arm64-*.gz
 !bin/aster-core-linux-armv7-*.gz
+!bin/aster-core-linux-riscv64-*.gz

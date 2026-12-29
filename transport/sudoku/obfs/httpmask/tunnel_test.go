@@ -32,6 +32,7 @@ import (
 	"github.com/gobwas/ws"
 	"github.com/gobwas/ws/wsutil"
 	mhttp "github.com/metacubex/http"
+	"github.com/metacubex/http/http2"
 	"github.com/metacubex/http/httputil"
 	"github.com/metacubex/tls"
 )
@@ -285,7 +286,10 @@ func TestTunnelServerPullTakeoverSerializesReaders(t *testing.T) {
 	defer sessionConn.Close()
 
 	server := NewTunnelServer(TunnelServerOptions{})
-	sess := server.sessionAdd(token, sessionConn)
+	sess, err := server.sessionAdd(token, sessionConn)
+	if err != nil {
+		t.Fatalf("add session: %v", err)
+	}
 
 	firstClient, firstServer := net.Pipe()
 	defer firstClient.Close()
@@ -416,7 +420,9 @@ func TestTunnelServerReapsIdleSession(t *testing.T) {
 	defer sessionConn.Close()
 
 	server := NewTunnelServer(TunnelServerOptions{SessionTTL: 20 * time.Millisecond})
-	server.sessionAdd(token, sessionConn)
+	if _, err := server.sessionAdd(token, sessionConn); err != nil {
+		t.Fatalf("add session: %v", err)
+	}
 
 	// The tunnel read ends once the reaper closes the session pipe.
 	readDone := make(chan error, 1)
@@ -711,7 +717,9 @@ func TestTunnelServerDownlinkHalfCloseKeepsUplink(t *testing.T) {
 			// scheduling pause after the writer half-closes could expire the deadline
 			// first and replace the EOF trailer with a plain keepalive terminator.
 			server := NewTunnelServer(TunnelServerOptions{PullReadTimeout: time.Second})
-			server.sessionAdd(token, sessionConn)
+			if _, err := server.sessionAdd(token, sessionConn); err != nil {
+				t.Fatalf("add session: %v", err)
+			}
 			t.Cleanup(func() {
 				_ = appConn.Close()
 				server.sessionClose(token)
@@ -813,9 +821,9 @@ func TestIsRetryableHTTPTransportErrorClassifiesHTTP2(t *testing.T) {
 		err  error
 		want bool
 	}{
-		{name: "h2 stream reset", ctx: liveCtx, err: &url.Error{Op: "Post", URL: "https://example.test", Err: mhttp.Http2StreamError{StreamID: 3}}, want: true},
-		{name: "h2 stream reset raw", ctx: liveCtx, err: mhttp.Http2StreamError{StreamID: 1}, want: true},
-		{name: "h2 goaway", ctx: liveCtx, err: &url.Error{Op: "Get", URL: "https://example.test", Err: mhttp.Http2GoAwayError{LastStreamID: 1}}, want: true},
+		{name: "h2 stream reset", ctx: liveCtx, err: &url.Error{Op: "Post", URL: "https://example.test", Err: http2.StreamError{StreamID: 3}}, want: true},
+		{name: "h2 stream reset raw", ctx: liveCtx, err: http2.StreamError{StreamID: 1}, want: true},
+		{name: "h2 goaway", ctx: liveCtx, err: &url.Error{Op: "Get", URL: "https://example.test", Err: http2.GoAwayError{LastStreamID: 1}}, want: true},
 		{name: "per-request deadline", ctx: liveCtx, err: &url.Error{Op: "Post", URL: "https://example.test", Err: context.DeadlineExceeded}, want: true},
 		{name: "transport header timeout", ctx: liveCtx, err: deadlineTimeoutError{}, want: true},
 		{name: "caller deadline elapsed", ctx: expiredCtx, err: &url.Error{Op: "Get", URL: "https://example.test", Err: context.DeadlineExceeded}, want: false},
@@ -830,6 +838,38 @@ func TestIsRetryableHTTPTransportErrorClassifiesHTTP2(t *testing.T) {
 		if got := isRetryableHTTPTransportError(tc.ctx, tc.err); got != tc.want {
 			t.Errorf("%s: isRetryableHTTPTransportError = %v, want %v", tc.name, got, tc.want)
 		}
+	}
+}
+
+// The error types of the HTTP/2 client are internal to the HTTP library, so this
+// checks the error that a real stream reset ends in.
+func TestIsRetryableHTTPTransportErrorRealStreamReset(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	protocols := new(mhttp.Protocols)
+	protocols.SetUnencryptedHTTP2(true)
+	server := &mhttp.Server{
+		Protocols: protocols,
+		Handler:   mhttp.HandlerFunc(func(mhttp.ResponseWriter, *mhttp.Request) { panic(mhttp.ErrAbortHandler) }),
+	}
+	go func() { _ = server.Serve(listener) }()
+	defer server.Close()
+
+	transport := &mhttp.Transport{Protocols: protocols}
+	defer transport.CloseIdleConnections()
+	client := &mhttp.Client{Transport: transport, Timeout: 5 * time.Second}
+	resp, err := client.Get("http://" + listener.Addr().String())
+	if err == nil {
+		_ = resp.Body.Close()
+		t.Fatal("request succeeded, want a stream reset")
+	}
+	if !strings.Contains(err.Error(), "stream error") {
+		t.Fatalf("error = %v, want a stream reset", err)
+	}
+	if !isRetryableHTTPTransportError(context.Background(), err) {
+		t.Fatalf("stream reset %v is not retryable", err)
 	}
 }
 
@@ -914,8 +954,10 @@ func TestTunnelServerUploadReadTimeout(t *testing.T) {
 	defer sessionConn.Close()
 
 	server := NewTunnelServer(TunnelServerOptions{Mode: "auto"})
-	server.uploadReadTimeout = 50 * time.Millisecond
-	server.sessionAdd(token, sessionConn)
+	server.uploadBodyTimeout = 50 * time.Millisecond
+	if _, err := server.sessionAdd(token, sessionConn); err != nil {
+		t.Fatalf("add session: %v", err)
+	}
 
 	clientConn, serverConn := net.Pipe()
 	defer clientConn.Close()
@@ -944,8 +986,9 @@ func TestTunnelServerUploadReadTimeout(t *testing.T) {
 		t.Fatalf("read response: %v", err)
 	}
 	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusBadRequest {
-		t.Fatalf("status = %d, want %d", resp.StatusCode, http.StatusBadRequest)
+	// 408 rather than 400: the client may send the same batch again.
+	if resp.StatusCode != http.StatusRequestTimeout {
+		t.Fatalf("status = %d, want %d", resp.StatusCode, http.StatusRequestTimeout)
 	}
 	select {
 	case err := <-done:
@@ -965,7 +1008,9 @@ func TestPullWriteFailureClosesSession(t *testing.T) {
 	defer sessionConn.Close()
 
 	server := NewTunnelServer(TunnelServerOptions{PullReadTimeout: time.Second})
-	server.sessionAdd(token, sessionConn)
+	if _, err := server.sessionAdd(token, sessionConn); err != nil {
+		t.Fatalf("add session: %v", err)
+	}
 	t.Cleanup(func() { server.sessionClose(token) })
 
 	clientConn, serverConn := net.Pipe()
@@ -1017,7 +1062,9 @@ func TestPullTakeoverAfterUnconfirmedDownlinkClosesSession(t *testing.T) {
 	defer sessionConn.Close()
 
 	server := NewTunnelServer(TunnelServerOptions{PullReadTimeout: 5 * time.Second})
-	server.sessionAdd(token, sessionConn)
+	if _, err := server.sessionAdd(token, sessionConn); err != nil {
+		t.Fatalf("add session: %v", err)
+	}
 	t.Cleanup(func() { server.sessionClose(token) })
 
 	firstClient, firstServer := net.Pipe()

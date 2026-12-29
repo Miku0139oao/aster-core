@@ -32,20 +32,19 @@ Do not paste production passwords, private keys, or the local Controller secret 
 
 ## 1. Download and install Aster Core
 
-Go to [GitHub Releases](https://github.com/Miku0139oao/aster-core/releases) and pick the file that matches your OS and CPU architecture. On older x86-64 CPUs, prefer names that include `amd64-v1` or `amd64-compatible`.
+Pick the file for your OS and CPU architecture on [Downloads](/en/downloads). For now, use [`Prerelease-main`](https://github.com/Miku0139oao/aster-core/releases/tag/Prerelease-main), a prerelease that moves with `main`; no official numbered `v*` release has been published. On older x86-64 CPUs, prefer `amd64-v1`.
 
-Compare the downloaded file’s SHA-256 with the checksum published on the same release:
-
-Linux / macOS:
+Download the asset and [`checksums.txt`](https://github.com/Miku0139oao/aster-core/releases/download/Prerelease-main/checksums.txt) from the same release into one directory, then verify. Linux:
 
 ```sh
-sha256sum ./<downloaded-release-file>
+sha256sum --check --ignore-missing checksums.txt
 ```
 
 If macOS does not have `sha256sum`:
 
 ```sh
 shasum -a 256 ./<downloaded-release-file>
+# Compare with the line for the same file name in checksums.txt
 ```
 
 Windows PowerShell:
@@ -54,20 +53,23 @@ Windows PowerShell:
 Get-FileHash .\<downloaded-release-file> -Algorithm SHA256
 ```
 
-After extracting, you can name the binary `aster-core`; on Windows use `aster-core.exe`. On Unix, add execute permission and check the version:
+For a raw `.gz` asset, the checksum covers the compressed file. After it matches, decompress the file, add execute permission on Unix, and check the version:
 
 ```sh
+gzip --decompress --stdout ./<downloaded-gz-asset> > ./aster-core
 chmod +x ./aster-core
 ./aster-core -v
 ```
 
-PowerShell:
+Extract a Windows `.zip` asset after it is verified. The extracted file name includes the architecture, for example `aster-core-windows-amd64-v1.exe`. Rename it first; the later steps all use `aster-core.exe`:
 
 ```powershell
+Expand-Archive <downloaded-release-file> -DestinationPath .
+Rename-Item .\aster-core-windows-<arch>.exe aster-core.exe
 .\aster-core.exe -v
 ```
 
-If you installed a `.deb`, `.rpm`, Arch package, or OpenWrt package, the binary is usually already at `/usr/bin/aster-core`. Full Linux package steps are in [Linux packages and systemd](/en/deployment/linux).
+A `.deb`, `.rpm`, or Arch package installs the binary as `/usr/bin/aster-core`. The OpenWrt package installs it as `/usr/libexec/aster-core`, and Nikki calls it through the `/usr/bin/mihomo` alternative. Full Linux package steps are in [Linux packages and systemd](/en/deployment/linux).
 
 ### Build from source
 
@@ -98,6 +100,25 @@ New-Item -ItemType Directory -Force .\config
 ```
 
 `-d ./config` makes this directory the Aster home. `cache.db`, provider cache, and other relative paths resolve from it, so after real use do not back up only the YAML.
+
+### If you already have a share link
+
+If the provider gave you share links or a Base64 subscription, you can convert them into a complete configuration instead of filling in the fields by hand. Save the links to `links.txt`, one per line. On Linux or macOS, run:
+
+```sh
+umask 077
+./aster-core convert-links -profile links.txt > ./config/config.yaml
+./aster-core -d ./config -f ./config/config.yaml -t
+```
+
+On Windows, use PowerShell 7 or newer, because older versions save the file in a different encoding:
+
+```powershell
+.\aster-core.exe convert-links -profile links.txt > .\config\config.yaml
+.\aster-core.exe -d .\config -f .\config\config.yaml -t
+```
+
+`links.txt` and `config.yaml` both contain node credentials, so make sure only you can read them. Once the check passes, you can skip to [Start and watch the log](#_6-start-and-watch-the-log). This configuration leaves the Controller and the built-in DNS off, so skip the later steps that use them. See [Convert share links](/en/reference/cli#convert-share-links) for details.
 
 ## 3. Prepare the secret and node values
 

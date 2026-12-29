@@ -7,7 +7,6 @@ import (
 
 type dnsPolicy interface {
 	Match(domain string) []dnsClient
-	ResetConnection()
 }
 
 type domainTriePolicy struct {
@@ -22,18 +21,6 @@ func (p domainTriePolicy) Match(domain string) []dnsClient {
 	return nil
 }
 
-func (p domainTriePolicy) ResetConnection() {
-	if p.DomainTrie == nil {
-		return
-	}
-	p.DomainTrie.Foreach(func(_ string, clients []dnsClient) bool {
-		for _, client := range clients {
-			client.ResetConnection()
-		}
-		return true
-	})
-}
-
 type domainMatcherPolicy struct {
 	matcher    C.DomainMatcher
 	dnsClients []dnsClient
@@ -44,10 +31,4 @@ func (p domainMatcherPolicy) Match(domain string) []dnsClient {
 		return p.dnsClients
 	}
 	return nil
-}
-
-func (p domainMatcherPolicy) ResetConnection() {
-	for _, client := range p.dnsClients {
-		client.ResetConnection()
-	}
 }

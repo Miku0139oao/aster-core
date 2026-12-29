@@ -2,11 +2,13 @@ package age
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"strings"
-	"time"
+
+	"github.com/Miku0139oao/aster-core/common/utils"
 
 	"github.com/metacubex/age"
 	"github.com/metacubex/age/armor"
@@ -14,16 +16,31 @@ import (
 
 const FileHeader = armor.Header
 
+// The parse errors of the age package quote their input, which can be a secret
+// key even where a public key is expected. These replace them.
+var (
+	errInvalidSecretKey = errors.New("invalid age secret key")
+	errInvalidPublicKey = errors.New("invalid age public key")
+)
+
 var globalSecretKeys []string
 
 // parseIdentities parse age-secret-key to age.Identity
 func parseIdentities(secretKey string) ([]age.Identity, error) {
-	return age.ParseIdentities(strings.NewReader(secretKey))
+	identities, err := age.ParseIdentities(strings.NewReader(secretKey))
+	if err != nil {
+		return nil, errInvalidSecretKey
+	}
+	return identities, nil
 }
 
 // parseRecipients parse age-public-key to age.Recipient
 func parseRecipients(publicKey string) ([]age.Recipient, error) {
-	return age.ParseRecipients(strings.NewReader(publicKey))
+	recipients, err := age.ParseRecipients(strings.NewReader(publicKey))
+	if err != nil {
+		return nil, errInvalidPublicKey
+	}
+	return recipients, nil
 }
 
 // convertToRecipient convert age.Identity to age.Recipient
@@ -162,92 +179,17 @@ func GenHybridKeyPair() (secretKey string, publicKey string, err error) {
 	return identity.String(), identity.Recipient().String(), nil
 }
 
+// Main runs the age command on the standard streams. It exits with status 2 when
+// the arguments are wrong and with status 1 on any other error.
 func Main(args []string) {
-	if len(args) < 1 {
-		panic("Using: age keygen/keygen-pq/convert/decrypt/encrypt")
+	err := Run(args, os.Stdin, os.Stdout)
+	if err == nil {
+		return
 	}
-	switch args[0] {
-	case "keygen":
-		secretKey, publicKey, err := GenX25519KeyPair()
-		if err != nil {
-			panic(err)
-		}
-		fmt.Printf("# created: %s\n", time.Now().Format(time.RFC3339))
-		fmt.Printf("# public key: %s\n", publicKey)
-		fmt.Printf("%s\n", secretKey)
-	case "keygen-pq":
-		secretKey, publicKey, err := GenHybridKeyPair()
-		if err != nil {
-			panic(err)
-		}
-		fmt.Printf("# created: %s\n", time.Now().Format(time.RFC3339))
-		fmt.Printf("# public key: %s\n", publicKey)
-		fmt.Printf("%s\n", secretKey)
-	case "convert":
-		if len(args) < 2 {
-			panic("Using: age convert <secret_key>")
-		}
-		publicKeys, err := ToPublicKeys(args[1])
-		if err != nil {
-			panic(err)
-		}
-		if len(publicKeys) == 0 {
-			panic("no public keys found in the input")
-		}
-		for _, publicKey := range publicKeys {
-			fmt.Println(publicKey)
-		}
-	case "decrypt":
-		if len(args) < 4 {
-			panic("Using: age decrypt <secret_key> <source_file> <target_file>")
-		}
-		var data []byte
-		var err error
-		if args[2] == "-" {
-			data, err = io.ReadAll(os.Stdin)
-		} else {
-			data, err = os.ReadFile(args[2])
-		}
-		if err != nil {
-			panic(err)
-		}
-		result, err := DecryptBytes(data, args[1])
-		if err != nil {
-			panic(err)
-		}
-		if args[3] == "-" {
-			_, err = os.Stdout.Write(result)
-		} else {
-			err = os.WriteFile(args[3], result, 0o600)
-		}
-		if err != nil {
-			panic(err)
-		}
-	case "encrypt":
-		if len(args) < 4 {
-			panic("Using: age encrypt <public_key> <source_file> <target_file>")
-		}
-		var data []byte
-		var err error
-		if args[2] == "-" {
-			data, err = io.ReadAll(os.Stdin)
-		} else {
-			data, err = os.ReadFile(args[2])
-		}
-		if err != nil {
-			panic(err)
-		}
-		result, err := EncryptBytes(data, args[1])
-		if err != nil {
-			panic(err)
-		}
-		if args[3] == "-" {
-			_, err = os.Stdout.Write(result)
-		} else {
-			err = os.WriteFile(args[3], result, 0o644)
-		}
-		if err != nil {
-			panic(err)
-		}
+	fmt.Fprintln(os.Stderr, err)
+	var usageErr *utils.UsageError
+	if errors.As(err, &usageErr) {
+		os.Exit(2)
 	}
+	os.Exit(1)
 }

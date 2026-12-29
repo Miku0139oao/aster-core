@@ -2,6 +2,7 @@ package net
 
 import (
 	"bufio"
+	"errors"
 	"io"
 	"net"
 	"sync"
@@ -33,9 +34,37 @@ func putBufioReader(br *bufio.Reader) {
 	bufioReaderPool.Put(br)
 }
 
+// ErrReadLimitExceeded is returned by buffered reads after the budget set by
+// BufferedConn.SetReadLimit has been used up.
+var ErrReadLimitExceeded = errors.New("read limit exceeded")
+
+// limitedReader is the source of the buffered reader owned by a BufferedConn.
+// It forwards reads unchanged until a limit is set.
+type limitedReader struct {
+	io.Reader
+	limited   bool
+	remaining int64
+}
+
+func (r *limitedReader) Read(p []byte) (int, error) {
+	if !r.limited {
+		return r.Reader.Read(p)
+	}
+	if r.remaining <= 0 {
+		return 0, ErrReadLimitExceeded
+	}
+	if int64(len(p)) > r.remaining {
+		p = p[:r.remaining]
+	}
+	n, err := r.Reader.Read(p)
+	r.remaining -= int64(n)
+	return n, err
+}
+
 type BufferedConn struct {
 	r *bufio.Reader
 	ExtendedConn
+	source limitedReader
 	peeked bool
 	owned  bool
 }
@@ -44,7 +73,23 @@ func NewBufferedConn(c net.Conn) *BufferedConn {
 	if bc, ok := c.(*BufferedConn); ok {
 		return bc
 	}
-	return &BufferedConn{r: getBufioReader(c), ExtendedConn: NewExtendedConn(c), owned: true}
+	bc := &BufferedConn{ExtendedConn: NewExtendedConn(c), source: limitedReader{Reader: c}, owned: true}
+	bc.r = getBufioReader(&bc.source)
+	return bc
+}
+
+// SetReadLimit allows at most n more bytes to be read from the underlying
+// connection through the buffered reader. Bytes that are already buffered do
+// not count. It replaces any previous limit and must not run concurrently with
+// a buffered read. Connections wrapping a foreign bufio.Reader are not limited.
+func (c *BufferedConn) SetReadLimit(n int64) {
+	c.source.limited = true
+	c.source.remaining = n
+}
+
+// ClearReadLimit removes the limit set by SetReadLimit.
+func (c *BufferedConn) ClearReadLimit() {
+	c.source.limited = false
 }
 
 func WarpConnWithBioReader(c net.Conn, br *bufio.Reader) net.Conn {

@@ -35,7 +35,7 @@ type MieruOption struct {
 	Transport            string            `inbound:"transport"`
 	Users                map[string]string `inbound:"users"`
 	TrafficPattern       string            `inbound:"traffic-pattern,omitempty"`
-	UserHintIsMandatory  bool              `inbound:"user-hint-is-mandatory,omitempty"`
+	UserHintIsMandatory  bool              `inbound:"user-hint-is-mandatory,omitempty"` // accepted for old configurations, has no effect
 	TCPIdleTimeoutSecond int               `inbound:"tcp-idle-timeout,omitempty"`
 }
 
@@ -52,6 +52,9 @@ func NewMieru(option *MieruOption) (*Mieru, error) {
 	s, err := newMieruServer(config)
 	if err != nil {
 		return nil, fmt.Errorf("failed to store mieru server config: %w", err)
+	}
+	if option.UserHintIsMandatory {
+		log.Warnln("Mieru[%s] user-hint-is-mandatory is ignored: mieru no longer has this option and always requires the user hint", base.Name())
 	}
 	// Server is started lazily when Listen() is called for the first time.
 	return &Mieru{
@@ -180,16 +183,10 @@ func buildMieruServerConfig(option *MieruOption, ports utils.IntRanges[uint16]) 
 	var trafficPattern *mierupb.TrafficPattern
 	trafficPattern, _ = mierutp.Decode(option.TrafficPattern)
 	var advancedSettings *mierupb.ServerAdvancedSettings
-	if option.UserHintIsMandatory {
-		advancedSettings = &mierupb.ServerAdvancedSettings{
-			UserHintIsMandatory: proto.Bool(true),
-		}
-	}
 	if option.TCPIdleTimeoutSecond != 0 {
-		if advancedSettings == nil {
-			advancedSettings = &mierupb.ServerAdvancedSettings{}
+		advancedSettings = &mierupb.ServerAdvancedSettings{
+			TcpIdleTimeout: proto.String(strconv.Itoa(option.TCPIdleTimeoutSecond) + "s"),
 		}
-		advancedSettings.TcpIdleTimeout = proto.String(strconv.Itoa(option.TCPIdleTimeoutSecond) + "s")
 	}
 	lc := option.ListenConfig()
 	return &mieruserver.ServerConfig{

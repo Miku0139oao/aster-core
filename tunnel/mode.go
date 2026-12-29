@@ -1,7 +1,7 @@
 package tunnel
 
 import (
-	"errors"
+	"fmt"
 	"strings"
 )
 
@@ -14,6 +14,10 @@ var ModeMapping = map[string]TunnelMode{
 	Direct.String(): Direct,
 }
 
+// tunnelModeNames lists the keys of ModeMapping in the order error messages show
+// them.
+var tunnelModeNames = []string{Rule.String(), Global.String(), Direct.String()}
+
 const (
 	Global TunnelMode = iota
 	Rule
@@ -24,7 +28,7 @@ const (
 func (m *TunnelMode) UnmarshalText(data []byte) error {
 	mode, exist := ModeMapping[strings.ToLower(string(data))]
 	if !exist {
-		return errors.New("invalid mode")
+		return fmt.Errorf("invalid mode %q, expected %s", data, strings.Join(tunnelModeNames, ", "))
 	}
 	*m = mode
 	return nil

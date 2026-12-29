@@ -41,6 +41,7 @@ type providerForApi struct {
 	VehicleType string    `json:"vehicleType"`
 	UpdatedAt   time.Time `json:"updatedAt"`
 	Payload     []string  `json:"payload,omitempty"`
+	LastError   string    `json:"lastError,omitempty"`
 }
 
 type ruleStrategy interface {
@@ -108,7 +109,9 @@ func (bp *baseProvider) Strategy() any {
 type ruleSetProvider struct {
 	baseProvider
 	*resource.Fetcher[ruleStrategy]
-	format      P.RuleFormat
+	format P.RuleFormat
+	// initialized is set once a fetched rule-set was published, no matter
+	// whether Initial, a manual update, or a background refresh loaded it.
 	initialized atomic.Bool
 }
 
@@ -119,24 +122,17 @@ type RuleSetProvider struct {
 
 func (rp *ruleSetProvider) Initial() error {
 	if rp.Fetcher.Started() {
-		// Reused across config reloads: skip the second full read once an
-		// initial fetch has succeeded. A provider whose initial fetch failed
+		// Reused across config reloads: skip the second full read once any
+		// fetch has succeeded. A provider whose initial fetch failed
 		// normally recovers through its file watcher or pull loop; when no
 		// automatic refresher exists (one-shot HTTP provider), retry Update so
 		// it is not stuck with an empty strategy across reloads.
 		if rp.initialized.Load() || rp.Fetcher.Refreshing() {
 			return nil
 		}
-		_, _, err := rp.Fetcher.Update()
-		if err == nil {
-			rp.initialized.Store(true)
-		}
-		return err
+		return rp.Update()
 	}
 	_, err := rp.Fetcher.Initial()
-	if err == nil {
-		rp.initialized.Store(true)
-	}
 	return err
 }
 
@@ -146,6 +142,7 @@ func (rp *ruleSetProvider) Update() error {
 }
 
 func (rp *ruleSetProvider) MarshalJSON() ([]byte, error) {
+	lastError, _ := rp.Fetcher.LastError()
 	return json.Marshal(
 		providerForApi{
 			Behavior:    rp.behavior.String(),
@@ -155,6 +152,7 @@ func (rp *ruleSetProvider) MarshalJSON() ([]byte, error) {
 			Type:        rp.Type().String(),
 			UpdatedAt:   rp.UpdatedAt(),
 			VehicleType: rp.VehicleType().String(),
+			LastError:   lastError,
 		})
 }
 
@@ -175,6 +173,7 @@ func NewRuleSetProvider(name string, behavior P.RuleBehavior, format P.RuleForma
 
 	onUpdate := func(strategy ruleStrategy) {
 		rp.setStrategy(strategy)
+		rp.initialized.Store(true)
 		tunnel.RuleUpdateCallback().Emit(rp)
 	}
 
@@ -238,6 +237,15 @@ func insertParsedRules(strategy ruleStrategy, rules []string) {
 }
 
 func rulesParseYAML(buf []byte, strategy ruleStrategy) (ruleStrategy, error) {
+	if rules, ok := rulesParseYAMLFast(buf); ok {
+		for rule := range rules {
+			if len(rule) > 0 {
+				strategy.Insert(string(rule))
+			}
+		}
+		strategy.FinishInsert()
+		return strategy, nil
+	}
 	schema := &RulePayload{}
 	if err := yaml.Unmarshal(bytes.TrimSpace(buf), schema); err == nil {
 		// Files with both payload and rules used to be scraped line-by-line

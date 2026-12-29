@@ -2,13 +2,19 @@ package trusttunnel
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
+	N "github.com/Miku0139oao/aster-core/common/net"
+
 	"github.com/metacubex/http"
 	"github.com/metacubex/http/httptrace"
+	M "github.com/metacubex/sing/common/metadata"
+	"github.com/stretchr/testify/require"
 )
 
 // noGotConnRoundTripper blocks until the request context is done and never
@@ -239,4 +245,200 @@ func TestDialSucceedsOnConnect200(t *testing.T) {
 		t.Fatal("Dial returned a nil conn with no error")
 	}
 	_ = conn.Close()
+}
+
+// newPlainTestClient returns a client that speaks HTTP/2 without TLS over the
+// connections returned by dial. The TLS hook is the one to replace because
+// requests use the https scheme.
+func newPlainTestClient(t *testing.T, dial func(ctx context.Context) (net.Conn, error)) *Client {
+	t.Helper()
+	protocols := new(http.Protocols)
+	protocols.SetUnencryptedHTTP2(true)
+	client := newTestClient(&http.Transport{
+		DialTLSContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return dial(ctx)
+		},
+		Protocols: protocols,
+	})
+	t.Cleanup(func() { _ = client.Close() })
+	return client
+}
+
+// gatedConn can hold back writes the way a congested network would.
+type gatedConn struct {
+	net.Conn
+	held chan struct{} // receives a value when a write is held back
+
+	mu   sync.Mutex
+	gate chan struct{} // nil while writes may pass
+}
+
+func newGatedConn(conn net.Conn) *gatedConn {
+	return &gatedConn{Conn: conn, held: make(chan struct{}, 1)}
+}
+
+func (c *gatedConn) hold() (release func()) {
+	gate := make(chan struct{})
+	c.mu.Lock()
+	c.gate = gate
+	c.mu.Unlock()
+	return sync.OnceFunc(func() {
+		c.mu.Lock()
+		c.gate = nil
+		c.mu.Unlock()
+		close(gate)
+	})
+}
+
+func (c *gatedConn) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	gate := c.gate
+	c.mu.Unlock()
+	if gate != nil {
+		select {
+		case c.held <- struct{}{}:
+		default:
+		}
+		<-gate
+	}
+	return c.Conn.Write(p)
+}
+
+func waitForWrite(t *testing.T, written <-chan error) error {
+	t.Helper()
+	select {
+	case err := <-written:
+		return err
+	case <-time.After(testWaitLimit):
+		t.Fatal("Write is still blocked")
+		return nil
+	}
+}
+
+func TestUploadWriteWaitsForTransport(t *testing.T) {
+	_, address := startTestService(t, N.HandshakeTimeout, echoHandler{})
+	gated := newGatedConn(dialTestService(t, address))
+	client := newPlainTestClient(t, func(context.Context) (net.Conn, error) {
+		return gated, nil
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), testWaitLimit)
+	defer cancel()
+	conn, err := client.Dial(ctx, "example.com:443")
+	require.NoError(t, err)
+	defer func() { _ = conn.Close() }()
+
+	release := gated.hold()
+	defer release()
+	written := make(chan error, 1)
+	go func() {
+		_, err := conn.Write([]byte("x"))
+		written <- err
+	}()
+	select {
+	case <-gated.held:
+	case <-time.After(testWaitLimit):
+		t.Fatal("the transport did not send the data")
+	}
+	// The transport has taken the data and is stuck sending it. A Write that
+	// does not wait for the transport returns right away at this point.
+	select {
+	case err := <-written:
+		t.Fatalf("Write returned before the data was sent, error: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	release()
+	require.NoError(t, waitForWrite(t, written))
+	reply := make([]byte, 1)
+	require.NoError(t, conn.SetDeadline(time.Now().Add(testWaitLimit)))
+	_, err = io.ReadFull(conn, reply)
+	require.NoError(t, err)
+	require.Equal(t, "x", string(reply))
+}
+
+func TestUploadWriteReturnsWhenDialFails(t *testing.T) {
+	errDial := errors.New("dial failed")
+	conn := &tcpConn{}
+	written := make(chan error, 1)
+	client := newPlainTestClient(t, func(context.Context) (net.Conn, error) {
+		go func() {
+			_, err := conn.Write([]byte("x"))
+			written <- err
+		}()
+		return nil, errDial
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), testWaitLimit)
+	defer cancel()
+	request := client.newConnectRequest("example.com:443", TCPUserAgent)
+	require.ErrorIs(t, client.roundTrip(ctx, request, &conn.httpConn), errDial)
+	defer func() { _ = conn.Close() }()
+
+	require.Error(t, waitForWrite(t, written), "nothing can have read the data")
+	go func() {
+		_, err := conn.Write([]byte("y"))
+		written <- err
+	}()
+	require.Error(t, waitForWrite(t, written))
+}
+
+func TestUploadWriteReturnsOnUnexpectedStatus(t *testing.T) {
+	_, address := startTestService(t, N.HandshakeTimeout, echoHandler{})
+	conn := &tcpConn{}
+	written := make(chan error, 1)
+	client := newPlainTestClient(t, func(ctx context.Context) (net.Conn, error) {
+		go func() {
+			_, err := conn.Write([]byte("x"))
+			written <- err
+		}()
+		return new(net.Dialer).DialContext(ctx, "tcp", address)
+	})
+	client.auth = buildAuth("user", "wrong")
+	ctx, cancel := context.WithTimeout(context.Background(), testWaitLimit)
+	defer cancel()
+	request := client.newConnectRequest("example.com:443", TCPUserAgent)
+	require.ErrorContains(t, client.roundTrip(ctx, request, &conn.httpConn), "407")
+	defer func() { _ = conn.Close() }()
+
+	// The transport may have sent the data before the response arrived, so only
+	// the return matters here.
+	_ = waitForWrite(t, written)
+	go func() {
+		_, err := conn.Write([]byte("y"))
+		written <- err
+	}()
+	require.Error(t, waitForWrite(t, written))
+}
+
+// collectHandler reports everything received until the client closes.
+type collectHandler struct {
+	echoHandler
+	received chan string
+}
+
+func (h collectHandler) NewConnection(_ context.Context, conn net.Conn, _ M.Metadata) error {
+	data, err := io.ReadAll(conn)
+	h.received <- string(data)
+	return err
+}
+
+func TestUploadDeliversDataWrittenBeforeClose(t *testing.T) {
+	received := make(chan string, 1)
+	_, address := startTestService(t, N.HandshakeTimeout, collectHandler{received: received})
+	client := newPlainTestClient(t, func(ctx context.Context) (net.Conn, error) {
+		return new(net.Dialer).DialContext(ctx, "tcp", address)
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), testWaitLimit)
+	defer cancel()
+	conn, err := client.Dial(ctx, "example.com:443")
+	require.NoError(t, err)
+	_, err = conn.Write([]byte("x"))
+	require.NoError(t, err)
+	_ = conn.Close()
+
+	select {
+	case data := <-received:
+		require.Equal(t, "x", data)
+	case <-time.After(testWaitLimit):
+		t.Fatal("the server did not see the end of the stream")
+	}
 }

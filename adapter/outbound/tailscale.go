@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/netip"
 	"runtime"
+	"strings"
 	"sync"
 	"time"
 
@@ -20,6 +21,7 @@ import (
 	"github.com/Miku0139oao/aster-core/dns"
 	"github.com/Miku0139oao/aster-core/log"
 
+	ts "github.com/metacubex/tailscale"
 	"github.com/metacubex/tailscale/envknob"
 	"github.com/metacubex/tailscale/hostinfo"
 	"github.com/metacubex/tailscale/ipn"
@@ -59,6 +61,8 @@ type TailscaleOption struct {
 	Ephemeral  bool   `proxy:"ephemeral,omitempty"`
 	UDP        bool   `proxy:"udp,omitempty"`
 
+	AdvertiseTags []string `proxy:"advertise-tags,omitempty"`
+
 	AcceptRoutes           *bool  `proxy:"accept-routes,omitempty"`
 	ExitNode               string `proxy:"exit-node,omitempty"`
 	ExitNodeAllowLANAccess *bool  `proxy:"exit-node-allow-lan-access,omitempty"`
@@ -66,7 +70,7 @@ type TailscaleOption struct {
 
 func init() {
 	hostinfo.RegisterHostinfoNewHook(func(hi *tailcfg.Hostinfo) {
-		hi.IPNVersion = C.MihomoName + " " + C.Version
+		hi.IPNVersion = tailscaleIPNVersion()
 	})
 	envknob.SetNoLogsNoSupport()
 	if runtime.GOOS == "android" { // Android SDK 30 no longer permits Go's net.Interfaces to work (Issue 2293)
@@ -108,9 +112,31 @@ func init() {
 	}
 }
 
+// tailscaleIPNVersion returns the client version reported to the control
+// server. It starts with the Tailscale version, which the server compares to
+// decide what the client supports.
+func tailscaleIPNVersion() string {
+	return fmt.Sprintf("%s-%s-%s", strings.TrimSpace(ts.VersionDotTxt), C.MihomoName, C.Version)
+}
+
+// tailscaleListenAddrPort returns the unspecified address of the family that
+// network asks for. The dialer selects the outgoing interface and the way it
+// binds from this address, so it has to be valid.
+func tailscaleListenAddrPort(network string) netip.AddrPort {
+	if strings.HasSuffix(network, "6") {
+		return netip.AddrPortFrom(netip.IPv6Unspecified(), 0)
+	}
+	return netip.AddrPortFrom(netip.IPv4Unspecified(), 0)
+}
+
 func NewTailscale(option TailscaleOption) (*Tailscale, error) {
 	if _, err := buildTailscaleMaskedPrefs(option); err != nil {
 		return nil, err
+	}
+	for _, tag := range option.AdvertiseTags {
+		if err := tailcfg.CheckTag(tag); err != nil {
+			return nil, fmt.Errorf("invalid advertise-tags %q: %w", tag, err)
+		}
 	}
 	if option.StateDir == "" {
 		option.StateDir = "tailscale"
@@ -143,11 +169,12 @@ func NewTailscale(option TailscaleOption) (*Tailscale, error) {
 	}
 	outbound.dialer = option.NewDialer(outbound.DialOptions())
 	outbound.server = &tsnet.Server{
-		Dir:        option.StateDir,
-		Hostname:   option.Hostname,
-		AuthKey:    option.AuthKey,
-		ControlURL: option.ControlURL,
-		Ephemeral:  option.Ephemeral,
+		Dir:           option.StateDir,
+		Hostname:      option.Hostname,
+		AuthKey:       option.AuthKey,
+		ControlURL:    option.ControlURL,
+		Ephemeral:     option.Ephemeral,
+		AdvertiseTags: option.AdvertiseTags,
 		SystemDialer: func(ctx context.Context, network, address string) (net.Conn, error) {
 			log.Debugln("[Tailscale](%s) SystemDialer: start dial %s %s", option.Name, network, address)
 			conn, err := outbound.dialer.DialContext(ctx, network, address)
@@ -156,7 +183,7 @@ func NewTailscale(option TailscaleOption) (*Tailscale, error) {
 		},
 		SystemPacketListener: func(ctx context.Context, network, address string) (net.PacketConn, error) {
 			log.Debugln("[Tailscale](%s) SystemPacketListener: start listen %s %s", option.Name, network, address)
-			pc, err := outbound.dialer.ListenPacket(ctx, network, address, netip.AddrPort{})
+			pc, err := outbound.dialer.ListenPacket(ctx, network, address, tailscaleListenAddrPort(network))
 			log.Debugln("[Tailscale](%s) SystemPacketListener: finish listen %s %s, err: %v", option.Name, network, address, err)
 			return pc, err
 		},

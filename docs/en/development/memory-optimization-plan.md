@@ -24,7 +24,7 @@ This wave implemented P0-2 (right-sized queued UDP packets: payloads <= 2 KiB re
 ## Priorities
 
 1. Attribute idle TCP memory with heap profiles for SOCKS-to-DIRECT and SOCKS-to-TLS-proxy scenarios before changing relay buffers. Preserve splice, read-waiter, protocol headroom, counters, and connection lifecycle behavior.
-2. Investigate right-sizing small queued UDP packets instead of retaining a full receive slab for each packet.
+2. Investigate right-sizing small queued UDP packets instead of retaining a full receive slab for each packet. A NAT entry queues up to 128 packets (16 under `with_low_memory`), and a worker queue holds 256 (64 under `with_low_memory`).
 3. Measure QUIC receive-window pressure before considering smaller defaults for `with_low_memory`; investigate connection-panel snapshot allocations.
 4. Measure LRU overhead, geodata startup GC costs, and tracker metadata retention before choosing optimizations.
 5. Investigate slow log subscribers as a robustness issue; observe provider-loading memory peaks without changing behavior first.

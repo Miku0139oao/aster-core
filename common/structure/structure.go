@@ -18,7 +18,15 @@ type Option struct {
 	TagName          string
 	WeaklyTypedInput bool
 	KeyReplacer      *strings.Replacer
+	// OnUnusedKey, when set, is called for every key of a decoded map that
+	// matches no struct field and is not collected by a "remain" field.
+	OnUnusedKey UnusedKeyFunc
 }
+
+// UnusedKeyFunc receives a configuration key that was ignored while decoding.
+// path is the dotted location of the containing map, empty at the root. known
+// lists the field names accepted at that location.
+type UnusedKeyFunc func(path, key string, known []string)
 
 var DefaultKeyReplacer = strings.NewReplacer("_", "-")
 
@@ -221,7 +229,7 @@ func (d *Decoder) decodeString(name string, data any, val reflect.Value) (err er
 	case isUint(kind) && d.option.WeaklyTypedInput:
 		val.SetString(strconv.FormatUint(dataVal.Uint(), 10))
 	case isFloat(kind) && d.option.WeaklyTypedInput:
-		val.SetString(strconv.FormatFloat(dataVal.Float(), 'E', -1, dataVal.Type().Bits()))
+		val.SetString(strconv.FormatFloat(dataVal.Float(), 'f', -1, dataVal.Type().Bits()))
 	default:
 		err = fmt.Errorf(
 			"'%s' expected type '%s', got unconvertible type '%s'",
@@ -579,6 +587,26 @@ func (d *Decoder) decodeStructFromMap(name string, dataVal, val reflect.Value) e
 		// Set the map to nil so we have none so that the next check will
 		// not error (ErrorUnused)
 		dataValKeysUnused = nil
+	}
+
+	if d.option.OnUnusedKey != nil && len(dataValKeysUnused) > 0 {
+		known := make([]string, 0, len(fields))
+		for _, f := range fields {
+			fieldName, _, _ := strings.Cut(f.field.Tag.Get(d.option.TagName), ",")
+			if fieldName != "" && fieldName != "-" {
+				known = append(known, fieldName)
+			}
+		}
+		unused := make([]string, 0, len(dataValKeysUnused))
+		for rawKey := range dataValKeysUnused {
+			if key, ok := rawKey.(string); ok {
+				unused = append(unused, key)
+			}
+		}
+		sort.Strings(unused)
+		for _, key := range unused {
+			d.option.OnUnusedKey(name, key, known)
+		}
 	}
 
 	if len(targetValKeysUnused) > 0 {

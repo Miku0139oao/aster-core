@@ -3,7 +3,6 @@ package geodata
 import (
 	"fmt"
 	"strings"
-	"sync"
 	"sync/atomic"
 
 	"github.com/Miku0139oao/aster-core/common/singleflight"
@@ -171,74 +170,17 @@ func Verify(name string) error {
 	}
 }
 
-// resultCache caches successful results and coalesces concurrent loads of the
-// same key. Failures reach only the callers that observed them and are never
-// stored, so a later call retries instead of replaying a transient error.
-type resultCache[T any] struct {
-	mu  sync.Mutex
-	m   map[string]T
-	gen uint64
-	sf  singleflight.Group[T]
-}
-
-func newResultCache[T any]() *resultCache[T] {
-	return &resultCache[T]{m: make(map[string]T)}
-}
-
-func (c *resultCache[T]) get(key string) (T, bool) {
-	c.mu.Lock()
-	v, ok := c.m[key]
-	c.mu.Unlock()
-	return v, ok
-}
-
-func (c *resultCache[T]) Do(key string, fn func() (T, error)) (T, error) {
-	if v, ok := c.get(key); ok {
-		return v, nil
-	}
-	c.mu.Lock()
-	gen := c.gen
-	c.mu.Unlock()
-
-	v, err, _ := c.sf.Do(key, func() (T, error) {
-		if v, ok := c.get(key); ok {
-			return v, nil
-		}
-		v, err := fn()
-		if err != nil {
-			return v, err
-		}
-		c.mu.Lock()
-		if c.gen == gen {
-			c.m[key] = v
-		}
-		c.mu.Unlock()
-		return v, nil
-	})
-	if err != nil {
-		var zero T
-		return zero, err
-	}
-	return v, nil
-}
-
-// Reset drops cached results and lets a load already in flight finish without
-// repopulating the cache.
-func (c *resultCache[T]) Reset() {
-	c.mu.Lock()
-	c.gen++
-	c.m = make(map[string]T)
-	c.mu.Unlock()
-	c.sf.Reset()
-}
-
 var (
 	// loadGeoSiteMatcherListSF only coalesces in-flight raw list decodes.
 	// StoreResult is false so completed []*router.Domain trees are not kept:
 	// matchers already hold the lookup working set. Sequential attribute
 	// variants of the same list therefore re-decode (see tests).
 	loadGeoSiteMatcherListSF = singleflight.Group[[]*router.Domain]{StoreResult: false}
-	geoSiteMatcherCache      = newResultCache[router.DomainMatcher]()
+
+	// The matcher groups keep every successful result until the cache is cleared
+	// or RetainGeoMatchers drops it. Failures are never stored, so a later call
+	// retries instead of replaying a transient error.
+	loadGeoSiteMatcherSF = singleflight.Group[router.DomainMatcher]{StoreResult: true}
 )
 
 func LoadGeoSiteMatcher(countryCode string) (router.DomainMatcher, error) {
@@ -276,7 +218,12 @@ func (s Settings) LoadGeoSiteMatcher(countryCode string) (router.DomainMatcher, 
 	if !attrs.IsEmpty() {
 		matcherName += "@" + attrs.String()
 	}
-	matcher, err := geoSiteMatcherCache.Do(matcherName, func() (router.DomainMatcher, error) {
+	// The key and the constructor below have to agree on the matcher kind, and
+	// the kind is part of the key so that a configuration selecting another one
+	// never receives a matcher of the kind that is already cached.
+	cacheKey := s.SiteMatcher + "\x00" + matcherName
+	geoSiteMatcherUsage.mark(cacheKey)
+	matcher, err, _ := loadGeoSiteMatcherSF.Do(cacheKey, func() (router.DomainMatcher, error) {
 		log.Infoln("Load GeoSite rule: %s", matcherName)
 		domains, err, _ := loadGeoSiteMatcherListSF.Do(listName, func() ([]*router.Domain, error) {
 			geoLoader, err := GetGeoDataLoader(s.Loader)
@@ -332,7 +279,7 @@ func (s Settings) LoadGeoSiteMatcher(countryCode string) (router.DomainMatcher, 
 	return matcher, nil
 }
 
-var geoIPMatcherCache = newResultCache[router.IPMatcher]()
+var loadGeoIPMatcherSF = singleflight.Group[router.IPMatcher]{StoreResult: true}
 
 func LoadGeoIPMatcher(country string) (router.IPMatcher, error) {
 	return CurrentSettings().LoadGeoIPMatcher(country)
@@ -353,7 +300,8 @@ func (s Settings) LoadGeoIPMatcher(country string) (router.IPMatcher, error) {
 	}
 	country = strings.ToLower(country)
 
-	matcher, err := geoIPMatcherCache.Do(country, func() (router.IPMatcher, error) {
+	geoIPMatcherUsage.mark(country)
+	matcher, err, _ := loadGeoIPMatcherSF.Do(country, func() (router.IPMatcher, error) {
 		log.Infoln("Load GeoIP rule: %s", country)
 		geoLoader, err := GetGeoDataLoader(s.Loader)
 		if err != nil {
@@ -377,12 +325,12 @@ func (s Settings) LoadGeoIPMatcher(country string) (router.IPMatcher, error) {
 
 func ClearGeoSiteCache() {
 	loadGeoSiteMatcherListSF.Reset()
-	geoSiteMatcherCache.Reset()
+	loadGeoSiteMatcherSF.Reset()
 	geoSiteGeneration.Add(1)
 }
 
 func ClearGeoIPCache() {
-	geoIPMatcherCache.Reset()
+	loadGeoIPMatcherSF.Reset()
 	geoIPGeneration.Add(1)
 }
 

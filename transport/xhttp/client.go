@@ -203,7 +203,10 @@ func (c *PacketUpWriter) Close() error {
 	return nil
 }
 
-func NewTransport(dialRaw DialRawFunc, wrapTLS WrapTLSFunc, dialQUIC DialQUICFunc, alpn []string, keepAlivePeriod time.Duration) http.RoundTripper {
+// NewTransport returns the round tripper for one xhttp direction.
+// h2ReceiveWindow is the receive window of a single HTTP/2 stream in bytes, zero
+// keeps the default. It has no effect on HTTP/1.1 and HTTP/3.
+func NewTransport(dialRaw DialRawFunc, wrapTLS WrapTLSFunc, dialQUIC DialQUICFunc, alpn []string, keepAlivePeriod time.Duration, h2ReceiveWindow int) http.RoundTripper {
 	if len(alpn) == 1 && alpn[0] == "h3" { // `alpn: [h3]` means using h3 mode
 		if keepAlivePeriod == 0 {
 			keepAlivePeriod = QuicgoH3KeepAlivePeriod
@@ -271,7 +274,8 @@ func NewTransport(dialRaw DialRawFunc, wrapTLS WrapTLSFunc, dialQUIC DialQUICFun
 		IdleConnTimeout: ConnIdleTimeout,
 		Protocols:       protocols,
 		HTTP2: &http.HTTP2Config{
-			SendPingTimeout: keepAlivePeriod,
+			SendPingTimeout:           keepAlivePeriod,
+			MaxReceiveBufferPerStream: h2ReceiveWindow,
 		},
 	}
 }
@@ -391,6 +395,42 @@ func (c *Client) getTransport() (uploadTransport http.RoundTripper, downloadTran
 	return
 }
 
+// withGotConn returns a context for the request which connects conn. The
+// addresses of the first connection the request gets are stored in conn before
+// true is sent to gotConn, which must have a free buffer slot. A retried request
+// may get more connections, these are ignored because conn may be in use by then.
+func withGotConn(ctx context.Context, conn *Conn, gotConn chan<- bool) context.Context {
+	var addr httputils.NetAddr
+	var once sync.Once
+	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		GotConn: func(httptrace.GotConnInfo) {
+			once.Do(func() {
+				conn.NetAddr = addr
+				gotConn <- true
+			})
+		},
+	})
+	// The hook registered last is called first, so addr is set before it is copied.
+	return httputils.NewAddrContext(&addr, ctx)
+}
+
+// newAbort returns the abort function of a Conn which reads from wrc. The request
+// behind wrc must use the context of reqCancel, transports are closed afterwards.
+func newAbort(wrc *WaitReadCloser, reqCancel context.CancelFunc, transports ...http.RoundTripper) func() {
+	return func() {
+		// A Read that still waits for the response reports net.ErrClosed, not the
+		// canceled request. This has no effect once the response is there.
+		wrc.CloseWithError(net.ErrClosed)
+		// Ends a streaming upload and lets the response body close without waiting
+		// for the connection. The transports come last because closing a TLS
+		// connection may block for a moment as well.
+		reqCancel()
+		for _, transport := range transports {
+			httputils.CloseTransport(transport)
+		}
+	}
+}
+
 func (c *Client) DialStreamOne(ctx context.Context) (net.Conn, error) {
 	transport, _, err := c.getTransport()
 	if err != nil {
@@ -402,7 +442,7 @@ func (c *Client) DialStreamOne(ctx context.Context) (net.Conn, error) {
 		Host:   c.cfg.Host,
 		Path:   c.cfg.NormalizedPath(),
 	}
-	pr, pw := io.Pipe()
+	pr, pw := httputils.NewUploadPipe()
 
 	conn := &Conn{writer: pw}
 
@@ -417,15 +457,7 @@ func (c *Client) DialStreamOne(ctx context.Context) (net.Conn, error) {
 	stop := contextutils.AfterFunc(ctx, reqCancel) // temporarily connect ctx with reqCtx when dialing
 	defer stop()                                   // disconnect ctx with reqCtx after dialing
 
-	addrCtx := httputils.NewAddrContext(&conn.NetAddr, reqCtx)
-	streamCtx := httptrace.WithClientTrace(addrCtx, &httptrace.ClientTrace{
-		GotConn: func(info httptrace.GotConnInfo) {
-			select {
-			case gotConn <- true:
-			default: // GotConn maybe called multiple times, ignore the second and later calls
-			}
-		},
-	})
+	streamCtx := withGotConn(reqCtx, conn, gotConn)
 
 	req, err := http.NewRequestWithContext(streamCtx, c.cfg.GetNormalizedUplinkHTTPMethod(), requestURL.String(), pr)
 	if err != nil {
@@ -455,8 +487,10 @@ func (c *Client) DialStreamOne(ctx context.Context) (net.Conn, error) {
 			return
 		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			err = fmt.Errorf("xhttp stream-one bad status: %s", resp.Status)
+			_ = pr.CloseWithError(err) // nobody reads the request body anymore, release a blocked Write
+			wrc.CloseWithError(err)
 			_ = resp.Body.Close()
-			wrc.CloseWithError(fmt.Errorf("xhttp stream-one bad status: %s", resp.Status))
 			return
 		}
 		wrc.Set(resp.Body)
@@ -474,11 +508,7 @@ func (c *Client) DialStreamOne(ctx context.Context) (net.Conn, error) {
 	}
 
 	conn.reader = wrc
-	conn.onClose = func() {
-		_ = pr.Close()
-		httputils.CloseTransport(transport)
-		reqCancel()
-	}
+	conn.abort = newAbort(wrc, reqCancel, transport)
 
 	return conn, nil
 }
@@ -505,7 +535,7 @@ func (c *Client) DialStreamUp(ctx context.Context) (net.Conn, error) {
 		Host:   downloadCfg.Host,
 		Path:   downloadCfg.NormalizedPath(),
 	}
-	pr, pw := io.Pipe()
+	pr, pw := httputils.NewUploadPipe()
 
 	conn := &Conn{writer: pw}
 
@@ -518,15 +548,7 @@ func (c *Client) DialStreamUp(ctx context.Context) (net.Conn, error) {
 	stop := contextutils.AfterFunc(ctx, reqCancel) // temporarily connect ctx with reqCtx when dialing
 	defer stop()                                   // disconnect ctx with reqCtx after dialing
 
-	addrCtx := httputils.NewAddrContext(&conn.NetAddr, reqCtx)
-	downloadCtx := httptrace.WithClientTrace(addrCtx, &httptrace.ClientTrace{
-		GotConn: func(info httptrace.GotConnInfo) {
-			select {
-			case gotConn <- true:
-			default: // GotConn maybe called multiple times, ignore the second and later calls
-			}
-		},
-	})
+	downloadCtx := withGotConn(reqCtx, conn, gotConn)
 
 	downloadReq, err := http.NewRequestWithContext(
 		downloadCtx,
@@ -616,12 +638,7 @@ func (c *Client) DialStreamUp(ctx context.Context) (net.Conn, error) {
 	}()
 
 	conn.reader = wrc
-	conn.onClose = func() {
-		_ = pr.Close()
-		httputils.CloseTransport(uploadTransport)
-		httputils.CloseTransport(downloadTransport)
-		reqCancel()
-	}
+	conn.abort = newAbort(wrc, reqCancel, uploadTransport, downloadTransport)
 
 	return conn, nil
 }
@@ -665,15 +682,7 @@ func (c *Client) DialPacketUp(ctx context.Context) (net.Conn, error) {
 	stop := contextutils.AfterFunc(ctx, reqCancel) // temporarily connect ctx with reqCtx when dialing
 	defer stop()                                   // disconnect ctx with reqCtx after dialing
 
-	addrCtx := httputils.NewAddrContext(&conn.NetAddr, reqCtx)
-	downloadCtx := httptrace.WithClientTrace(addrCtx, &httptrace.ClientTrace{
-		GotConn: func(info httptrace.GotConnInfo) {
-			select {
-			case gotConn <- true:
-			default: // GotConn maybe called multiple times, ignore the second and later calls
-			}
-		},
-	})
+	downloadCtx := withGotConn(reqCtx, conn, gotConn)
 
 	downloadReq, err := http.NewRequestWithContext(
 		downloadCtx,
@@ -722,11 +731,8 @@ func (c *Client) DialPacketUp(ctx context.Context) (net.Conn, error) {
 	}
 
 	conn.reader = wrc
-	conn.onClose = func() {
-		// uploadTransport already closed by writer
-		httputils.CloseTransport(downloadTransport)
-		reqCancel()
-	}
+	// The writer cancels its own requests and closes uploadTransport.
+	conn.abort = newAbort(wrc, reqCancel, downloadTransport)
 
 	return conn, nil
 }

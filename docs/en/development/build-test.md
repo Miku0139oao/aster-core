@@ -2,7 +2,7 @@
 
 ## Go version
 
-`go.mod` declares a minimum of Go 1.27.4. CI uses Go 1.27.4 on Linux, Windows, and macOS.
+`go.mod` declares a minimum of Go 1.27.5, and CI reads the version from `go.mod`. `test.yml` tests on Linux and Windows; `portability.yml` tests on macOS.
 
 ```sh
 go version
@@ -81,23 +81,78 @@ GVisor:
 SKIP_INTEROP_TEST=1 go test ./... -count=1 -tags with_gvisor
 ```
 
+The low-memory build uses different limits and queue sizes, so CI tests these packages separately:
+
+```sh
+SKIP_INTEROP_TEST=1 go test -count=1 -tags "with_gvisor,with_low_memory" \
+  ./tunnel/... \
+  ./component/nat/... \
+  ./component/resource/... \
+  ./component/wgbind/... \
+  ./adapter/outbound/... \
+  ./adapter/provider/... \
+  ./dns/...
+```
+
 To run the VMess interoperability test, unset `SKIP_INTEROP_TEST`. The test downloads and builds an external dependency in a temp directory and takes longer.
 
 ## Race tests
 
-CI’s targeted set:
+CI’s targeted set (the `race` job in `.github/workflows/test.yml` is authoritative):
 
 ```sh
-CGO_ENABLED=1 SKIP_INTEROP_TEST=1 go test -race \
+CGO_ENABLED=1 SKIP_INTEROP_TEST=1 go test -race -count=1 \
+  ./adapter \
+  ./adapter/inbound \
+  ./adapter/outbound \
+  ./adapter/outboundgroup \
+  ./adapter/provider \
   ./common/net \
+  ./common/observable \
+  ./common/singleflight \
   ./component/aster \
+  ./component/ca \
+  ./component/fakeip \
+  ./component/geodata \
+  ./component/kerneldirect \
+  ./component/mmdb \
+  ./component/nat \
+  ./component/profile/cachefile \
+  ./component/resource \
+  ./component/trafficcontrol \
+  ./component/updater \
+  ./dns \
+  ./hub/executor \
   ./hub/route \
+  ./listener \
   ./listener/anytls \
+  ./listener/shadowsocks \
+  ./listener/sing_tun \
   ./listener/sing_vless \
+  ./listener/sing_vmess \
+  ./listener/socks \
+  ./listener/tproxy \
+  ./listener/trojan \
+  ./log \
+  ./rules/provider \
+  ./rules/wrapper \
+  ./transport/anytls/session \
+  ./transport/gun \
+  ./transport/masque \
+  ./transport/mekya \
+  ./transport/mkcp \
+  ./transport/openvpn \
+  ./transport/shadowquic \
+  ./transport/snell \
+  ./transport/sudoku/... \
+  ./transport/tsubasa \
+  ./transport/vless \
+  ./transport/xhttp \
+  ./tunnel \
   ./tunnel/statistic
 ```
 
-These packages cover high-concurrency data structures, Aster state/API, managed credentials, and traffic.
+These packages cover connections and queues, proxy and rule resource updates, Controller and Aster state, and the transports that manage their own sessions.
 
 ## Lint and format
 

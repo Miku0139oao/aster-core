@@ -12,6 +12,7 @@ import (
 	C "github.com/Miku0139oao/aster-core/constant"
 
 	"github.com/gofrs/uuid/v5"
+	"golang.org/x/sys/cpu"
 )
 
 var DefaultManager *Manager
@@ -40,20 +41,28 @@ func init() {
 var idleZeroByteTCP = 30 * time.Second
 
 type Manager struct {
-	connections   xsync.Map[uuid.UUID, Tracker]
-	reapOnce      xsync.Map[uuid.UUID, *sync.Once]
-	uploadTemp    atomic.Int64
-	downloadTemp  atomic.Int64
-	uploadBlip    atomic.Int64
-	downloadBlip  atomic.Int64
+	connections  xsync.Map[uuid.UUID, Tracker]
+	reapOnce     xsync.Map[uuid.UUID, *sync.Once]
+	uploadTemp   atomic.Int64
+	downloadTemp atomic.Int64
+	uploadBlip   atomic.Int64
+	downloadBlip atomic.Int64
+
+	// Every relayed read and write on every core updates one of the two totals.
+	// Each gets its own cache line, so that the two directions do not slow each
+	// other down and do not evict the read-mostly fields around them.
+	_             cpu.CacheLinePad
 	uploadTotal   atomic.Int64
+	_             cpu.CacheLinePad
 	downloadTotal atomic.Int64
-	pid           int32
-	memory        stdatomic.Uint64
-	observer      stdatomic.Pointer[trafficObserverHolder]
-	principalMu   sync.RWMutex
-	principals    map[Principal]int
-	blipMu        sync.Mutex
+	_             cpu.CacheLinePad
+
+	pid         int32
+	memory      stdatomic.Uint64
+	observer    stdatomic.Pointer[trafficObserverHolder]
+	principalMu sync.RWMutex
+	principals  map[Principal]int
+	blipMu      sync.Mutex
 
 	scavengeEnabled atomic.Bool
 	scavengeIdleNs  atomic.Int64

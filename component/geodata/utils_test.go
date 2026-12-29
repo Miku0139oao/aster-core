@@ -2,14 +2,18 @@ package geodata
 
 import (
 	"errors"
+	"fmt"
+	"math/rand"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/Miku0139oao/aster-core/component/geodata/router"
+	"github.com/Miku0139oao/aster-core/component/trie"
 
 	"google.golang.org/protobuf/proto"
 )
@@ -20,7 +24,9 @@ var geoSiteTestMu sync.Mutex
 type fakeGeoLoader struct {
 	mu           sync.Mutex
 	lists        map[string][]*router.Domain
+	cidrs        map[string][]*router.CIDR
 	calls        map[string]int
+	ipCalls      map[string]int
 	failLeft     map[string]int
 	failHold     <-chan struct{}
 	failEntered  chan struct{}
@@ -88,8 +94,24 @@ func (f *fakeGeoLoader) LoadSiteByBytes([]byte, string) ([]*router.Domain, error
 	return nil, errors.New("fakeGeoLoader does not support LoadSiteByBytes")
 }
 
-func (f *fakeGeoLoader) LoadIPByPath(string, string) ([]*router.CIDR, error) {
-	return nil, errors.New("fakeGeoLoader does not support LoadIPByPath")
+func (f *fakeGeoLoader) nIPCalls(country string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.ipCalls[country]
+}
+
+func (f *fakeGeoLoader) LoadIPByPath(_, country string) ([]*router.CIDR, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.ipCalls == nil {
+		f.ipCalls = make(map[string]int)
+	}
+	f.ipCalls[country]++
+	cidrs, ok := f.cidrs[country]
+	if !ok {
+		return nil, errors.New("country not found: " + country)
+	}
+	return cidrs, nil
 }
 
 func (f *fakeGeoLoader) LoadIPByBytes([]byte, string) ([]*router.CIDR, error) {
@@ -530,6 +552,143 @@ func TestLoadGeoSiteMatcherSuccinctAndMph(t *testing.T) {
 	}
 	if f.ncalls("cn") != 2 {
 		t.Fatalf("succinct+mph decoded %d times, want 2 (cache cleared between)", f.ncalls("cn"))
+	}
+}
+
+// Changing the matcher kind has to take effect for lists that are already
+// cached, and changing it back may use the matcher that is still there.
+func TestMatcherCacheKeyIncludesKind(t *testing.T) {
+	f := &fakeGeoLoader{lists: map[string][]*router.Domain{"cn": syntheticCNDomains()}}
+	setupFakeGeoSite(t, f)
+
+	load := func(kind string) router.DomainMatcher {
+		t.Helper()
+		SetSiteMatcher(kind)
+		m, err := LoadGeoSiteMatcher("cn")
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertApply(t, m, "www.example.org", true)
+		assertApply(t, m, "not-listed.test", false)
+		return m
+	}
+
+	succinct := load("succinct")
+	mph := load("mph")
+	if a, b := fmt.Sprintf("%T", succinct), fmt.Sprintf("%T", mph); a == b {
+		t.Fatalf("both matcher kinds returned a %s", a)
+	}
+	if again := load("succinct"); again != succinct {
+		t.Fatal("the cached succinct matcher was not reused")
+	}
+	if again := load("mph"); again != mph {
+		t.Fatal("the cached mph matcher was not reused")
+	}
+	if f.ncalls("cn") != 2 {
+		t.Fatalf("decoded %d times, want once per kind", f.ncalls("cn"))
+	}
+}
+
+// A failed load must be forgotten under the key it was stored with.
+func TestFailedMatcherIsForgottenForEveryKind(t *testing.T) {
+	for _, kind := range []string{"succinct", "mph"} {
+		t.Run(kind, func(t *testing.T) {
+			f := &fakeGeoLoader{
+				lists:    map[string][]*router.Domain{"cn": syntheticCNDomains()},
+				failLeft: map[string]int{"cn": 1},
+			}
+			setupFakeGeoSite(t, f)
+			SetSiteMatcher(kind)
+
+			if _, err := LoadGeoSiteMatcher("cn"); err == nil {
+				t.Fatal("expected synthetic failure")
+			}
+			if _, err := LoadGeoSiteMatcher("cn"); err != nil {
+				t.Fatalf("retry after failure: %v", err)
+			}
+		})
+	}
+}
+
+// referenceSuccinctSet indexes the Full and Domain entries through a DomainTrie.
+func referenceSuccinctSet(domains []*router.Domain) (*trie.DomainSet, error) {
+	tree := trie.New[struct{}]()
+	for _, d := range domains {
+		pattern := d.Value
+		if d.Type == router.Domain_Domain {
+			pattern = "+." + pattern
+		}
+		if err := tree.Insert(pattern, struct{}{}); err != nil {
+			return nil, err
+		}
+	}
+	return tree.NewDomainSet(), nil
+}
+
+func TestSuccinctMatcherMatchesReference(t *testing.T) {
+	const (
+		firstSeed = 20261227
+		rounds    = 1000
+		queries   = 30
+	)
+	plainLabels := []string{"a", "b", "ab", "www", "Example", "例子"}
+	allLabels := append([]string{"", "*", "a*"}, plainLabels...)
+	var hits, misses, rejected int
+	for seed := int64(firstSeed); seed < firstSeed+rounds; seed++ {
+		r := rand.New(rand.NewSource(seed))
+		name := func(labels []string) string {
+			parts := make([]string, 1+r.Intn(4))
+			for i := range parts {
+				parts[i] = labels[r.Intn(len(labels))]
+			}
+			return strings.Join(parts, ".")
+		}
+
+		domains := make([]*router.Domain, r.Intn(12))
+		for i := range domains {
+			kind := router.Domain_Full
+			if r.Intn(2) == 0 {
+				kind = router.Domain_Domain
+			}
+			// Use the special labels sparingly: a single invalid entry rejects
+			// the whole list.
+			labels := plainLabels
+			if r.Intn(20) == 0 {
+				labels = allLabels
+			}
+			domains[i] = &router.Domain{Type: kind, Value: name(labels)}
+		}
+
+		want, wantErr := referenceSuccinctSet(domains)
+		got, gotErr := router.NewSuccinctMatcherGroup(domains)
+		if (wantErr == nil) != (gotErr == nil) {
+			t.Fatalf("seed %d: error %v, reference error %v", seed, gotErr, wantErr)
+		}
+		if wantErr != nil {
+			rejected++
+			if gotErr.Error() != wantErr.Error() {
+				t.Fatalf("seed %d: error %q, reference error %q", seed, gotErr, wantErr)
+			}
+			continue
+		}
+		if got.Count() != len(domains) {
+			t.Fatalf("seed %d: Count() = %d, want %d", seed, got.Count(), len(domains))
+		}
+		for i := 0; i < queries; i++ {
+			host := name(plainLabels)
+			expected := want.Has(host)
+			if expected {
+				hits++
+			} else {
+				misses++
+			}
+			if got.ApplyDomain(host) != expected {
+				t.Fatalf("seed %d: ApplyDomain(%q) = %v, reference %v", seed, host, !expected, expected)
+			}
+		}
+	}
+	if hits == 0 || misses == 0 || rejected == 0 {
+		t.Fatalf("the random cases are one-sided: %d hits, %d misses, %d rejected lists", hits, misses, rejected)
 	}
 }
 

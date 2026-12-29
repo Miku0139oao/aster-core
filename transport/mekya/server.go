@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	N "github.com/Miku0139oao/aster-core/common/net"
 	"github.com/Miku0139oao/aster-core/transport/mkcp"
 
 	"github.com/metacubex/http"
@@ -49,10 +50,11 @@ func Listen(ctx context.Context, ln net.Listener, cfg Config) (*Listener, error)
 	server := &http.Server{
 		Handler:           handler,
 		Protocols:         protocols,
-		ReadHeaderTimeout: 240 * time.Second,
+		ReadHeaderTimeout: N.ReadHeaderTimeout,
 		ReadTimeout:       240 * time.Second,
 		WriteTimeout:      240 * time.Second,
 		IdleTimeout:       240 * time.Second,
+		ConnContext:       N.HandshakeConnContext(mekyaHandshakeTimeout, nil),
 	}
 	l := &Listener{
 		outer:      ln,
@@ -82,7 +84,15 @@ func Listen(ctx context.Context, ln net.Listener, cfg Config) (*Listener, error)
 }
 
 func (l *Listener) Accept() (net.Conn, error) {
-	return l.mkcp.Accept()
+	conn, err := l.mkcp.Accept()
+	if err != nil {
+		return nil, err
+	}
+	session, ok := conn.RemoteAddr().(*serverSession)
+	if !ok {
+		return conn, nil
+	}
+	return &serverConn{Conn: conn, session: session}, nil
 }
 
 func (l *Listener) Close() error {
@@ -99,11 +109,79 @@ func (l *Listener) Addr() net.Addr {
 	return l.outer.Addr()
 }
 
+// serverConn is an accepted mKCP connection. It marks its session as validated
+// once the layer above has authenticated the peer, which shows as its first
+// write or as clearing a read deadline it had set before. Acknowledgements and
+// pings are sent by mKCP itself through wrappedPacketConn and do not count.
+// Closing it lets the session go as soon as mKCP has finished as well.
+type serverConn struct {
+	net.Conn
+	session         *serverSession
+	readDeadlineSet atomic.Bool
+	validated       atomic.Bool
+}
+
+func (c *serverConn) Write(p []byte) (int, error) {
+	if len(p) > 0 {
+		c.markValidated()
+	}
+	return c.Conn.Write(p)
+}
+
+func (c *serverConn) Close() error {
+	err := c.Conn.Close()
+	c.session.markConnClosed()
+	return err
+}
+
+func (c *serverConn) SetDeadline(t time.Time) error {
+	c.noteReadDeadline(t)
+	return c.Conn.SetDeadline(t)
+}
+
+func (c *serverConn) SetReadDeadline(t time.Time) error {
+	c.noteReadDeadline(t)
+	return c.Conn.SetReadDeadline(t)
+}
+
+func (c *serverConn) noteReadDeadline(t time.Time) {
+	if !t.IsZero() {
+		c.readDeadlineSet.Store(true)
+		return
+	}
+	if c.readDeadlineSet.Load() {
+		c.markValidated()
+	}
+}
+
+func (c *serverConn) markValidated() {
+	if !c.validated.Load() && c.validated.CompareAndSwap(false, true) {
+		c.session.markValidated()
+	}
+}
+
 const (
-	mekyaSessionIDSize     = 16
-	mekyaSessionIdle       = time.Minute
-	mekyaSessionReapPeriod = 30 * time.Second
+	mekyaSessionIDSize = 16
+
+	// mekyaSessionIdle is how long a validated session may stay idle.
+	mekyaSessionIdle = time.Minute
+
+	// mekyaUnvalidatedSessionIdle is how long a session may stay without
+	// receiving a packet before the layer above has authenticated its peer.
+	mekyaUnvalidatedSessionIdle = 15 * time.Second
+
+	// mekyaFinishedSessionIdle is how long a session stays after the layer above
+	// closed its connection and the last packet was exchanged. mKCP keeps sending
+	// after that close until the connection has ended, at the very least a ping
+	// every 3 seconds. Twice that time without a packet means that it has ended.
+	mekyaFinishedSessionIdle = 6 * time.Second
+
+	mekyaSessionReapPeriod = 5 * time.Second
 )
+
+// mekyaHandshakeTimeout bounds how long an accepted connection may take to
+// deliver its first valid request. It is a variable so tests can shorten it.
+var mekyaHandshakeTimeout = N.HandshakeTimeout
 
 var errMekyaSessionLimit = errors.New("mekya: active session limit reached")
 
@@ -111,6 +189,7 @@ type server struct {
 	ctx          context.Context
 	cfg          Config
 	packetConn   *wrappedPacketConn
+	openMu       sync.Mutex // serializes creating and evicting sessions
 	sessions     sync.Map
 	sessionCount atomic.Int64
 }
@@ -131,6 +210,7 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid session id", http.StatusBadRequest)
 		return
 	}
+	N.FinishHandshake(r.Context())
 	body, err := readMekyaRequestBody(r.Body, s.cfg.MaxRequestSize)
 	if err != nil {
 		status := http.StatusBadRequest
@@ -157,7 +237,7 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if loaded {
 		session = existing.(*serverSession)
 	} else {
-		session, err = s.getSession(sessionID, parseRemoteAddr(r.RemoteAddr))
+		session, err = s.openSession(sessionID, parseRemoteAddr(r.RemoteAddr))
 		if err != nil {
 			status := http.StatusInternalServerError
 			if errors.Is(err, errMekyaSessionLimit) {
@@ -167,7 +247,7 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	session.touch()
+	session.touchIfValidated()
 	if packetCount > 0 {
 		if err := session.ingest(r.Context(), body); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
@@ -196,9 +276,11 @@ func readMekyaRequestBody(body io.ReadCloser, limit int) ([]byte, error) {
 	return data, nil
 }
 
+// validatePacketBundleBody checks the framing of body and returns how many of
+// its packets carry data.
 func validatePacketBundleBody(body []byte) (int, error) {
 	count := 0
-	for offset := 0; offset < len(body); count++ {
+	for offset := 0; offset < len(body); {
 		if len(body)-offset < packetBundleOverhead {
 			return 0, io.ErrUnexpectedEOF
 		}
@@ -208,8 +290,42 @@ func validatePacketBundleBody(body []byte) (int, error) {
 			return 0, io.ErrUnexpectedEOF
 		}
 		offset += length
+		if length > 0 {
+			count++
+		}
 	}
 	return count, nil
+}
+
+// openSession returns the session for sessionID and creates it when needed. At
+// the session limit the oldest unvalidated session makes room, so
+// errMekyaSessionLimit is only returned when every session is validated.
+func (s *server) openSession(sessionID []byte, remoteAddr *net.TCPAddr) (*serverSession, error) {
+	s.openMu.Lock()
+	defer s.openMu.Unlock()
+	session, err := s.getSession(sessionID, remoteAddr)
+	if errors.Is(err, errMekyaSessionLimit) && s.evictOldestUnvalidated() {
+		session, err = s.getSession(sessionID, remoteAddr)
+	}
+	return session, err
+}
+
+// evictOldestUnvalidated closes the unvalidated session that was created first
+// and reports whether there was one.
+func (s *server) evictOldestUnvalidated() bool {
+	var oldest *serverSession
+	s.sessions.Range(func(_, value any) bool {
+		session := value.(*serverSession)
+		if !session.validated.Load() && (oldest == nil || session.createdAt.Before(oldest.createdAt)) {
+			oldest = session
+		}
+		return true
+	})
+	if oldest == nil {
+		return false
+	}
+	_ = oldest.Close()
+	return true
 }
 
 func (s *server) getSession(sessionID []byte, remoteAddr *net.TCPAddr) (*serverSession, error) {
@@ -238,6 +354,7 @@ func (s *server) getSession(sessionID []byte, remoteAddr *net.TCPAddr) (*serverS
 		ctx:                            sessionCtx,
 		cancel:                         cancel,
 		sessionID:                      append([]byte(nil), sessionID...),
+		createdAt:                      time.Now(),
 		remoteAddr:                     remoteAddr,
 		server:                         s,
 		writerChan:                     make(chan []byte, s.cfg.PacketWritingBuffer),
@@ -247,6 +364,7 @@ func (s *server) getSession(sessionID []byte, remoteAddr *net.TCPAddr) (*serverS
 		maxSimultaneousWriteConnection: s.cfg.MaxSimultaneousWriteConnection,
 	}
 	session.touch()
+	session.notePacket()
 	actual, loaded := s.sessions.LoadOrStore(key, session)
 	if loaded {
 		s.sessionCount.Add(-1)
@@ -280,11 +398,21 @@ func (s *server) reapLoop() {
 	}
 }
 
+// reapInactive closes the sessions that were idle for longer than idle, or than
+// mekyaUnvalidatedSessionIdle when that is shorter and the session has not been
+// validated. Sessions whose connection has ended only stay for
+// mekyaFinishedSessionIdle.
 func (s *server) reapInactive(now time.Time, idle time.Duration) {
-	cutoff := now.Add(-idle).UnixNano()
+	validatedCutoff := now.Add(-idle).UnixNano()
+	unvalidatedCutoff := now.Add(-min(idle, mekyaUnvalidatedSessionIdle)).UnixNano()
+	finishedCutoff := now.Add(-min(idle, mekyaFinishedSessionIdle)).UnixNano()
 	s.sessions.Range(func(_, value any) bool {
 		session := value.(*serverSession)
-		if session.lastActivity.Load() < cutoff {
+		cutoff := unvalidatedCutoff
+		if session.validated.Load() {
+			cutoff = validatedCutoff
+		}
+		if session.lastActivity.Load() < cutoff || session.finishedBefore(finishedCutoff) {
 			_ = session.Close()
 		}
 		return true
@@ -302,6 +430,7 @@ type serverSession struct {
 	ctx                            context.Context
 	cancel                         context.CancelFunc
 	sessionID                      []byte
+	createdAt                      time.Time
 	remoteAddr                     *net.TCPAddr
 	server                         *server
 	writerChan                     chan []byte
@@ -312,11 +441,59 @@ type serverSession struct {
 	writingMu                      sync.Mutex
 	writingConns                   []*writingConnection
 	lastActivity                   atomic.Int64
+	lastPacket                     atomic.Int64 // last packet received or sent, polling does not count
+	validated                      atomic.Bool  // the layer above authenticated the peer
+	connClosed                     atomic.Bool  // the layer above closed the connection
 	closeOnce                      sync.Once
 }
 
 func (s *serverSession) touch() {
 	s.lastActivity.Store(time.Now().UnixNano())
+}
+
+// touchIfValidated records activity that proves nothing about the peer, such as
+// polling and outgoing packets. Before validation only received packets keep a
+// session alive.
+func (s *serverSession) touchIfValidated() {
+	if s.validated.Load() {
+		s.touch()
+	}
+}
+
+func (s *serverSession) setValidated() {
+	s.touch()
+	s.validated.Store(true)
+}
+
+// markValidated records that the layer above authenticated the peer. When a
+// session is evicted before that, the next packet of the peer opens a new one
+// with the same ID while the mKCP connection may live on. The session that holds
+// the ID now is therefore marked as well.
+func (s *serverSession) markValidated() {
+	s.setValidated()
+	if current, ok := s.server.sessions.Load(string(s.sessionID)); ok {
+		current.(*serverSession).setValidated()
+	}
+}
+
+func (s *serverSession) notePacket() {
+	s.lastPacket.Store(time.Now().UnixNano())
+}
+
+// markConnClosed records that the layer above closed the connection. As in
+// markValidated, the session that holds the ID now is marked as well.
+func (s *serverSession) markConnClosed() {
+	s.connClosed.Store(true)
+	if current, ok := s.server.sessions.Load(string(s.sessionID)); ok {
+		current.(*serverSession).connClosed.Store(true)
+	}
+}
+
+// finishedBefore reports whether the layer above closed the connection and mKCP
+// has exchanged no packet since cutoff. Another connection that uses the same
+// session keeps it open with its own packets.
+func (s *serverSession) finishedBefore(cutoff int64) bool {
+	return s.connClosed.Load() && s.lastPacket.Load() < cutoff
 }
 
 func (s *serverSession) ingest(ctx context.Context, body []byte) error {
@@ -326,6 +503,9 @@ func (s *serverSession) ingest(ctx context.Context, body []byte) error {
 		if err != nil {
 			return err
 		}
+		if len(packet) == 0 {
+			continue
+		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -333,6 +513,7 @@ func (s *serverSession) ingest(ctx context.Context, body []byte) error {
 			return s.ctx.Err()
 		case s.readerChan <- packet:
 			s.touch()
+			s.notePacket()
 		}
 	}
 	return nil
@@ -427,11 +608,13 @@ func (s *serverSession) Read(p []byte) (int, error) {
 
 func (s *serverSession) Write(p []byte) (int, error) {
 	packet := append([]byte(nil), p...)
+	// A packet dropped below still shows that mKCP has not finished.
+	s.notePacket()
 	select {
 	case <-s.ctx.Done():
 		return 0, s.ctx.Err()
 	case s.writerChan <- packet:
-		s.touch()
+		s.touchIfValidated()
 		return len(p), nil
 	default:
 		return len(p), nil
@@ -470,6 +653,7 @@ func (s *serverSession) String() string {
 
 var (
 	_ net.Listener       = (*Listener)(nil)
+	_ net.Conn           = (*serverConn)(nil)
 	_ net.Addr           = (*serverSession)(nil)
 	_ io.ReadWriteCloser = (*serverSession)(nil)
 )

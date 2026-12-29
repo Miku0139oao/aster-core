@@ -25,6 +25,10 @@ import (
 	"github.com/metacubex/tls"
 )
 
+// handshakeTimeout is how long a connection may take to send the first byte,
+// which selects the protocol. Tests shorten it.
+var handshakeTimeout = N.HandshakeTimeout
+
 type Listener struct {
 	listener net.Listener
 	addr     string
@@ -190,12 +194,15 @@ func (c *prefixConn) WriterReplaceable() bool {
 }
 
 func handleConn(conn net.Conn, tunnel C.Tunnel, store auth.AuthStore, additions ...inbound.Addition) {
+	finishHandshake := N.SetHandshakeDeadline(conn, handshakeTimeout)
 	var head [1]byte
 	_, err := io.ReadFull(conn, head[:])
 	if err != nil {
 		_ = conn.Close()
 		return
 	}
+	// Each protocol handler sets its own deadline for the rest of the handshake.
+	finishHandshake()
 
 	prefixed := &prefixConn{Conn: conn, head: head[0]}
 	switch head[0] {

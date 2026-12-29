@@ -17,13 +17,14 @@ import (
 	"github.com/Miku0139oao/aster-core/component/proxydialer"
 	"github.com/Miku0139oao/aster-core/component/resolver"
 	"github.com/Miku0139oao/aster-core/component/slowdown"
+	"github.com/Miku0139oao/aster-core/component/wgbind"
 	C "github.com/Miku0139oao/aster-core/constant"
+	"github.com/Miku0139oao/aster-core/constant/features"
 	"github.com/Miku0139oao/aster-core/dns"
 	"github.com/Miku0139oao/aster-core/log"
 
 	amneziav3 "github.com/metacubex/amneziawg-go/device"
 	amnezia "github.com/metacubex/amneziawg-go/device_v1"
-	wireguard "github.com/metacubex/sing-wireguard"
 	"github.com/metacubex/sing/common/debug"
 	E "github.com/metacubex/sing/common/exceptions"
 	M "github.com/metacubex/sing/common/metadata"
@@ -37,7 +38,7 @@ type wireguardGoDevice interface {
 
 type WireGuard struct {
 	*Base
-	bind      *wireguard.ClientBind
+	bind      *wgbind.Bind
 	device    wireguardGoDevice
 	tunDevice wireguardDevice
 	resolver  resolver.Resolver
@@ -210,7 +211,7 @@ func NewWireGuard(option WireGuardOption) (*WireGuard, error) {
 		}
 	}
 	outbound.runCtx, outbound.runCancel = context.WithCancel(context.Background())
-	outbound.bind = wireguard.NewClientBind(outbound.runCtx, wgSingErrorHandler{outbound.Name()}, singDialer, isConnect, outbound.connectAddr.AddrPort(), reserved)
+	outbound.bind = wgbind.New(outbound.runCtx, wgSingErrorHandler{outbound.Name()}, singDialer, isConnect, outbound.connectAddr.AddrPort(), reserved)
 
 	var err error
 	outbound.localPrefixes, err = option.Prefixes()
@@ -382,6 +383,7 @@ func (w *WireGuard) init0(ctx context.Context) (err error) {
 		w.initErr = E.Cause(err, "create WireGuard device")
 		return w.initErr
 	}
+	tunDevice = limitDeviceBatch(tunDevice, features.WithLowMemory)
 
 	logger := &device.Logger{
 		Verbosef: func(format string, args ...interface{}) {

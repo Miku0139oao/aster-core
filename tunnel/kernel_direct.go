@@ -32,7 +32,20 @@ func (t tunnel) ClassifyKernelDirect(baseMetadata C.Metadata, host string, addr 
 	metadata.NetWork = C.TCP
 	metadata.Type = C.TUN
 	unsafeProxyRuleBefore := false
-	for _, wrappedRule := range getRules(metadata, state) {
+	// This evaluation is not a connection, so it leaves the statistics alone.
+	rules, _, index := getRules(metadata, state)
+	for i := 0; i < len(rules); i++ {
+		if len(index) != 0 && i == index[0].start {
+			// The index only holds DOMAIN and DOMAIN-SUFFIX rules. They are safe, so
+			// the ones skipped here could not have set unsafeProxyRuleBefore.
+			i = index[0].next(metadata.RuleHost())
+			index = index[1:]
+			if i == len(rules) {
+				break
+			}
+		}
+
+		wrappedRule := rules[i]
 		if wrapper, ok := wrappedRule.(C.RuleWrapper); ok && wrapper.IsDisabled() {
 			continue
 		}

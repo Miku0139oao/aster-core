@@ -133,10 +133,11 @@ aster-core@.service
 
 ## Windows
 
-下載 `.zip`，例如 `aster-core-windows-amd64-v1-alpha-main-<sha>.zip` 或 `aster-core-windows-arm64-alpha-main-<sha>.zip`。解壓後是 `aster-core.exe`：
+下載 `.zip`，例如 `aster-core-windows-amd64-v1-alpha-main-<sha>.zip` 或 `aster-core-windows-arm64-alpha-main-<sha>.zip`。解壓後的檔名帶有架構，例如 `aster-core-windows-amd64-v1.exe`，以下改名成 `aster-core.exe`：
 
 ```powershell
 Expand-Archive .\aster-core-windows-amd64-v1-alpha-main-<sha>.zip -DestinationPath .
+Rename-Item .\aster-core-windows-amd64-v1.exe aster-core.exe
 .\aster-core.exe -v
 ```
 
@@ -240,6 +241,16 @@ Get-FileHash .\aster-core-windows-amd64-v1-alpha-main-<sha>.zip -Algorithm SHA25
 ```
 
 清單格式是 `SHA256  ./<檔名>`。目標檔名必須剛好出現一次。
+
+### 驗證建置來源（選用）
+
+checksum 只能確認下載沒有損壞。要確認檔案是由本專案的 GitHub workflow 建置，請安裝並登入 [GitHub CLI](https://cli.github.com/)，再執行：
+
+```sh
+gh attestation verify aster-core-linux-amd64-v1-alpha-main-<sha>.gz -R Miku0139oao/aster-core
+```
+
+`.gz`、`.zip`、`.deb`、`.rpm`、`.pkg.tar.zst`、`.tar.gz` 與 `checksums.txt` 都可以這樣驗證；`version.txt` 沒有證明。證明存放在 GitHub，不是 Release 裡的檔案。加入這個流程之前發布的版本沒有證明；滾動的 `Prerelease-main` 若遇到簽章服務中斷，也可能沒有。
 
 ## 下載之後
 

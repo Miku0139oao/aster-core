@@ -508,9 +508,8 @@ func TestQUICPacketNumbers(t *testing.T) {
 		cryptoFrame = append(cryptoFrame, clientHello...)
 		valid, _ := makeProtectedQUICInitialPacket(t, destConnID, &key, 1, 1, cryptoFrame)
 
-		// The oversized Initial would need more scratch space than the pooled
-		// cache provides. It is skipped instead of panicking, and the Initial
-		// coalesced after it is still decrypted and completes sniffing.
+		// An Initial above the size limit is skipped, and the Initial coalesced
+		// after it is still decrypted and completes sniffing.
 		oversized := makeOversizedQUICInitial(t, destConnID, capacity+6)
 		require.NoError(t, sender.readQUICData(append(oversized, valid...)))
 		assert.Equal(t, "example.com", sender.result)

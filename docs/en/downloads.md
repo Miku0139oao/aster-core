@@ -95,7 +95,7 @@ x86-64 assets are built with Go `GOAMD64` levels. A higher level needs a newer i
 | Asset suffix | Meaning | When to use it |
 | --- | --- | --- |
 | `amd64-v1` | Baseline x86-64, widest compatibility | **Default.** Unknown CPUs, older hosts, most OpenWrt x86 boxes |
-| `amd64-compatible` | Same as `amd64-v1` (`GOAMD64=v1`) | Legacy name, planned for removal; new downloads should use `amd64-v1` |
+| `amd64-compatible` | Same as `amd64-v1` (`GOAMD64=v1`) | Still produced; new downloads should use the clearer `amd64-v1` |
 | `amd64-v2` | Needs SSE4.2, POPCNT, and related features | Only after you confirm the CPU |
 | `amd64-v3` | Needs AVX / AVX2 / BMI and related features | Only on confirmed newer desktop or server CPUs |
 | Bare `amd64` (no suffix) | **Also v3, not generic x86-64** | Only when you intentionally want v3 |
@@ -129,14 +129,15 @@ aster-core.service
 aster-core@.service
 ```
 
-Package and systemd details: [Linux packages and systemd](/en/deployment/linux). Building a production unit from a raw binary: [Linux VPS deployment](/en/tutorials/linux-production). That tutorial still shows a `vX.Y.Z` placeholder; until an official `v*` exists, substitute the `alpha-main-<sha>` asset name from `Prerelease-main`.
+Package and systemd details: [Linux packages and systemd](/en/deployment/linux). Building a production unit from a raw binary: [Linux VPS deployment](/en/tutorials/linux-production). There is no official numbered release yet, so that tutorial uses `Prerelease-main` and the `alpha-main-<sha>` build ID listed in its `version.txt`.
 
 ## Windows
 
-Download a `.zip` such as `aster-core-windows-amd64-v1-alpha-main-<sha>.zip` or `aster-core-windows-arm64-alpha-main-<sha>.zip`. The archive contains `aster-core.exe`:
+Download a `.zip` such as `aster-core-windows-amd64-v1-alpha-main-<sha>.zip` or `aster-core-windows-arm64-alpha-main-<sha>.zip`. The extracted file name includes the architecture, for example `aster-core-windows-amd64-v1.exe`; the commands below rename it to `aster-core.exe`:
 
 ```powershell
 Expand-Archive .\aster-core-windows-amd64-v1-alpha-main-<sha>.zip -DestinationPath .
+Rename-Item .\aster-core-windows-amd64-v1.exe aster-core.exe
 .\aster-core.exe -v
 ```
 
@@ -240,6 +241,16 @@ Get-FileHash .\aster-core-windows-amd64-v1-alpha-main-<sha>.zip -Algorithm SHA25
 ```
 
 The list format is `SHA256  ./<filename>`. The target name must appear exactly once.
+
+### Verify build provenance (optional)
+
+A checksum only shows that the download is intact. To confirm that a file was built by this repository’s GitHub workflow, install and sign in to the [GitHub CLI](https://cli.github.com/), then run:
+
+```sh
+gh attestation verify aster-core-linux-amd64-v1-alpha-main-<sha>.gz -R Miku0139oao/aster-core
+```
+
+This works for `.gz`, `.zip`, `.deb`, `.rpm`, `.pkg.tar.zst`, `.tar.gz`, and `checksums.txt`; `version.txt` has no attestation. Attestations are stored by GitHub, not as release files. Versions published before this process have none, and the rolling `Prerelease-main` may lack one if the signing service was unavailable.
 
 ## After download
 

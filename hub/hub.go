@@ -1,6 +1,8 @@
 package hub
 
 import (
+	"sync/atomic"
+
 	"github.com/Miku0139oao/aster-core/config"
 	"github.com/Miku0139oao/aster-core/hub/executor"
 	"github.com/Miku0139oao/aster-core/hub/route"
@@ -51,8 +53,20 @@ func WithSecret(secret string) Option {
 	}
 }
 
+// applied is set by the first ApplyConfig call of the program.
+var applied atomic.Bool
+
 // ApplyConfig dispatch configure to all parts include ExternalController
 func ApplyConfig(cfg *config.Config) error {
+	if applied.CompareAndSwap(false, true) {
+		// Loading the providers can take minutes when a download is slow, and the
+		// API is what shows the progress. The controller is not created again
+		// afterwards, because that would disconnect its clients.
+		log.SetLevel(cfg.General.LogLevel)
+		executor.UpdateSocketOptions(cfg.General)
+		applyRoute(cfg)
+		return executor.ApplyConfig(cfg, true)
+	}
 	// The controller has to come up even when inbound management failed, otherwise
 	// the failure cannot be inspected or repaired through the API.
 	err := executor.ApplyConfig(cfg, true)
@@ -80,10 +94,12 @@ func applyRoute(cfg *config.Config) {
 			AllowOrigins:        cfg.Controller.Cors.AllowOrigins,
 			AllowPrivateNetwork: cfg.Controller.Cors.AllowPrivateNetwork,
 		},
+		AsterConfigured: cfg.Aster != nil,
 	})
 }
 
-// Parse call at the beginning of mihomo
+// Parse call at the beginning of mihomo. A configuration that could not be read
+// or parsed is reported as *executor.ParseError; nothing was changed then.
 func Parse(configBytes []byte, options ...Option) error {
 	var cfg *config.Config
 	var err error
@@ -95,9 +111,14 @@ func Parse(configBytes []byte, options ...Option) error {
 	}
 
 	if err != nil {
+		err = &executor.ParseError{Err: err}
+		executor.RecordApply(err)
 		return err
 	}
 
+	// Reloads through the API do not get the options, so they are compared with
+	// what the configuration itself says.
+	executor.SetControllerBaseline(cfg)
 	for _, option := range options {
 		option(cfg)
 	}

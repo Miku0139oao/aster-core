@@ -17,7 +17,7 @@ case "$TARGETPLATFORM" in
         arch="riscv64"
         ;;
     *)
-        echo "Unknown architecture"
+        echo "Unknown architecture: ${TARGETPLATFORM:-TARGETPLATFORM is not set}" >&2
         exit 1
         ;;
 esac

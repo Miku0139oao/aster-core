@@ -1,13 +1,159 @@
 package provider
 
 import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/Miku0139oao/aster-core/common/utils"
+	"github.com/Miku0139oao/aster-core/component/resource"
 	C "github.com/Miku0139oao/aster-core/constant"
 	P "github.com/Miku0139oao/aster-core/constant/provider"
+	tunnelPkg "github.com/Miku0139oao/aster-core/tunnel"
 )
+
+func TestRuleSetProviderReportsLastError(t *testing.T) {
+	SetTunnel(tunnelPkg.Tunnel)
+	t.Cleanup(func() { SetTunnel(nil) })
+
+	var available atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if !available.Load() {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		_, _ = w.Write([]byte("payload:\n  - example.com\n"))
+	}))
+	t.Cleanup(server.Close)
+
+	vehicle := resource.NewHTTPVehicle(server.URL, filepath.Join(t.TempDir(), "rules.yaml"), "", nil, resource.DefaultHttpTimeout, 0)
+	provider := NewRuleSetProvider("last-error", P.Domain, P.YamlRule, 0, vehicle, nil, nil, nil)
+	t.Cleanup(func() { _ = provider.(*RuleSetProvider).Close() })
+	state := func() map[string]any {
+		t.Helper()
+		encoded, err := json.Marshal(provider)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fields := map[string]any{}
+		if err := json.Unmarshal(encoded, &fields); err != nil {
+			t.Fatal(err)
+		}
+		return fields
+	}
+
+	if lastError, ok := state()["lastError"]; ok {
+		t.Fatalf("lastError is %q before the first load", lastError)
+	}
+	err := provider.Update()
+	if err == nil {
+		t.Fatal("the update succeeded without a rule-set")
+	}
+	if lastError := state()["lastError"]; lastError != err.Error() {
+		t.Fatalf("lastError is %q, want %q", lastError, err.Error())
+	}
+
+	available.Store(true)
+	if err := provider.Update(); err != nil {
+		t.Fatal(err)
+	}
+	fields := state()
+	if lastError, ok := fields["lastError"]; ok {
+		t.Fatalf("lastError is still %q after a successful update", lastError)
+	}
+	if fields["ruleCount"] != float64(1) {
+		t.Fatalf("ruleCount is %v, want 1", fields["ruleCount"])
+	}
+}
+
+var errProviderTestRefused = errors.New("connection refused")
+
+// providerTestVehicle is an HTTP vehicle that can be switched on and off. It
+// stores the downloaded rule-set in a real file.
+type providerTestVehicle struct {
+	path      string
+	available atomic.Bool
+	reads     atomic.Int32
+}
+
+func (v *providerTestVehicle) Read(context.Context, utils.HashType) ([]byte, utils.HashType, error) {
+	v.reads.Add(1)
+	if !v.available.Load() {
+		return nil, utils.HashType{}, errProviderTestRefused
+	}
+	buf := []byte("payload:\n  - example.com\n")
+	return buf, utils.MakeHash(buf), nil
+}
+func (v *providerTestVehicle) Write(buf []byte) error { return os.WriteFile(v.path, buf, 0o600) }
+func (v *providerTestVehicle) Path() string           { return v.path }
+func (v *providerTestVehicle) Url() string            { return "" }
+func (v *providerTestVehicle) Proxy() string          { return "" }
+func (v *providerTestVehicle) Type() P.VehicleType    { return P.HTTP }
+
+func TestReloadKeepsRuleSetLoadedAfterFailedInitial(t *testing.T) {
+	SetTunnel(tunnelPkg.Tunnel)
+	t.Cleanup(func() { SetTunnel(nil) })
+
+	tests := []struct {
+		name string
+		load func(t *testing.T, provider *RuleSetProvider)
+	}{
+		{"background retry", func(*testing.T, *RuleSetProvider) {
+			synctest.Sleep(time.Minute) // longer than the wait before the only retry
+		}},
+		{"manual update", func(t *testing.T, provider *RuleSetProvider) {
+			if err := provider.Update(); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				vehicle := &providerTestVehicle{path: filepath.Join(t.TempDir(), "rules.yaml")}
+				provider := NewRuleSetProvider("late", P.Domain, P.YamlRule, 0, vehicle, nil, nil, nil).(*RuleSetProvider)
+				defer func() {
+					if err := provider.Close(); err != nil {
+						t.Error(err)
+					}
+					synctest.Wait()
+				}()
+
+				if err := provider.Prefetch(); !errors.Is(err, errProviderTestRefused) {
+					t.Fatalf("Prefetch error = %v, want %v", err, errProviderTestRefused)
+				}
+				if err := provider.Initial(); !errors.Is(err, errProviderTestRefused) {
+					t.Fatalf("Initial error = %v, want %v", err, errProviderTestRefused)
+				}
+
+				vehicle.available.Store(true)
+				tc.load(t, provider)
+				if reads, count := vehicle.reads.Load(), provider.Count(); reads != 2 || count != 1 {
+					t.Fatalf("reads = %d, rules = %d, want 2, 1", reads, count)
+				}
+
+				// A reload calls Initial again. It must not download the rule-set
+				// once more, which would also fail now.
+				vehicle.available.Store(false)
+				if err := provider.Initial(); err != nil {
+					t.Fatalf("Initial after the rule-set was loaded: %v", err)
+				}
+				if reads, count := vehicle.reads.Load(), provider.Count(); reads != 2 || count != 1 {
+					t.Fatalf("after the reload: reads = %d, rules = %d, want 2, 1", reads, count)
+				}
+			})
+		})
+	}
+}
 
 type providerTestStrategy struct{ match bool }
 

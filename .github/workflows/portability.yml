@@ -1,0 +1,104 @@
+name: Portability
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - "docs/**"
+      - "README.md"
+      - "README.zh-TW.md"
+      - "UPSTREAM.md"
+      - "NOTICE.md"
+      - "openwrt/**"
+      - ".github/ISSUE_TEMPLATE/**"
+  pull_request:
+    branches:
+      - main
+    paths-ignore:
+      - "docs/**"
+      - "README.md"
+      - "README.zh-TW.md"
+      - "UPSTREAM.md"
+      - "NOTICE.md"
+      - "openwrt/**"
+      - ".github/ISSUE_TEMPLATE/**"
+
+permissions:
+  contents: read
+
+# Superseded pull request runs are worth cancelling; runs on main are not.
+concurrency:
+  group: "${{ github.workflow }}-${{ github.ref }}"
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  macos:
+    # macos-latest (arm64) frequently sat queued until GitHub cancelled the
+    # job ("not acquired by Runner ... after multiple attempts") during
+    # arm64 capacity crunches, failing otherwise-green runs. The Intel
+    # image exercises the same darwin/amd64 paths without that queue.
+    runs-on: macos-26-intel
+    timeout-minutes: 30
+    env:
+      CGO_ENABLED: 0
+      GOTOOLCHAIN: local
+      SKIP_INTEROP_TEST: 1
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - id: go
+        uses: ./.github/actions/setup-go-cached
+        with:
+          scope: test-macos
+
+      - name: Remove inbound tests on macOS
+        run: rm -f listener/inbound/*_test.go
+
+      - name: Test
+        run: go test ./... -count=1
+
+      - name: Save build cache
+        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go.outputs.build-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.go.outputs.build-path }}
+          key: ${{ steps.go.outputs.build-key }}
+
+      - name: Save module cache
+        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go.outputs.mod-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.go.outputs.mod-path }}
+          key: ${{ steps.go.outputs.mod-key }}
+
+  # Cross compile before merging. main's build caches are readable from pull
+  # requests, so this normally only recompiles this repository's packages.
+  compile:
+    if: ${{ github.event_name == 'pull_request' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        group:
+          - linux-386-armv5 # 32-bit: constant overflow, 64-bit atomic alignment
+          - others-arm64 # darwin, windows and freebsd files
+    env:
+      GOTOOLCHAIN: local
+      CHECK_ONLY: 1
+      VERSION: pull-request
+      PACKAGE_VERSION: 0.0.0
+      BUILDTIME: "1970-01-01T00:00:00Z"
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-go-cached
+        with:
+          scope: build-${{ matrix.group }}
+
+      - run: bash .github/scripts/build-group.sh "${{ matrix.group }}"

@@ -88,34 +88,52 @@ func (r *KeyMethod2Record) MarshalClient() ([]byte, error) {
 }
 
 func ParseServerKeyMethod2Record(packet []byte) (*KeyMethod2Record, error) {
-	// Validate the fixed prefix as soon as it is available so non-key-method
-	// control strings (for example AUTH_FAILED) fail fast instead of looking
-	// like a truncated record.
+	record, _, err := parseServerKeyMethod2Record(packet)
+	return record, err
+}
+
+// parseServerKeyMethod2Record parses the record at the start of packet. size is
+// the length of the record; control messages may follow it. The error matches
+// errKeyMethod2Truncated when more bytes are needed.
+func parseServerKeyMethod2Record(packet []byte) (record *KeyMethod2Record, size int, err error) {
+	// Check the first bytes as soon as they are there. A server that sends
+	// something else may not send anything more.
 	if len(packet) >= 4 && binary.BigEndian.Uint32(packet[:4]) != 0 {
-		return nil, errors.New("invalid key method 2 prefix")
+		return nil, 0, errors.New("invalid key method 2 prefix")
 	}
 	if len(packet) >= 5 && packet[4]&0x0f != KeyMethod2 {
-		return nil, fmt.Errorf("unsupported key method %d", packet[4])
-	}
-	if len(packet) < 4+1+keySourceRandomSize*2 {
-		return nil, errKeyMethodTruncated
+		return nil, 0, fmt.Errorf("unsupported key method %d", packet[4])
 	}
 	offset := 5
-	record := &KeyMethod2Record{}
-	copy(record.Sources.Server.Random1[:], packet[offset:offset+keySourceRandomSize])
-	offset += keySourceRandomSize
-	copy(record.Sources.Server.Random2[:], packet[offset:offset+keySourceRandomSize])
-	offset += keySourceRandomSize
+	if len(packet) < offset+keySourceRandomSize*2 {
+		return nil, 0, errKeyMethod2Truncated
+	}
+	record = &KeyMethod2Record{}
+	offset += copy(record.Sources.Server.Random1[:], packet[offset:])
+	offset += copy(record.Sources.Server.Random2[:], packet[offset:])
 
-	var err error
 	record.Options, offset, err = readOpenVPNString(packet, offset)
 	if err != nil {
-		return nil, fmt.Errorf("read options: %w", err)
+		return nil, 0, fmt.Errorf("read options: %w", err)
 	}
-	record.Username, offset, _ = readOpenVPNString(packet, offset)
-	record.Password, offset, _ = readOpenVPNString(packet, offset)
-	record.PeerInfo, _, _ = readOpenVPNString(packet, offset)
-	return record, nil
+	for _, field := range []*string{&record.Username, &record.Password, &record.PeerInfo} {
+		if !hasKeyMethod2String(packet[offset:]) {
+			break
+		}
+		*field, offset, err = readOpenVPNString(packet, offset)
+		if err != nil {
+			return nil, 0, fmt.Errorf("read user name, password and peer info: %w", err)
+		}
+	}
+	return record, offset, nil
+}
+
+// hasKeyMethod2String reports whether the record goes on in rest. Some servers
+// leave out the strings after the options. Then there is nothing more, or a
+// control message, which starts with a capital letter. As the length of a string
+// that would be 16 KiB or more, far beyond what a peer accepts.
+func hasKeyMethod2String(rest []byte) bool {
+	return len(rest) > 0 && rest[0] < 'A'
 }
 
 func DeriveClientKeyMaterial(sources KeySource2, clientSession, serverSession SessionID, cipherKeyLen int) (*KeyMaterial, error) {
@@ -232,7 +250,7 @@ func appendOpenVPNString(out []byte, s string) []byte {
 
 func readOpenVPNString(packet []byte, offset int) (string, int, error) {
 	if offset+2 > len(packet) {
-		return "", offset, ioStringEOF
+		return "", offset, errKeyMethod2Truncated
 	}
 	size := int(binary.BigEndian.Uint16(packet[offset : offset+2]))
 	offset += 2
@@ -240,7 +258,7 @@ func readOpenVPNString(packet []byte, offset int) (string, int, error) {
 		return "", offset, nil
 	}
 	if offset+size > len(packet) {
-		return "", offset, ioStringEOF
+		return "", offset, errKeyMethod2Truncated
 	}
 	raw := packet[offset : offset+size]
 	offset += size
@@ -250,12 +268,8 @@ func readOpenVPNString(packet []byte, offset int) (string, int, error) {
 	return string(raw), offset, nil
 }
 
-var (
-	ioStringEOF = errors.New("openvpn string truncated")
-	// errKeyMethodTruncated reports that a key method 2 record did not yet
-	// contain the fixed header; more TLS data may complete it.
-	errKeyMethodTruncated = errors.New("key method 2 packet too short")
-)
+// errKeyMethod2Truncated means that a key method 2 record is not complete yet.
+var errKeyMethod2Truncated = errors.New("key method 2 record truncated")
 
 func openvpnPRF(secret []byte, label string, clientSeed, serverSeed, clientSession, serverSession []byte, out []byte) error {
 	seed := make([]byte, 0, len(label)+len(clientSeed)+len(serverSeed)+len(clientSession)+len(serverSession))

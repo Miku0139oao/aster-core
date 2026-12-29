@@ -1,0 +1,53 @@
+# Builds an image from a published release and runs it. Go is not needed.
+# In this directory, put your configuration at config/config.yaml, then run:
+#
+#   docker compose up -d --build
+#
+# Prerelease-main moves with every push to main, so two builds can contain
+# different versions. In production, record the digest of the image you tested:
+#
+#   docker image inspect --format '{{.Id}}' aster-core:local
+
+name: aster-core
+
+services:
+  aster-core:
+    build:
+      context: .
+      dockerfile: Dockerfile.release
+      args:
+        # Override with ASTER_TAG in the environment or in .env.
+        ASTER_TAG: ${ASTER_TAG:-Prerelease-main}
+        # Optional mirror and fixed hashes, see fetch-geodata.sh.
+        # GEODATA_BASE: https://mirror.example/geodata
+        # GEODATA_SHA256_GEOIP_METADB: ""
+        # GEODATA_SHA256_GEOSITE_DAT: ""
+        # GEODATA_SHA256_GEOIP_DAT: ""
+    image: aster-core:local
+    restart: unless-stopped
+    # Docker Desktop does not match native Linux here. There, replace this line
+    # with "ports" and set allow-lan: true in config.yaml.
+    network_mode: host
+    volumes:
+      - ./config:/root/.config/mihomo
+
+    # TUN and transparent proxying need more privileges:
+    # cap_add:
+    #   - NET_ADMIN
+    # devices:
+    #   - /dev/net/tun:/dev/net/tun
+
+    # Optional health check. It needs external-controller: 127.0.0.1:9090 in
+    # config.yaml and always fails without a controller, so it is off by
+    # default. Put CONTROLLER_SECRET (the value of "secret") in .env; anyone
+    # who may run "docker inspect" can read it.
+    # environment:
+    #   CONTROLLER_SECRET: ${CONTROLLER_SECRET:-}
+    # healthcheck:
+    #   test:
+    #     - CMD-SHELL
+    #     - 'wget -q -T 5 -O /dev/null --header "Authorization: Bearer $$CONTROLLER_SECRET" http://127.0.0.1:9090/version'
+    #   interval: 30s
+    #   timeout: 10s
+    #   retries: 3
+    #   start_period: 60s

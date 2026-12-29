@@ -134,9 +134,9 @@ func TestReadPushReplyReturnsErrors(t *testing.T) {
 		wantErr    string
 	}{
 		{"valid", []byte("PUSH_REPLY,ifconfig 10.8.0.2 255.255.255.0\x00"), false, ""},
-		{"auth failed", []byte("AUTH_FAILED\x00"), false, "unexpected openvpn push message"},
-		{"exit", []byte("EXIT\x00"), false, "unexpected openvpn push message"},
-		{"truncated eof", []byte("PUSH_REPLY,ifconfig 10.8.0.2 255.255.255.0"), true, "truncated control message"},
+		{"auth failed", []byte("AUTH_FAILED\x00"), false, "openvpn authentication failed"},
+		{"exit", []byte("EXIT\x00"), false, "openvpn server terminated the control session"},
+		{"truncated eof", []byte("PUSH_REPLY,ifconfig 10.8.0.2 255.255.255.0"), true, "read push reply"},
 		{"oversized", bytes.Repeat([]byte("PUSH_REPLY,"), 1700), false, "exceeds"},
 	}
 	for _, tc := range tests {
@@ -149,7 +149,8 @@ func TestReadPushReplyReturnsErrors(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			defer cancel()
 			client := &Client{}
-			reply, err := client.readPushReply(ctx, clientConn)
+			client.tlsConn.Store(clientConn)
+			reply, err := client.readPushReply(ctx)
 			if tc.wantErr == "" {
 				if err != nil {
 					t.Fatalf("readPushReply: %v", err)
@@ -180,7 +181,8 @@ func TestReadServerKeyMethodBoundsBufferedPayload(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		client := &Client{}
-		record, err := client.readServerKeyMethod(ctx, clientConn)
+		client.tlsConn.Store(clientConn)
+		record, err := client.readServerKeyMethod(ctx)
 		if err != nil {
 			t.Fatalf("readServerKeyMethod: %v", err)
 		}
@@ -193,7 +195,7 @@ func TestReadServerKeyMethodBoundsBufferedPayload(t *testing.T) {
 	t.Run("oversized", func(t *testing.T) {
 		clientConn, serverConn := newTestTLSConnPair(t)
 		// A header that declares a 65535-byte options string keeps
-		// ParseServerKeyMethod2Record reporting a truncated record while the
+		// parseServerKeyMethod2Record reporting a truncated record while the
 		// stream keeps growing.
 		stream := binary.BigEndian.AppendUint32(nil, 0)
 		stream = append(stream, KeyMethod2)
@@ -205,7 +207,8 @@ func TestReadServerKeyMethodBoundsBufferedPayload(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		client := &Client{}
-		if _, err := client.readServerKeyMethod(ctx, clientConn); err == nil {
+		client.tlsConn.Store(clientConn)
+		if _, err := client.readServerKeyMethod(ctx); err == nil {
 			t.Fatal("expected error for oversized key method 2 record")
 		} else if !strings.Contains(err.Error(), "exceeds") {
 			t.Fatalf("unexpected error: %v", err)

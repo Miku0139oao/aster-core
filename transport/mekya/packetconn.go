@@ -2,7 +2,6 @@ package mekya
 
 import (
 	"context"
-	"io"
 	"net"
 	"os"
 	"sync"
@@ -81,6 +80,7 @@ func (c *wrappedPacketConn) removeSession(session *serverSession) {
 	c.mu.Unlock()
 }
 
+// ReadFrom truncates a packet that does not fit into p.
 func (c *wrappedPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 	select {
 	case <-c.ctx.Done():
@@ -88,11 +88,7 @@ func (c *wrappedPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 	case <-c.deadlines.read.Wait():
 		return 0, nil, os.ErrDeadlineExceeded
 	case packet := <-c.readChan:
-		n := copy(p, packet.data)
-		if n < len(packet.data) {
-			return n, packet.addr, io.ErrShortBuffer
-		}
-		return n, packet.addr, nil
+		return copy(p, packet.data), packet.addr, nil
 	}
 }
 

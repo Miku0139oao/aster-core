@@ -259,13 +259,21 @@ func UConfig(config *tls.Config) *utls.Config {
 	return cfg
 }
 
-// BuildWebsocketHandshakeState it will only send http/1.1 in its ALPN.
+// BuildWebsocketHandshakeState it will only negotiate http/1.1 in its ALPN.
+// config must be the config c was created with.
 // Copy from https://github.com/XTLS/Xray-core/blob/main/transport/internet/tls/tls.go
-func BuildWebsocketHandshakeState(c *UConn) error {
+func BuildWebsocketHandshakeState(c *UConn, config *Config) error {
 	// Build the handshake state. This will apply every variable of the TLS of the
 	// fingerprint in the UConn
 	if err := c.BuildHandshakeState(); err != nil {
 		return err
+	}
+	// With ECH the outer ClientHello keeps the ALPN of the fingerprint. The inner
+	// one takes its ALPN from config when the handshake rebuilds the ClientHello,
+	// and that is the one the server negotiates with.
+	if config.EncryptedClientHelloConfigList != nil {
+		config.NextProtos = []string{"http/1.1"}
+		return nil
 	}
 	// Iterate over extensions and check for utls.ALPNExtension
 	hasALPNExtension := false

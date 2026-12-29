@@ -534,6 +534,7 @@ Query 與 YAML 的對應：
 | `fp` | `client-fingerprint` |
 | `pbk` | `reality-opts.public-key` |
 | `sid` | `reality-opts.short-id` |
+| `support-x25519mlkem768`（選填） | `reality-opts.support-x25519mlkem768` |
 
 如果 password 不是本篇的純 hex，而包含 `@`、`:`、`/`、`?`、`#` 或 `%`，必須先做 URL userinfo percent-encoding，不能直接字串拼接。
 

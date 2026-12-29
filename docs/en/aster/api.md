@@ -36,7 +36,7 @@ The response includes:
 
 ```json
 {
-  "version": "v1.0.0",
+  "version": "alpha-main-<sha7>",
   "api_version": 1,
   "status": "running",
   "started_at": 1785312000000,
@@ -66,6 +66,8 @@ The response includes:
   "inbounds": []
 }
 ```
+
+`version` is `constant.Version`, which is set at build time. It should match `version.txt` from the release you downloaded. Aster has no official `v*` release yet, so the example does not use a made-up SemVer number.
 
 ## Protocols
 
@@ -158,9 +160,39 @@ GET /api/admin/users/{id}
 
 A single-user response includes the credential and an eligible subscription URL. Treat this endpoint’s output as sensitive.
 
+The response has either `subscription_url` or `subscription_url_unavailable`, which explains why there is no address. This also applies to the responses for creating a user, updating a user, and resetting traffic. The user list has neither.
+
+| Code | Meaning |
+| --- | --- |
+| `no_public_base_url` | `aster.public-base-url` is not set |
+| `user_disabled` | The user is disabled |
+| `not_managed` | The listener is not running or is not managed by Aster |
+| `unsupported_protocol` | A share link cannot express the protocol or transport of the listener, for example advanced XHTTP settings |
+| `unsupported_security` | A share link cannot express the security layer of the listener, for example ShadowTLS, ResTLS, JLS, or AnyTLS with neither a certificate nor REALITY |
+| `no_port` | The listener has no usable port |
+
+## Revision
+
+Every listener has its own `revision`. It increases with each change, but not necessarily by one, so do not calculate it yourself.
+
+- **Creating a user, resetting traffic, rotating a subscription:** optional. Without it, the current revision of the listener is used, and a conflict is retried up to 3 times before `409` is returned.
+- **Updating and deleting a user:** required, so that changes made by others are not overwritten. Without it the response is `400` and the message points to `GET /api/admin/inbounds`.
+- A `revision` that is present is compared strictly and never retried. Zero and negative values always return `400`.
+
 ## Create a VLESS user
 
-Read the revision from `/inbounds` first:
+The shortest way to create a user:
+
+```sh
+curl \
+  -X POST \
+  -H "Authorization: Bearer $ASTER_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"inbound": "edge-vless", "name": "alice"}' \
+  "$ASTER_API/api/admin/users"
+```
+
+You can also choose the credential yourself and send a `revision` for a strict comparison:
 
 ```sh
 curl \
@@ -224,7 +256,7 @@ curl \
   "$ASTER_API/api/admin/users/user-id?revision=6"
 ```
 
-Success returns `204 No Content`.
+`revision` is required. Success returns `204 No Content`.
 
 ## Reset traffic
 
@@ -232,12 +264,10 @@ Success returns `204 No Content`.
 curl \
   -X POST \
   -H "Authorization: Bearer $ASTER_TOKEN" \
-  -H "Content-Type: application/json" \
-  -d '{"revision": 6}' \
   "$ASTER_API/api/admin/users/user-id/reset-traffic"
 ```
 
-Returns the updated user view.
+No body is needed; send `{"revision": 6}` for a strict comparison. Returns the updated user view.
 
 ## Rotate subscription
 
@@ -245,10 +275,10 @@ Returns the updated user view.
 curl \
   -X POST \
   -H "Authorization: Bearer $ASTER_TOKEN" \
-  -H "Content-Type: application/json" \
-  -d '{"revision": 7}' \
   "$ASTER_API/api/admin/users/user-id/rotate-subscription"
 ```
+
+No body is needed; send `{"revision": 7}` for a strict comparison.
 
 ```json
 {
@@ -257,7 +287,7 @@ curl \
 }
 ```
 
-The old token is invalid immediately.
+The old token is invalid immediately. When the rotation succeeds but the user has no subscription address, the response is still `200` with an empty `subscription_url` and the reason in `subscription_url_unavailable`.
 
 ## Subscription endpoint
 
@@ -268,10 +298,12 @@ HEAD /sub/aster/{token}
 
 - Does not use a Bearer token.
 - The token must be unpredictable.
-- Response is `text/plain; charset=utf-8`.
-- Body is a Base64-encoded single proxy share link.
+- Without `format`, the response is `text/plain; charset=utf-8` and the body is a Base64-encoded single proxy share link.
+- `?format=clash` returns `text/yaml; charset=utf-8` with a YAML document that only has `proxies`. The address can be used directly as the URL of a proxy provider.
+- An unknown `format` returns `400`. Every other failure, such as an invalid, disabled, or ineligible user, returns `404` without a reason.
+- Successful responses include `Subscription-Userinfo: upload=1024; download=4096` (current usage in bytes) and `Profile-Title: base64:YWxpY2U=` (the user name). Aster has no quota or expiry, so `total` and `expire` are not sent.
 - Sent with `Cache-Control: no-store`.
-- Invalid, disabled, or ineligible users return `404`.
+- `HEAD` returns the same headers as `GET`, including `Content-Length`.
 
 ## Status codes
 
@@ -280,19 +312,27 @@ HEAD /sub/aster/{token}
 | `200` | Success |
 | `201` | User created |
 | `204` | Delete succeeded |
-| `400` | Invalid JSON, field, credential, or revision |
+| `400` | Invalid JSON, field, credential, revision, or subscription `format`; no revision for an update or delete |
 | `401` | Invalid Aster Bearer token |
 | `403` | Same-origin check failed |
-| `404` | Aster is not enabled, the resource does not exist, or the subscription is ineligible |
+| `404` | Aster is not enabled, the Controller address does not serve the Admin API, the resource does not exist, or the subscription is ineligible |
 | `409` | Revision/store generation conflict |
 | `413` | Request body exceeds 1 MiB |
 | `500` | Store, runtime apply, or internal error |
 
+The `409` response to a revision conflict includes the current revision:
+
+```json
+{"message": "aster revision conflict: expected 4, current 5", "current_revision": 5}
+```
+
+A conflict of the state file itself has no `current_revision`, because another revision does not resolve it.
+
 ## Dashboard implementation notes
 
 1. Read `/inbounds` and `/users` first.
-2. Every mutation should use the listener revision last read on the screen.
-3. On 409, reread and prompt the user to merge changes.
+2. Updates and deletes should use the listener revision last read on the screen. It is optional for creating users, resetting traffic, and rotating subscriptions.
+3. On 409, reread and prompt the user to merge changes; `current_revision` is the current revision.
 4. List views should not depend on credentials. Call GET one only when editing a single user.
 5. Do not put the Aster token in a URL, localStorage, or frontend bundle.
 6. The admin UI should call the API through a same-origin backend/BFF.

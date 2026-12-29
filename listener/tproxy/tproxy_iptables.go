@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"runtime"
+	"unicode"
 
 	"github.com/Miku0139oao/aster-core/common/cmd"
 	"github.com/Miku0139oao/aster-core/component/dialer"
@@ -23,13 +24,41 @@ const (
 	PROXY_ROUTE_TABLE = "0x2d0"
 )
 
+// maxInterfaceNameLength is IFNAMSIZ without the terminating NUL.
+const maxInterfaceNameLength = 15
+
+// ValidateInterfaceName reports whether name can be used as a single argument of
+// the ip and iptables commands. It follows the naming rules of the Linux kernel,
+// so names such as eth0.2, br-lan or wg_0 are accepted.
+func ValidateInterfaceName(name string) error {
+	if name == "" {
+		return errors.New("interface name is empty")
+	}
+	if len(name) > maxInterfaceNameLength {
+		return fmt.Errorf("interface name %q is longer than %d bytes", name, maxInterfaceNameLength)
+	}
+	if name == "." || name == ".." {
+		return fmt.Errorf("interface name %q is reserved", name)
+	}
+	if name[0] == '-' {
+		return fmt.Errorf("interface name %q starts with a hyphen", name)
+	}
+	for _, r := range name {
+		if r == '/' || unicode.IsSpace(r) || unicode.IsControl(r) {
+			return fmt.Errorf("interface name %q contains a space, slash or control character", name)
+		}
+	}
+	return nil
+}
+
 func SetTProxyIPTables(ifname string, bypass []string, tport uint16, dnsredir bool, dport uint16) error {
-	if _, err := cmd.ExecCmd("iptables -V"); err != nil {
-		return fmt.Errorf("current operations system [%s] are not support iptables or command iptables does not exist", runtime.GOOS)
+	// The name becomes part of every command below, so check it before running any.
+	if err := ValidateInterfaceName(ifname); err != nil {
+		return err
 	}
 
-	if ifname == "" {
-		return errors.New("the 'interface-name' can not be empty")
+	if _, err := cmd.ExecCmd("iptables -V"); err != nil {
+		return fmt.Errorf("current operations system [%s] are not support iptables or command iptables does not exist", runtime.GOOS)
 	}
 
 	interfaceName = ifname

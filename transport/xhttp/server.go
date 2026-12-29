@@ -2,12 +2,14 @@ package xhttp
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
@@ -71,19 +73,26 @@ func (c *httpServerConn) Close() error {
 		c.closed.Store(true)
 		close(c.done)
 
-		rc := http.NewResponseController(c.w)
+		now := time.Now()
+		control := http.NewResponseController(c.w)
+
+		// Closing an HTTP/1 request body waits for a Read in progress and then
+		// discards what the client still has to send. Expire the read deadline
+		// first, so that neither of them waits for the client. An empty body
+		// gets no deadline: the server is already watching the connection for a
+		// disconnect by then, and that read must not time out.
+		if c.reader != http.NoBody {
+			_ = control.SetReadDeadline(now)
+		}
+
 		// Write holds mu while using the ResponseWriter. Expire its write
 		// deadline before waiting for mu so a blocked HTTP/1 or HTTP/2 write
 		// is interrupted, then drain the writer before ServeHTTP can return.
-		_ = rc.SetWriteDeadline(time.Now())
+		_ = control.SetWriteDeadline(now)
 		c.mu.Lock()
 		//nolint:staticcheck // The empty critical section waits for an in-flight writer to release mu.
 		c.mu.Unlock()
 
-		// Expire the read deadline before closing the request body. HTTP/1's
-		// body Close synchronously drains unread data, which would otherwise
-		// block on a stalled client upload while the queue is being closed.
-		_ = rc.SetReadDeadline(time.Now())
 		if c.reader != nil {
 			c.closeErr = c.reader.Close()
 		}
@@ -95,10 +104,86 @@ func (c *httpServerConn) Wait() <-chan struct{} {
 	return c.done
 }
 
+// uploadBody bounds how long a client may take to send a request body. Every read
+// that makes progress moves the read deadline forward, up to a fixed end.
+type uploadBody struct {
+	io.Reader
+	control *http.ResponseController // nil when the body is empty
+	idle    time.Duration
+	total   time.Duration
+	end     time.Time
+}
+
+// setDeadline does nothing for an empty body: an HTTP/1 server is already
+// watching the connection for a disconnect by then, and that read must keep its
+// own deadline. The error is ignored because not every ResponseWriter supports
+// read deadlines. The upload still works without one.
+func (b *uploadBody) setDeadline(deadline time.Time) {
+	if b.control != nil {
+		_ = b.control.SetReadDeadline(deadline)
+	}
+}
+
+// start gives the client the full time to send the body, counted from now.
+func (b *uploadBody) start() {
+	b.end = time.Now().Add(b.total)
+	b.extend()
+}
+
+func (b *uploadBody) extend() {
+	deadline := time.Now().Add(b.idle)
+	if deadline.After(b.end) {
+		deadline = b.end
+	}
+	b.setDeadline(deadline)
+}
+
+// release lifts the limit from a body that is accepted as a stream. Call it
+// before anything else can read or close the stream: closing one expires the
+// read deadline, and lifting the limit after that would undo it.
+func (b *uploadBody) release() {
+	b.setDeadline(time.Time{})
+}
+
+// expire gives up on the rest of the body, so that the server does not wait for
+// it before it finishes the request.
+func (b *uploadBody) expire() {
+	b.setDeadline(time.Now())
+}
+
+// Read clears the deadline only at the end of the body. After a failed or
+// oversized upload the deadline has to stay, because an HTTP/1 server discards
+// the rest of the body before it finishes the request.
+func (b *uploadBody) Read(p []byte) (int, error) {
+	n, err := b.Reader.Read(p)
+	if err == io.EOF {
+		b.setDeadline(time.Time{})
+	} else if err == nil && n > 0 {
+		b.extend()
+	}
+	return n, err
+}
+
+// firstWriteNotifier calls notify once, before the first write.
+type firstWriteNotifier struct {
+	io.WriteCloser
+	once   sync.Once
+	notify func()
+}
+
+func (w *firstWriteNotifier) Write(b []byte) (int, error) {
+	w.once.Do(w.notify)
+	return w.WriteCloser.Write(b)
+}
+
 type httpSession struct {
 	uploadQueue  *UploadQueue
 	lastActivity atomic.Int64
 	connected    atomic.Bool
+
+	// source is the address this session is counted against. It is the zero Addr
+	// when the session is not counted. Guarded by requestHandler.mu.
+	source netip.Addr
 }
 
 func newHTTPSession(maxPackets, maxBytes int) *httpSession {
@@ -117,6 +202,12 @@ func (s *httpSession) markConnected() {
 	s.connected.Store(true)
 }
 
+// sourceUsage is what one client address currently occupies.
+type sourceUsage struct {
+	uploads  int // upload slots in use
+	sessions int // sessions the upper layer has not answered yet
+}
+
 type requestHandler struct {
 	config      Config
 	connHandler func(net.Conn)
@@ -127,15 +218,26 @@ type requestHandler struct {
 	scStreamUpServerSecs Range
 	scMaxBufferedPosts   Range
 
-	mu                     sync.Mutex
+	uploadIdleTimeout    time.Duration
+	uploadTotalTimeout   time.Duration
+	sessionIdleTimeout   time.Duration // zero means xhttpOrphanIdle
+	reapInterval         time.Duration // zero means xhttpReapInterval
+	maxUploadsPerSource  int
+	maxSessionsPerSource int
+
+	// uploadQueueWaitTimeout bounds the wait for an upload slot and the wait for
+	// queue space. Zero means xhttpUploadQueueWaitTimeout.
 	uploadQueueWaitTimeout time.Duration
-	sessions               map[string]*httpSession
-	lastReap               time.Time
-	uploadSlots            chan struct{}
-	globalQueuedBytes      atomic.Int64
-	budgetGeneration       atomic.Uint64
-	budgetWaitMu           sync.Mutex
-	budgetWait             chan struct{}
+
+	mu                sync.Mutex
+	sessions          map[string]*httpSession
+	sources           map[netip.Addr]sourceUsage // created on first use, idle entries are removed
+	lastReap          time.Time
+	uploadSlots       chan struct{}
+	globalQueuedBytes atomic.Int64
+	budgetGeneration  atomic.Uint64
+	budgetWaitMu      sync.Mutex
+	budgetWait        chan struct{}
 }
 
 const (
@@ -144,19 +246,32 @@ const (
 	maxXHTTPPostBytes         = 8 << 20
 	maxXHTTPBufferedPosts     = 256
 	maxXHTTPConcurrentUploads = 256
-	xhttpOrphanIdle           = 2 * time.Minute
-	// xhttpUploadBodyTimeout bounds how long a packet-up upload handler waits
-	// for the client to deliver its request body, so stalled POST bodies cannot
-	// hold upload slots or connections forever.
-	xhttpUploadBodyTimeout = time.Minute
+
+	// The HTTP library parses at most this many cookies per request.
+	maxXHTTPCookies = 3000
+
+	// One address may use at most half of the shared limits, so it cannot lock
+	// out everyone else.
+	maxXHTTPUploadsPerSource  = maxXHTTPConcurrentUploads / 2
+	maxXHTTPSessionsPerSource = maxXHTTPSessions / 2
+
+	xhttpUploadIdle   = 15 * time.Second // without receiving any body data
+	xhttpUploadTotal  = time.Minute      // for the whole body
+	xhttpOrphanIdle   = 30 * time.Second // for a session without a download
+	xhttpReapInterval = 5 * time.Second
+
 	// xhttpUploadQueueWaitTimeout bounds how long a packet-up upload handler
-	// waits for queue or byte-budget space before answering 503 so the client
-	// retries the same sequence number. Without it, an upload slot could be
-	// pinned indefinitely by an unconnected session whose queue never drains.
+	// waits for a slot, and then for queue or byte-budget space, before it asks
+	// the client to retry the same sequence number. Without it, an upload slot
+	// could be pinned indefinitely by an unconnected session whose queue never
+	// drains.
 	xhttpUploadQueueWaitTimeout = 30 * time.Second
 )
 
-var errXHTTPSessionLimit = fmt.Errorf("xhttp: active session limit reached")
+var (
+	errXHTTPSessionLimit       = fmt.Errorf("xhttp: active session limit reached")
+	errXHTTPSourceSessionLimit = errors.New("xhttp: too many pending sessions from this address")
+)
 
 func NewServerHandler(opt ServerOption) (http.Handler, error) {
 	xPaddingBytes, err := opt.Config.GetNormalizedXPaddingBytes()
@@ -189,10 +304,116 @@ func NewServerHandler(opt ServerOption) (http.Handler, error) {
 		scMaxEachPostBytes:   scMaxEachPostBytes,
 		scStreamUpServerSecs: scStreamUpServerSecs,
 		scMaxBufferedPosts:   scMaxBufferedPosts,
+		uploadIdleTimeout:    xhttpUploadIdle,
+		uploadTotalTimeout:   xhttpUploadTotal,
+		sessionIdleTimeout:   xhttpOrphanIdle,
+		reapInterval:         xhttpReapInterval,
+		maxUploadsPerSource:  maxXHTTPUploadsPerSource,
+		maxSessionsPerSource: maxXHTTPSessionsPerSource,
 		sessions:             map[string]*httpSession{},
 		lastReap:             time.Now(),
 		uploadSlots:          make(chan struct{}, maxXHTTPConcurrentUploads),
 	}, nil
+}
+
+// limitedSource returns the client address that the per-source limits apply to.
+// It returns the zero Addr, meaning unlimited, when the address does not parse
+// or usually belongs to a reverse proxy that carries many clients.
+func limitedSource(remoteAddr string) netip.Addr {
+	addrPort, err := netip.ParseAddrPort(remoteAddr)
+	if err != nil {
+		return netip.Addr{}
+	}
+	addr := addrPort.Addr().Unmap()
+	if addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() {
+		return netip.Addr{}
+	}
+	return addr
+}
+
+func (h *requestHandler) setSourceLocked(source netip.Addr, usage sourceUsage) {
+	if usage == (sourceUsage{}) {
+		delete(h.sources, source)
+		return
+	}
+	if h.sources == nil {
+		h.sources = make(map[netip.Addr]sourceUsage)
+	}
+	h.sources[source] = usage
+}
+
+// acquireUpload takes an upload slot and waits for one while all of them are in
+// use. An address that has reached its own limit does not wait. Every successful
+// call needs a matching releaseUpload.
+func (h *requestHandler) acquireUpload(ctx context.Context, source netip.Addr, body *uploadBody) bool {
+	if !h.acquireSourceUpload(source) {
+		return false
+	}
+	select {
+	case h.uploadSlots <- struct{}{}:
+		return true
+	default:
+	}
+
+	// Nobody reads the body during the wait, so that time must not count against
+	// the client. An expired HTTP/2 body could not be read any more.
+	body.release()
+	defer body.start()
+	timer := time.NewTimer(h.pushWaitTimeout())
+	defer timer.Stop()
+	select {
+	case h.uploadSlots <- struct{}{}:
+		return true
+	case <-ctx.Done():
+	case <-timer.C:
+	}
+	h.releaseSourceUpload(source)
+	return false
+}
+
+func (h *requestHandler) releaseUpload(source netip.Addr) {
+	<-h.uploadSlots
+	h.releaseSourceUpload(source)
+}
+
+func (h *requestHandler) acquireSourceUpload(source netip.Addr) bool {
+	if !source.IsValid() {
+		return true
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	usage := h.sources[source]
+	if usage.uploads >= h.maxUploadsPerSource {
+		return false
+	}
+	usage.uploads++
+	h.setSourceLocked(source, usage)
+	return true
+}
+
+func (h *requestHandler) releaseSourceUpload(source netip.Addr) {
+	if !source.IsValid() {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	usage := h.sources[source]
+	usage.uploads--
+	h.setSourceLocked(source, usage)
+}
+
+// limitUploadBody puts a deadline on receiving body, unless body is empty.
+func (h *requestHandler) limitUploadBody(w http.ResponseWriter, body io.Reader) *uploadBody {
+	limited := &uploadBody{
+		Reader: body,
+		idle:   h.uploadIdleTimeout,
+		total:  h.uploadTotalTimeout,
+	}
+	if body != nil && body != http.NoBody {
+		limited.control = http.NewResponseController(w)
+	}
+	limited.start()
+	return limited
 }
 
 func validXHTTPSessionID(sessionID string) bool {
@@ -207,23 +428,36 @@ func validXHTTPSessionID(sessionID string) bool {
 	return true
 }
 
-// reapOrphansLocked removes idle unconnected sessions from the map and returns
-// them so the caller can close their queues after releasing h.mu.
+// tooManyCookies reports whether a request has more cookies than the HTTP library
+// parses. The library then returns none of them and no error, so a session, a
+// sequence number or data sent in cookies looks as if it was never sent. It has
+// to count like the library: a line holds one cookie more than it has separators.
+func tooManyCookies(header http.Header) bool {
+	count := 0
+	for _, line := range header["Cookie"] {
+		count += strings.Count(line, ";") + 1
+	}
+	return count > maxXHTTPCookies
+}
+
+// reapOrphansLocked removes the sessions that have been idle without a download
+// and returns them. The caller has to close their upload queues after it has
+// released mu.
 func (h *requestHandler) reapOrphansLocked(now time.Time) []*httpSession {
-	if now.Sub(h.lastReap) < 30*time.Second {
+	if now.Sub(h.lastReap) < cmp.Or(h.reapInterval, xhttpReapInterval) {
 		return nil
 	}
 	h.lastReap = now
-	cutoff := now.Add(-xhttpOrphanIdle).UnixNano()
-	var expired []*httpSession
+	cutoff := now.Add(-cmp.Or(h.sessionIdleTimeout, xhttpOrphanIdle)).UnixNano()
+	var orphans []*httpSession
 	for id, session := range h.sessions {
 		if session.connected.Load() || session.lastActivity.Load() >= cutoff {
 			continue
 		}
-		expired = append(expired, session)
-		delete(h.sessions, id)
+		h.removeSessionLocked(id, session)
+		orphans = append(orphans, session)
 	}
-	return expired
+	return orphans
 }
 
 func closeHTTPSessions(sessions []*httpSession) {
@@ -269,6 +503,36 @@ func (h *requestHandler) oldestUnconnectedLocked(requireQueuedBytes bool, exclud
 		}
 	}
 	return victimID, victim
+}
+
+// removeSessionLocked only takes session out of the handler. Its upload queue
+// may be reading from a client, and closing that stream must not hold up every
+// other request, so the caller closes the queue after it has released mu.
+func (h *requestHandler) removeSessionLocked(sessionID string, session *httpSession) {
+	delete(h.sessions, sessionID)
+	h.releaseSourceSessionLocked(session)
+}
+
+// releaseSourceSessionLocked stops counting session against its source. Calling
+// it again does nothing.
+func (h *requestHandler) releaseSourceSessionLocked(session *httpSession) {
+	source := session.source
+	if !source.IsValid() {
+		return
+	}
+	session.source = netip.Addr{}
+	usage := h.sources[source]
+	usage.sessions--
+	h.setSourceLocked(source, usage)
+}
+
+// markAuthenticated is called when the upper layer first answers on session. The
+// XHTTP layer cannot see the result of the inner authentication, and the upper
+// layer sends nothing before it has accepted the client.
+func (h *requestHandler) markAuthenticated(session *httpSession) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.releaseSourceSessionLocked(session)
 }
 
 func (h *requestHandler) reserveQueueBytes(size int) bool {
@@ -331,7 +595,7 @@ func (h *requestHandler) evictUnconnectedSessionWithQueuedBytes(exclude *httpSes
 	h.mu.Lock()
 	victimID, victim := h.oldestUnconnectedLocked(true, exclude)
 	if victim != nil {
-		delete(h.sessions, victimID)
+		h.removeSessionLocked(victimID, victim)
 	}
 	h.mu.Unlock()
 	if victim == nil {
@@ -361,47 +625,75 @@ func (h *requestHandler) pushPacket(ctx context.Context, session *httpSession, p
 }
 
 func (h *requestHandler) upsertSession(sessionID string) (*httpSession, error) {
-	var expired []*httpSession
-	h.mu.Lock()
-	expired = append(expired, h.reapOrphansLocked(time.Now())...)
+	return h.upsertSessionFrom(sessionID, netip.Addr{})
+}
 
+// upsertSessionFrom returns the session with sessionID. A new session counts
+// against source until the upper layer answers on it, unless source is the zero
+// Addr.
+func (h *requestHandler) upsertSessionFrom(sessionID string, source netip.Addr) (*httpSession, error) {
+	h.mu.Lock()
+	removed := h.reapOrphansLocked(time.Now())
+	session, evicted, err := h.upsertSessionLocked(sessionID, source)
+	h.mu.Unlock()
+
+	if evicted != nil {
+		removed = append(removed, evicted)
+	}
+	closeHTTPSessions(removed)
+	return session, err
+}
+
+// upsertSessionLocked also returns the session that was removed to make room, if
+// any. The caller has to close its upload queue after it has released mu.
+func (h *requestHandler) upsertSessionLocked(sessionID string, source netip.Addr) (session, evicted *httpSession, err error) {
 	if session, ok := h.sessions[sessionID]; ok {
 		session.touch()
-		h.mu.Unlock()
-		closeHTTPSessions(expired)
-		return session, nil
+		return session, nil, nil
+	}
+	if source.IsValid() && h.sources[source].sessions >= h.maxSessionsPerSource {
+		return nil, nil, errXHTTPSourceSessionLimit
 	}
 	if len(h.sessions) >= maxXHTTPSessions {
 		// Evict the oldest unconnected session instead of failing all new
 		// clients when unauthenticated session state fills the table.
-		victimID, victim := h.oldestUnconnectedLocked(false, nil)
-		if victim == nil {
-			h.mu.Unlock()
-			closeHTTPSessions(expired)
-			return nil, errXHTTPSessionLimit
+		evictedID, oldest := h.oldestUnconnectedLocked(false, nil)
+		if oldest == nil {
+			return nil, nil, errXHTTPSessionLimit
 		}
-		delete(h.sessions, victimID)
-		expired = append(expired, victim)
+		h.removeSessionLocked(evictedID, oldest)
+		evicted = oldest
 	}
-	session := newHTTPSession(h.scMaxBufferedPosts.Max, maxXHTTPSessionQueuedBytes)
+	session = newHTTPSession(h.scMaxBufferedPosts.Max, maxXHTTPSessionQueuedBytes)
 	session.uploadQueue.SetByteBudget(h.reserveQueueBytes, h.releaseQueueBytes)
+	if source.IsValid() {
+		session.source = source
+		usage := h.sources[source]
+		usage.sessions++
+		h.setSourceLocked(source, usage)
+	}
 	h.sessions[sessionID] = session
-	h.mu.Unlock()
-	closeHTTPSessions(expired)
-	return session, nil
+	return session, evicted, nil
+}
+
+func sessionErrorStatus(err error) int {
+	if errors.Is(err, errXHTTPSourceSessionLimit) {
+		return http.StatusTooManyRequests
+	}
+	return http.StatusServiceUnavailable
 }
 
 func (h *requestHandler) deleteSession(sessionID string, expected *httpSession) {
 	h.mu.Lock()
-	s, ok := h.sessions[sessionID]
-	if ok && s == expected {
-		delete(h.sessions, sessionID)
+	session, ok := h.sessions[sessionID]
+	ok = ok && session == expected
+	if ok {
+		h.removeSessionLocked(sessionID, session)
 	}
 	h.mu.Unlock()
-	if ok && s == expected {
-		// Close after releasing h.mu so a blocking reader Close cannot stall
-		// every other session request.
-		_ = s.uploadQueue.Close()
+
+	if ok {
+		_ = session.uploadQueue.Close()
 	}
 }
 
@@ -461,6 +753,12 @@ func (h *requestHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Most answers below leave the body unread, and an HTTP/1 server reads the
+	// rest of it before it sends them. Limit the body before any check, so that a
+	// rejected request cannot keep the server waiting for its client. A stream has
+	// no limit once it is accepted.
+	body := h.limitUploadBody(w, r.Body)
+
 	if h.config.Host != "" && !equalHost(r.Host, h.config.Host) {
 		http.NotFound(w, r)
 		return
@@ -496,6 +794,12 @@ func (h *requestHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Check this before anything reads a cookie.
+	if tooManyCookies(r.Header) {
+		http.Error(w, "too many cookies", http.StatusRequestHeaderFieldsTooLarge)
+		return
+	}
+
 	paddingValue, _ := h.config.ExtractXPaddingFromRequest(r, h.config.XPaddingObfsMode)
 	if !h.config.IsPaddingValid(paddingValue, h.xPaddingBytes.Min, h.xPaddingBytes.Max, PaddingMethod(h.config.XPaddingMethod)) {
 		http.Error(w, "invalid xpadding", http.StatusBadRequest)
@@ -511,16 +815,18 @@ func (h *requestHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// stream-up upload: POST /path/{session}
 	if r.Method != http.MethodGet && sessionId != "" && seqStr == "" && h.allowStreamUpUpload() {
-		currentSession, err := h.upsertSession(sessionId)
+		currentSession, err := h.upsertSessionFrom(sessionId, limitedSource(r.RemoteAddr))
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusServiceUnavailable)
+			http.Error(w, err.Error(), sessionErrorStatus(err))
 			return
 		}
+		body.release()
 		httpSC := newHTTPServerConn(w, r.Body)
 		err = currentSession.uploadQueue.Push(Packet{
 			Reader: httpSC,
 		})
 		if err != nil {
+			body.extend() // rejected after all
 			http.Error(w, err.Error(), http.StatusConflict)
 			return
 		}
@@ -573,15 +879,18 @@ func (h *requestHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// Reap idle orphan sessions even while every upload slot is held, so a
 		// blocked upload handler's session is still closed and its slot freed.
 		h.reapOrphans()
-		select {
-		case h.uploadSlots <- struct{}{}:
-			defer func() { <-h.uploadSlots }()
-		case <-r.Context().Done():
+		source := limitedSource(r.RemoteAddr)
+		if !h.acquireUpload(r.Context(), source, body) {
+			if r.Context().Err() != nil {
+				return
+			}
+			http.Error(w, "too many concurrent uploads", http.StatusTooManyRequests)
 			return
 		}
-		currentSession, err := h.upsertSession(sessionId)
+		defer h.releaseUpload(source)
+		currentSession, err := h.upsertSessionFrom(sessionId, source)
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusServiceUnavailable)
+			http.Error(w, err.Error(), sessionErrorStatus(err))
 			return
 		}
 		scMaxEachPostBytes := h.scMaxEachPostBytes.Max
@@ -626,31 +935,22 @@ func (h *requestHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 		var bodyPayload []byte
 		if dataPlacement == PlacementAuto || dataPlacement == PlacementBody {
-			rc := http.NewResponseController(w)
-			_ = rc.SetReadDeadline(time.Now().Add(xhttpUploadBodyTimeout))
 			if r.ContentLength > int64(scMaxEachPostBytes) {
-				// Expire the deadline so the post-handler body drain cannot
-				// block on a client that never sends the body.
-				_ = rc.SetReadDeadline(time.Now())
+				body.expire()
 				http.Error(w, "body too large", http.StatusRequestEntityTooLarge)
 				return
 			}
-			bodyPayload, err = io.ReadAll(io.LimitReader(r.Body, int64(scMaxEachPostBytes)+1))
+			bodyPayload, err = io.ReadAll(io.LimitReader(body, int64(scMaxEachPostBytes)+1))
 			if err != nil {
-				_ = rc.SetReadDeadline(time.Now())
+				body.expire()
 				http.Error(w, "failed to read body", http.StatusBadRequest)
 				return
 			}
 			if len(bodyPayload) > scMaxEachPostBytes {
-				_ = rc.SetReadDeadline(time.Now())
+				body.expire()
 				http.Error(w, "body too large", http.StatusRequestEntityTooLarge)
 				return
 			}
-			// Clear the deadline only once the body has been fully consumed. On
-			// error or oversize the unread remainder is drained by net/http
-			// after the handler returns, and must fail fast on the expired
-			// deadline instead of blocking on a stalled client.
-			_ = rc.SetReadDeadline(time.Time{})
 		}
 
 		var payload []byte
@@ -709,12 +1009,13 @@ func (h *requestHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// stream-up/packet-up download: GET /path/{session}
 	if r.Method == http.MethodGet && sessionId != "" && seqStr == "" && h.allowSessionDownload() {
-		currentSession, err := h.upsertSession(sessionId)
+		currentSession, err := h.upsertSessionFrom(sessionId, limitedSource(r.RemoteAddr))
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusServiceUnavailable)
+			http.Error(w, err.Error(), sessionErrorStatus(err))
 			return
 		}
 		currentSession.markConnected()
+		body.release()
 
 		// magic header instructs nginx + apache to not buffer response body
 		w.Header().Set("X-Accel-Buffering", "no")
@@ -734,7 +1035,10 @@ func (h *requestHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 		httpSC := newHTTPServerConn(w, r.Body)
 		conn := &Conn{
-			writer: httpSC,
+			writer: &firstWriteNotifier{
+				WriteCloser: httpSC,
+				notify:      func() { h.markAuthenticated(currentSession) },
+			},
 			reader: currentSession.uploadQueue,
 			onClose: func() {
 				h.deleteSession(sessionId, currentSession)
@@ -755,6 +1059,8 @@ func (h *requestHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// stream-one: POST /path
 	if r.Method != http.MethodGet && sessionId == "" && seqStr == "" && h.allowStreamOne() {
+		body.release()
+
 		w.Header().Set("X-Accel-Buffering", "no")
 		w.Header().Set("Cache-Control", "no-store")
 		w.WriteHeader(http.StatusOK)

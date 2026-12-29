@@ -3,6 +3,7 @@ package mmdb
 import (
 	"fmt"
 	"net"
+	"strconv"
 	"strings"
 
 	"github.com/Miku0139oao/aster-core/log"
@@ -123,7 +124,7 @@ func lookupASN(reader *maxminddb.Reader, ip net.IP) (string, string) {
 	case "GeoLite2-ASN", "DBIP-ASN-Lite (compat=GeoLite2-ASN)":
 		var result GeoLite2
 		_ = reader.Lookup(ip, &result)
-		return fmt.Sprint(result.AutonomousSystemNumber), result.AutonomousSystemOrganization
+		return strconv.FormatUint(uint64(result.AutonomousSystemNumber), 10), result.AutonomousSystemOrganization
 	case "ipinfo generic_asn_free.mmdb":
 		var result IPInfo
 		if err := reader.Lookup(ip, &result); err != nil {

@@ -32,6 +32,7 @@ import (
 	P "github.com/Miku0139oao/aster-core/constant/provider"
 	icontext "github.com/Miku0139oao/aster-core/context"
 	"github.com/Miku0139oao/aster-core/log"
+	RW "github.com/Miku0139oao/aster-core/rules/wrapper"
 	"github.com/Miku0139oao/aster-core/tunnel/statistic"
 
 	"golang.org/x/exp/slices"
@@ -39,13 +40,11 @@ import (
 
 const (
 	queueCapacity = 64 // chan capacity tcpQueue and udpQueue
-	// senderCapacity is the per-flow PacketSender queue capacity. Every NAT
-	// entry pays this queue buffer for its whole lifetime even when idle
-	// (interface slots are 16 bytes on 64-bit), so 128 pinned about 2 KiB per
-	// flow (~17 MiB at the 8192-entry cap). 32 still buffers a first-packet
-	// burst while dial/ResolveUDP blocks Process without hoarding idle memory.
-	senderCapacity          = 32
-	senderCapacityLowMemory = 16 // under with_low_memory
+
+	// udpWorkerCapacity is the queue length of one UDP worker. All flows of the
+	// worker share it, so it holds more than the burst of a single flow.
+	udpWorkerCapacity          = 256
+	udpWorkerCapacityLowMemory = 64 // under with_low_memory
 )
 
 var (
@@ -54,6 +53,8 @@ var (
 	udpQueues     []chan C.PacketAdapter
 	natTable      = nat.New()
 	rules         []C.Rule
+	ruleStats     *RW.PassStats // statistics shared by rules, nil when they count for themselves
+	ruleIndex     []domainRun   // domain index of rules, nil without ruleStats
 	listeners     = make(map[string]C.InboundListener)
 	subRules      map[string][]C.Rule
 	proxies       = make(map[string]C.Proxy)
@@ -91,6 +92,8 @@ type routingSnapshot struct {
 	providers     map[string]P.ProxyProvider
 	ruleProviders map[string]P.RuleProvider
 	rules         []C.Rule
+	ruleStats     *RW.PassStats
+	ruleIndex     []domainRun
 	subRules      map[string][]C.Rule
 	mode          TunnelMode
 }
@@ -131,6 +134,8 @@ func publishRoutingState() {
 		providers:     providers,
 		ruleProviders: ruleProviders,
 		rules:         rules,
+		ruleStats:     ruleStats,
+		ruleIndex:     ruleIndex,
 		subRules:      subRules,
 		mode:          mode,
 	})
@@ -158,12 +163,23 @@ func initUDP() {
 
 	udpQueues = make([]chan C.PacketAdapter, numUDPWorkers)
 	for i := 0; i < numUDPWorkers; i++ {
-		queue := make(chan C.PacketAdapter, queueCapacity)
+		queue := make(chan C.PacketAdapter, udpWorkerQueueCapacity())
 		udpQueues[i] = queue
 		go processUDP(queue)
 	}
 }
 
+// udpWorkerQueueCapacity returns the queue length of one UDP worker.
+func udpWorkerQueueCapacity() int {
+	if features.WithLowMemory {
+		return udpWorkerCapacityLowMemory
+	}
+	return udpWorkerCapacity
+}
+
+// HandleUDPPacket queues one inbound packet for a worker without blocking. All
+// packets of a flow go through the same worker, which keeps them in the order in
+// which they arrive.
 func (t tunnel) HandleUDPPacket(packet C.UDPPacket, metadata *C.Metadata) {
 	udpInit.Do(initUDP)
 
@@ -173,6 +189,7 @@ func (t tunnel) HandleUDPPacket(packet C.UDPPacket, metadata *C.Metadata) {
 	case udpQueues[udpQueueIndex(packetAdapter.Key())] <- packetAdapter:
 	default:
 		packetAdapter.Drop()
+		recordUDPDrop(&udpWorkerQueueDrops, "worker queue limit reached")
 	}
 }
 
@@ -352,9 +369,15 @@ func Listeners() map[string]C.InboundListener {
 
 // UpdateRules handle update rules
 func UpdateRules(newRules []C.Rule, newSubRule map[string][]C.Rule, rp map[string]P.RuleProvider) {
+	newStats := RW.StatsOf(newRules)
+	newIndex := newRuleIndex(newRules, newStats)
 	configMux.Lock()
 	retired := ruleProviders
 	rules = newRules
+	// These belong to the rule list, so every later snapshot carries them until
+	// the list is replaced.
+	ruleStats = newStats
+	ruleIndex = newIndex
 	ruleProviders = rp
 	subRules = newSubRule
 	publishRoutingState()
@@ -542,7 +565,7 @@ func preHandleMetadata(metadata *C.Metadata) error {
 }
 
 // preCheckMetadata performs the only failing part of preHandleMetadata without
-// cloning and mutating the complete per-packet metadata object. handleUDPConn
+// cloning and mutating the complete per-packet metadata object. startUDPFlow
 // runs it only when creating a flow, never on already-loaded flows.
 func preCheckMetadata(metadata *C.Metadata) error {
 	if !needLookupIP(metadata) {
@@ -685,18 +708,20 @@ func (c *ruleMatchContext) checkPassRule(adapterName string) bool {
 
 // processUDP starts a loop to handle udp packet
 func processUDP(queue chan C.PacketAdapter) {
-	for conn := range queue {
-		handleUDPConn(conn)
+	for packet := range queue {
+		handleUDPConn(packet)
 	}
 }
 
+// handleUDPConn checks one packet, normalizes its destination and hands it to its
+// flow, which it creates when there is none.
 func handleUDPConn(packet C.PacketAdapter) {
-	if !isHandle(packet.Metadata().Type) {
+	metadata := packet.Metadata()
+	if !isHandle(metadata.Type) {
 		packet.Drop()
 		return
 	}
 
-	metadata := packet.Metadata()
 	if !metadata.Valid() {
 		packet.Drop()
 		log.Warnln("[Metadata] not valid: %#v", metadata)
@@ -720,82 +745,93 @@ func handleUDPConn(packet C.PacketAdapter) {
 	})
 	if !admitted {
 		packet.Drop()
-		drops := udpNATAdmissionDrops.Add(1)
-		if drops&(drops-1) == 0 {
-			log.Warnln("[UDP] NAT flow limit reached; dropped %d packets", drops)
-		}
+		recordUDPDrop(&udpNATAdmissionDrops, "NAT flow limit reached")
 		return
 	}
 	if !loaded {
-		// Only flow creation needs this fake-IP mapping check. Established
-		// flows resolve packets through their stored NAT mapping, so doing the
-		// pool reverse lookup for every datagram serialized unrelated flows
-		// behind the fake-IP pool mutex (and a bbolt read when persistent).
-		if err := preCheckMetadata(metadata); err != nil {
-			sender.Close()
-			natTable.Delete(key)
-			packet.Drop()
-			log.Debugln("[Metadata PreHandle] error: %s", err)
-			return
-		}
-		dial := func() (C.PacketConn, C.WriteBackProxy, error) {
-			originMetadata := metadata  // save origin metadata
-			metadata = metadata.Clone() // don't modify PacketAdapter's metadata
-
-			if err := sender.DoSniff(metadata); err != nil {
-				log.Warnln("[UDP] DoSniff error: %s", err.Error())
-				return nil, nil, err
-			}
-
-			if err := preHandleMetadata(metadata); err != nil {
-				log.Warnln("[UDP] Destination metadata became invalid: %s", err)
-				return nil, nil, err
-			}
-
-			proxy, rule, err := resolveMetadata(metadata)
-			if err != nil {
-				log.Warnln("[UDP] Parse metadata failed: %s", err.Error())
-				return nil, nil, err
-			}
-			observeKernelDirectFlow(metadata, proxy)
-
-			dialMetadata := metadata.Pure()
-			ctx, cancel := context.WithTimeout(context.Background(), C.DefaultUDPTimeout)
-			defer cancel()
-			rawPc, err := retry(ctx, func(ctx context.Context) (C.PacketConn, error) {
-				return proxy.ListenPacketContext(ctx, dialMetadata)
-			}, func(err error) {
-				logMetadataErr(metadata, rule, proxy, err)
-			})
-			if err != nil {
-				return nil, nil, err
-			}
-			// ListenPacketContext / ResolveUDP may fill DstIP for domain-only
-			// DIRECT UDP. Lobby-issued battle IPs often arrive as UDP first.
-			observeKernelDirectFlow(dialMetadata, proxy)
-			logMetadata(metadata, rule, rawPc)
-
-			pc := statistic.NewUDPTracker(rawPc, statistic.DefaultManager, metadata, rule, 0, 0, true)
-
-			sender.AddMapping(originMetadata, dialMetadata)
-			oAddrPort := dialMetadata.AddrPort()
-			writeBackProxy := nat.NewWriteBackProxy(packet.WriteBackTarget())
-
-			go handleUDPToLocal(writeBackProxy, pc, sender, key, oAddrPort)
-			return pc, writeBackProxy, nil
-		}
-
-		go func() {
-			pc, proxy, err := dial()
-			if err != nil {
-				sender.Close()
-				natTable.Delete(key)
-				return
-			}
-			sender.Process(pc, proxy)
-		}()
+		startUDPFlow(packet, key, sender)
+		return
 	}
 	sender.Send(packet) // nonblocking
+}
+
+// startUDPFlow sends the first packet of a flow and dials its outbound in the
+// background. sender is the entry just created for key in natTable.
+func startUDPFlow(packet C.PacketAdapter, key C.UDPNatKey, sender C.PacketSender) {
+	originMetadata := packet.Metadata()
+
+	// Only flow creation needs this fake-IP mapping check. Established
+	// flows resolve packets through their stored NAT mapping, so doing the
+	// pool reverse lookup for every datagram serialized unrelated flows
+	// behind the fake-IP pool mutex (and a bbolt read when persistent).
+	if err := preCheckMetadata(originMetadata); err != nil {
+		sender.Close()
+		natTable.Delete(key)
+		packet.Drop()
+		log.Debugln("[Metadata PreHandle] error: %s", err)
+		return
+	}
+
+	writeBackTarget := packet.WriteBackTarget()
+
+	dial := func() (C.PacketConn, C.WriteBackProxy, error) {
+		metadata := originMetadata.Clone() // don't modify PacketAdapter's metadata
+
+		if err := sender.DoSniff(metadata); err != nil {
+			log.Warnln("[UDP] DoSniff error: %s", err.Error())
+			return nil, nil, err
+		}
+
+		if err := preHandleMetadata(metadata); err != nil {
+			log.Warnln("[UDP] Destination metadata became invalid: %s", err)
+			return nil, nil, err
+		}
+
+		proxy, rule, err := resolveMetadata(metadata)
+		if err != nil {
+			log.Warnln("[UDP] Parse metadata failed: %s", err.Error())
+			return nil, nil, err
+		}
+		observeKernelDirectFlow(metadata, proxy)
+
+		dialMetadata := metadata.Pure()
+		ctx, cancel := context.WithTimeout(context.Background(), C.DefaultUDPTimeout)
+		defer cancel()
+		rawPc, err := retry(ctx, func(ctx context.Context) (C.PacketConn, error) {
+			return proxy.ListenPacketContext(ctx, dialMetadata)
+		}, func(err error) {
+			logMetadataErr(metadata, rule, proxy, err)
+		})
+		if err != nil {
+			return nil, nil, err
+		}
+		// ListenPacketContext / ResolveUDP may fill DstIP for domain-only
+		// DIRECT UDP. Lobby-issued battle IPs often arrive as UDP first.
+		observeKernelDirectFlow(dialMetadata, proxy)
+		logMetadata(metadata, rule, rawPc)
+
+		pc := statistic.NewUDPTracker(rawPc, statistic.DefaultManager, metadata, rule, 0, 0, true)
+
+		sender.AddMapping(originMetadata, dialMetadata)
+		oAddrPort := dialMetadata.AddrPort()
+		writeBackProxy := nat.NewWriteBackProxy(writeBackTarget)
+
+		go handleUDPToLocal(writeBackProxy, pc, sender, key, oAddrPort)
+		return pc, writeBackProxy, nil
+	}
+
+	// The queue owns packet after Send, so dial must not use it.
+	sender.Send(packet) // nonblocking
+
+	go func() {
+		pc, proxy, err := dial()
+		if err != nil {
+			sender.Close()
+			natTable.Delete(key)
+			return
+		}
+		sender.Process(pc, proxy)
+	}()
 }
 
 func handleTCPConn(connCtx C.ConnContext) {
@@ -972,35 +1008,62 @@ func matchWithState(metadata *C.Metadata, helper C.RuleMatchHelper, state *routi
 	for {
 		var rematchProxy C.Proxy
 		var rematchRule C.Rule
+		scanned, stats, index := getRules(metadata, state)
+		stop := len(scanned) // position the scan ends on, for stats
 	GetRules:
-		for _, rule := range getRules(metadata, state) {
-			if matched, ada := rule.Match(metadata, helper); matched {
-				adapter, ok := state.proxies[ada]
-				if !ok {
-					continue
+		for i := 0; i < len(scanned); i++ {
+			if len(index) != 0 && i == index[0].start {
+				i = index[0].next(metadata.RuleHost())
+				index = index[1:]
+				if i == len(scanned) {
+					break
 				}
-
-				// parse multi-layer nesting
-				for adapter := adapter; adapter != nil; adapter = adapter.Unwrap(metadata, false) {
-					if adapter.Type() == C.Pass {
-						log.Debugln("%s match Pass rule", adapter.Name())
-						continue GetRules
-					}
-					if adapter.Type() == C.Rematch {
-						log.Debugln("%s match Rematch rule", adapter.Name())
-						rematchProxy = adapter
-						rematchRule = rule
-						break GetRules
-					}
-				}
-
-				if metadata.NetWork == C.UDP && !adapter.SupportUDP() {
-					log.Debugln("%s UDP is not supported", adapter.Name())
-					continue
-				}
-
-				return adapter, rule, nil
 			}
+
+			rule := scanned[i]
+			var matched bool
+			var ada string
+			if stats != nil {
+				// StatsOf only accepts lists that consist of this type.
+				matched, ada = rule.(*RW.RuleWrapper).MatchScan(metadata, helper)
+			} else {
+				matched, ada = rule.Match(metadata, helper)
+			}
+			if !matched {
+				continue
+			}
+			adapter, ok := state.proxies[ada]
+			if !ok {
+				continue
+			}
+
+			// parse multi-layer nesting
+			for adapter := adapter; adapter != nil; adapter = adapter.Unwrap(metadata, false) {
+				if adapter.Type() == C.Pass {
+					log.Debugln("%s match Pass rule", adapter.Name())
+					continue GetRules
+				}
+				if adapter.Type() == C.Rematch {
+					log.Debugln("%s match Rematch rule", adapter.Name())
+					rematchProxy = adapter
+					rematchRule = rule
+					stop = i
+					break GetRules
+				}
+			}
+
+			if metadata.NetWork == C.UDP && !adapter.SupportUDP() {
+				log.Debugln("%s UDP is not supported", adapter.Name())
+				continue
+			}
+
+			if stats != nil {
+				stats.Record(i, time.Now().UnixNano())
+			}
+			return adapter, rule, nil
+		}
+		if stats != nil {
+			stats.Record(stop, time.Now().UnixNano())
 		}
 		if rematchProxy != nil {
 			if slices.Contains(rematchChain, rematchProxy.Name()) {
@@ -1023,11 +1086,14 @@ func matchWithState(metadata *C.Metadata, helper C.RuleMatchHelper, state *routi
 	}
 }
 
-func getRules(metadata *C.Metadata, state *routingSnapshot) []C.Rule {
+// getRules returns the rule list for metadata together with its shared statistics
+// and domain index. Both are nil for a sub-rule list, whose rules are neither
+// counted nor indexed, and for a list whose rules count for themselves.
+func getRules(metadata *C.Metadata, state *routingSnapshot) ([]C.Rule, *RW.PassStats, []domainRun) {
 	if sr, ok := state.subRules[metadata.SpecialRules]; ok {
-		return sr
+		return sr, nil, nil
 	}
-	return state.rules
+	return state.rules, state.ruleStats, state.ruleIndex
 }
 
 func observeKernelDirectFlow(metadata *C.Metadata, proxy C.ProxyAdapter) {

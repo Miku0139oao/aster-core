@@ -13,6 +13,8 @@ import (
 	"sync"
 	"time"
 
+	N "github.com/Miku0139oao/aster-core/common/net"
+
 	"github.com/metacubex/http"
 	"golang.org/x/crypto/hkdf"
 )
@@ -20,11 +22,33 @@ import (
 const (
 	enrollmentControlConnectionPostfix = ".tlsmirror-controlconnection.v2fly.arpa"
 
-	maxEnrollmentRequestBodySize   = 4 << 10
-	maxEnrollmentProtoGroupDepth   = 100
-	enrollmentControlHeaderTimeout = 10 * time.Second
-	enrollmentControlReadTimeout   = 30 * time.Second
+	// maxEnrollmentBodySize bounds the request and the response body of the
+	// enrollment exchange. A complete message is only a few hundred bytes.
+	maxEnrollmentBodySize = 4 << 10
+
+	// maxEnrollmentProtoGroupDepth bounds the recursion for unknown groups.
+	maxEnrollmentProtoGroupDepth = 100
+
+	enrollmentReadTimeout = 30 * time.Second
+	enrollmentIdleTimeout = 30 * time.Second
 )
+
+// enrollmentServerTimeouts are the limits of one control connection. It carries
+// a single short exchange, so unlike the streaming inbounds it can also bound
+// the time spent reading a request body.
+type enrollmentServerTimeouts struct {
+	handshake  time.Duration
+	readHeader time.Duration
+	read       time.Duration
+	idle       time.Duration
+}
+
+var enrollmentTimeouts = enrollmentServerTimeouts{
+	handshake:  N.HandshakeTimeout,
+	readHeader: N.ReadHeaderTimeout,
+	read:       enrollmentReadTimeout,
+	idle:       enrollmentIdleTimeout,
+}
 
 var enrollmentBase32 = base32.NewEncoding("0123456789abcdefghijklmnopqrstuv").WithPadding(base32.NoPadding)
 
@@ -78,23 +102,27 @@ func ServeEnrollmentControlConnection(ctx context.Context, conn net.Conn, primar
 		_ = conn.Close()
 		return err
 	}
+	// The server only closes connections it has accepted. Closing here as well
+	// covers a context that ends before or while that happens.
+	defer conn.Close()
 	processor := enrollmentProcessorFor(key)
 	listener := newSingleConnListener(conn)
+	timeouts := enrollmentTimeouts
 	server := &http.Server{
 		Handler:           enrollmentControlHandler(processor),
 		Protocols:         new(http.Protocols),
-		ReadHeaderTimeout: enrollmentControlHeaderTimeout,
-		ReadTimeout:       enrollmentControlReadTimeout,
+		ConnContext:       N.HandshakeConnContext(timeouts.handshake, nil),
+		ReadHeaderTimeout: timeouts.readHeader,
+		ReadTimeout:       timeouts.read,
+		IdleTimeout:       timeouts.idle,
 	}
 	server.Protocols.SetHTTP2(true)
 	server.Protocols.SetUnencryptedHTTP2(true)
-	runCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	go func() {
-		<-runCtx.Done()
+	stop := context.AfterFunc(ctx, func() {
 		_ = server.Close()
 		_ = listener.Close()
-	}()
+	})
+	defer stop()
 	err = server.Serve(listener)
 	if errors.Is(err, http.ErrServerClosed) || errors.Is(err, net.ErrClosed) {
 		return nil
@@ -104,11 +132,12 @@ func ServeEnrollmentControlConnection(ctx context.Context, conn net.Conn, primar
 
 func enrollmentControlHandler(processor *enrollmentProcessor) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxEnrollmentRequestBodySize))
+		N.FinishHandshake(r.Context())
+		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxEnrollmentBodySize))
 		if err != nil {
-			status := http.StatusInternalServerError
-			var maxBytesErr *http.MaxBytesError
-			if errors.As(err, &maxBytesErr) {
+			status := http.StatusBadRequest
+			var tooLarge *http.MaxBytesError
+			if errors.As(err, &tooLarge) {
 				status = http.StatusRequestEntityTooLarge
 			}
 			http.Error(w, "failed to read request body: "+err.Error(), status)
@@ -185,9 +214,12 @@ func (c *Conn) verifyConnectionEnrollment(ctx context.Context, cfg ClientConfig)
 	if httpResp.StatusCode != http.StatusOK {
 		return fmt.Errorf("tlsmirror: unexpected enrollment response status %d", httpResp.StatusCode)
 	}
-	respBody, err := io.ReadAll(httpResp.Body)
+	respBody, err := io.ReadAll(io.LimitReader(httpResp.Body, maxEnrollmentBodySize+1))
 	if err != nil {
 		return err
+	}
+	if len(respBody) > maxEnrollmentBodySize {
+		return errors.New("tlsmirror: enrollment response is too large")
 	}
 	enrolled, err := unmarshalEnrollmentConfirmationResp(respBody)
 	if err != nil {

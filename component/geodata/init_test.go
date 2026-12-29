@@ -8,12 +8,16 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 
 	"github.com/Miku0139oao/aster-core/component/geodata/router"
 	C "github.com/Miku0139oao/aster-core/constant"
+
+	"google.golang.org/protobuf/encoding/protowire"
 )
 
 const optInitLoaderName = "init-verify-test"
@@ -393,6 +397,181 @@ func TestInitVerifiesRetriedDownload(t *testing.T) {
 			}
 			if srv.requestCount() != 2 {
 				t.Fatalf("repeated Init issued a request: count = %d", srv.requestCount())
+			}
+		})
+	}
+}
+
+func setDownloadSizeLimit(t *testing.T, limit int64) {
+	t.Helper()
+	old := downloadSizeLimit
+	downloadSizeLimit = limit
+	t.Cleanup(func() { downloadSizeLimit = old })
+}
+
+func requireGeoHomeEntries(t *testing.T, want ...string) {
+	t.Helper()
+	entries, err := os.ReadDir(C.Path.HomeDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, entry := range entries {
+		names = append(names, entry.Name())
+	}
+	if strings.Join(names, " ") != strings.Join(want, " ") {
+		t.Fatalf("home directory contains %q, want %q", names, want)
+	}
+}
+
+func TestInitDownloadSizeLimit(t *testing.T) {
+	for _, target := range optInitTargets() {
+		t.Run(target.name, func(t *testing.T) {
+			setupOptInitTarget(t, target)
+			valid := target.validBody()
+			path := target.path()
+			srv := newOptInitServer(t, optInitResponse{status: http.StatusOK, body: valid})
+			target.setURL(srv.URL + "/db")
+
+			setDownloadSizeLimit(t, int64(len(valid))-1)
+			if err := target.init(); err == nil {
+				t.Fatal("Init accepted a download above the size limit")
+			}
+			requireGeoHomeEntries(t)
+
+			setDownloadSizeLimit(t, int64(len(valid)))
+			if err := target.init(); err != nil {
+				t.Fatalf("Init rejected a download at the size limit: %v", err)
+			}
+			requireGeoHomeEntries(t, filepath.Base(path))
+		})
+	}
+}
+
+func TestInitDownloadErrorHidesURL(t *testing.T) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	address := srv.Listener.Addr().String()
+	srv.Close()
+
+	for name, url := range map[string]string{
+		"unreachable": "http://user:hidden-password@" + address + "/hidden-path?token=hidden-token",
+		"malformed":   "http://[" + address + "/hidden-path?token=hidden-token",
+	} {
+		t.Run(name, func(t *testing.T) {
+			setupOptInitTest(t)
+			SetGeoSiteUrl(url)
+			err := InitGeoSite()
+			if err == nil {
+				t.Fatal("InitGeoSite returned nil without a server")
+			}
+			if strings.Contains(err.Error(), "hidden") {
+				t.Fatalf("error contains private parts of the URL: %v", err)
+			}
+		})
+	}
+}
+
+func TestUpdateFileSizeLimit(t *testing.T) {
+	setupOptInitTest(t)
+	current := []byte("current content")
+	path := C.Path.GeoSite()
+	if err := os.WriteFile(path, current, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	srv := newOptInitServer(t, optInitResponse{status: http.StatusOK, body: []byte("larger than the current content")})
+	SetGeoSiteUrl(srv.URL + "/db")
+	setDownloadSizeLimit(t, 20)
+
+	changed, err := UpdateGeoSiteFile()
+	if changed || !errors.Is(err, ErrDownloadTooLarge) {
+		t.Fatalf("UpdateGeoSiteFile = %v, %v, want %v", changed, err, ErrDownloadTooLarge)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, current) {
+		t.Fatalf("file content = %q, want %q", got, current)
+	}
+	requireGeoHomeEntries(t, filepath.Base(path))
+}
+
+func TestVerifyRecordBoundaries(t *testing.T) {
+	record := func(size int) []byte {
+		return protowire.AppendBytes([]byte{recordTag}, bytes.Repeat([]byte{0xFF}, size))
+	}
+	tests := []struct {
+		name    string
+		content []byte
+		valid   bool
+	}{
+		{"one record", record(5), true},
+		{"empty record", record(0), true},
+		{"several records", bytes.Join([][]byte{record(1), record(127), record(128), record(70000), record(3)}, nil), true},
+		{"no data", nil, false},
+		{"text", []byte("<html></html>"), false},
+		{"last record is cut", record(300)[:200], false},
+		{"length is cut", record(300)[:2], false},
+		{"length is missing", append(record(5), recordTag), false},
+		{"trailing bytes", append(record(5), 0), false},
+		{"wrong field", append(record(5), 0x12, 0x00), false},
+		{"length above the file size", append([]byte{recordTag}, protowire.AppendVarint(nil, 1<<63)...), false},
+		{"length varint is too long", append([]byte{recordTag}, bytes.Repeat([]byte{0xFF}, 20)...), false},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "records.dat")
+			if err := os.WriteFile(path, test.content, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := verifyRecordBoundaries(path); (err == nil) != test.valid {
+				t.Fatalf("verifyRecordBoundaries = %v, want valid = %v", err, test.valid)
+			}
+		})
+	}
+}
+
+// A database that is mounted as a single file can't be renamed over.
+func TestInstallFileRewritesMountedFile(t *testing.T) {
+	tests := []struct {
+		name      string
+		renameErr error
+		installed bool
+	}{
+		{"mount point", syscall.EBUSY, true},
+		{"other file system", syscall.EXDEV, true},
+		{"not permitted", os.ErrPermission, false},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			oldRename := renameFile
+			t.Cleanup(func() { renameFile = oldRename })
+			renameFile = func(source, target string) error {
+				return &os.LinkError{Op: "rename", Old: source, New: target, Err: test.renameErr}
+			}
+			dir := t.TempDir()
+			staged, path := filepath.Join(dir, "staged"), filepath.Join(dir, "current")
+			if err := os.WriteFile(staged, []byte("new"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, []byte("old and longer"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			err := installFile(staged, path)
+			want := "new"
+			if !test.installed {
+				want = "old and longer"
+			}
+			if (err == nil) != test.installed {
+				t.Fatalf("installFile = %v, want installed = %v", err, test.installed)
+			}
+			got, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(got) != want {
+				t.Fatalf("file content = %q, want %q", got, want)
 			}
 		})
 	}

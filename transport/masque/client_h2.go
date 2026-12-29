@@ -14,6 +14,7 @@ import (
 	"sync"
 
 	"github.com/Miku0139oao/aster-core/common/contextutils"
+	"github.com/Miku0139oao/aster-core/common/httputils"
 	"github.com/Miku0139oao/aster-core/log"
 
 	"github.com/metacubex/http"
@@ -90,7 +91,7 @@ func dialH2(ctx context.Context, rt http.RoundTripper, template *uritemplate.Tem
 
 	reqCtx, cancel := context.WithCancel(context.Background()) // reqCtx must disconnect from ctx, otherwise ctx would close the entire HTTP/2 connection.
 
-	pr, pw := io.Pipe()
+	pr, pw := httputils.NewUploadPipe()
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodConnect, u.String(), pr)
 	if err != nil {
 		cancel()
@@ -278,7 +279,7 @@ func calculateIPv4Checksum(header [ipv4HeaderLen]byte) uint16 {
 }
 
 type h2DatagramStream struct {
-	requestBody  *io.PipeWriter
+	requestBody  io.WriteCloser
 	responseBody io.ReadCloser
 	cancel       context.CancelFunc
 
@@ -338,8 +339,8 @@ func (s *h2DatagramStream) ReceiveDatagram(_ context.Context) ([]byte, error) {
 }
 
 // SendDatagram writes one DATAGRAM capsule. The frame is built in a reusable
-// buffer under writeMu; io.PipeWriter.Write consumes the frame before
-// returning, so the buffer can be reused by the next call.
+// buffer under writeMu; the request body pipe consumes the frame before Write
+// returns, so the buffer can be reused by the next call.
 func (s *h2DatagramStream) SendDatagram(data []byte) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()

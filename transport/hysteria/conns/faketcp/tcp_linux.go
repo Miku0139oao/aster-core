@@ -11,6 +11,7 @@ import (
 	"io"
 	"io/ioutil"
 	"net"
+	"net/netip"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -20,8 +21,6 @@ import (
 	"github.com/Miku0139oao/aster-core/component/dialer"
 
 	"github.com/coreos/go-iptables/iptables"
-	"github.com/metacubex/gopacket"
-	"github.com/metacubex/gopacket/layers"
 )
 
 var (
@@ -38,14 +37,12 @@ type message struct {
 
 // a tcp flow information of a connection pair
 type tcpFlow struct {
-	conn         *net.TCPConn               // the related system TCP connection of this flow
-	handle       *net.IPConn                // the handle to send packets
-	seq          uint32                     // TCP sequence number
-	ack          uint32                     // TCP acknowledge number
-	networkLayer gopacket.SerializableLayer // network layer header for tx
-	ts           time.Time                  // last packet incoming time
-	buf          gopacket.SerializeBuffer   // a buffer for write
-	tcpHeader    layers.TCP
+	conn   *net.TCPConn // the related system TCP connection of this flow
+	handle *net.IPConn  // the handle to send packets
+	seq    uint32       // TCP sequence number
+	ack    uint32       // TCP acknowledge number
+	ts     time.Time    // last packet incoming time
+	buf    []byte       // a buffer for write, reused between packets
 }
 
 // TCPConn defines a TCP-packet oriented connection
@@ -77,9 +74,6 @@ type TCPConn struct {
 	// deadlines
 	readDeadline  atomic.Value
 	writeDeadline atomic.Value
-
-	// serialization
-	opts gopacket.SerializeOptions
 }
 
 // Shared iptables rules are reference counted so that closing one connection
@@ -152,7 +146,6 @@ func (conn *TCPConn) lockflow(addr net.Addr, f func(e *tcpFlow)) {
 	if e == nil { // entry first visit
 		e = new(tcpFlow)
 		e.ts = time.Now()
-		e.buf = gopacket.NewSerializeBuffer()
 	}
 	f(e)
 	conn.flowTable[key] = e
@@ -186,7 +179,6 @@ func (conn *TCPConn) cleaner() {
 // captureFlow capture every inbound packets based on rules of BPF
 func (conn *TCPConn) captureFlow(handle *net.IPConn, port int) {
 	buf := make([]byte, 2048)
-	opt := gopacket.DecodeOptions{NoCopy: true, Lazy: true}
 	for {
 		n, addr, err := handle.ReadFromIP(buf)
 		if err != nil {
@@ -194,9 +186,7 @@ func (conn *TCPConn) captureFlow(handle *net.IPConn, port int) {
 		}
 
 		// try decoding TCP frame from buf[:n]
-		packet := gopacket.NewPacket(buf[:n], layers.LayerTypeTCP, opt)
-		transport := packet.TransportLayer()
-		tcp, ok := transport.(*layers.TCP)
+		tcp, ok := parseTCPSegment(buf[:n])
 		if !ok {
 			continue
 		}
@@ -302,41 +292,27 @@ func (conn *TCPConn) WriteTo(p []byte, addr net.Addr) (n int, err error) {
 				return
 			}
 
-			// build tcp header with local and remote port
-			e.tcpHeader.SrcPort = layers.TCPPort(lport)
-			e.tcpHeader.DstPort = layers.TCPPort(raddr.Port)
-			binary.Read(rand.Reader, binary.LittleEndian, &e.tcpHeader.Window)
-			e.tcpHeader.Window |= 0x8000 // make sure it's larger than 32768
-			e.tcpHeader.Ack = e.ack
-			e.tcpHeader.Seq = e.seq
-			e.tcpHeader.PSH = true
-			e.tcpHeader.ACK = true
+			var random [2]byte
+			rand.Read(random[:])
+			window := binary.LittleEndian.Uint16(random[:]) | 0x8000 // make sure it's larger than 32768
 
-			// build IP header with src & dst ip for TCP checksum
-			if raddr.IP.To4() != nil {
-				ip := &layers.IPv4{
-					Protocol: layers.IPProtocolTCP,
-					SrcIP:    e.handle.LocalAddr().(*net.IPAddr).IP.To4(),
-					DstIP:    raddr.IP.To4(),
-				}
-				e.tcpHeader.SetNetworkLayerForChecksum(ip)
+			// src & dst ip for TCP checksum
+			var srcIP, dstIP netip.Addr
+			localIP := e.handle.LocalAddr().(*net.IPAddr).IP
+			if remoteIP := raddr.IP.To4(); remoteIP != nil {
+				srcIP, _ = netip.AddrFromSlice(localIP.To4())
+				dstIP, _ = netip.AddrFromSlice(remoteIP)
 			} else {
-				ip := &layers.IPv6{
-					NextHeader: layers.IPProtocolTCP,
-					SrcIP:      e.handle.LocalAddr().(*net.IPAddr).IP.To16(),
-					DstIP:      raddr.IP.To16(),
-				}
-				e.tcpHeader.SetNetworkLayerForChecksum(ip)
+				srcIP, _ = netip.AddrFromSlice(localIP.To16())
+				dstIP, _ = netip.AddrFromSlice(raddr.IP.To16())
 			}
 
-			e.buf.Clear()
-			if err = gopacket.SerializeLayers(e.buf, conn.opts, &e.tcpHeader, gopacket.Payload(p)); err != nil {
-				return
-			}
+			// build tcp segment with local and remote port
+			e.buf = appendTCPSegment(e.buf[:0], srcIP, dstIP, uint16(lport), uint16(raddr.Port), e.seq, e.ack, window, p)
 			if conn.tcpconn != nil {
-				_, err = e.handle.Write(e.buf.Bytes())
+				_, err = e.handle.Write(e.buf)
 			} else {
-				_, err = e.handle.WriteToIP(e.buf.Bytes(), &net.IPAddr{IP: raddr.IP})
+				_, err = e.handle.WriteToIP(e.buf, &net.IPAddr{IP: raddr.IP})
 			}
 			if err != nil {
 				return
@@ -461,8 +437,6 @@ func (conn *TCPConn) SyscallConn() (syscall.RawConn, error) {
 // Dial connects to the remote TCP port,
 // and returns a single packet-oriented connection
 func Dial(network, address string) (*TCPConn, error) {
-	// init gopacket.layers
-	layers.Init()
 	// remote address resolve
 	raddr, err := net.ResolveTCPAddr(network, address)
 	if err != nil {
@@ -516,10 +490,6 @@ func Dial(network, address string) (*TCPConn, error) {
 	conn.chMessage = make(chan message)
 	conn.lockflow(tcpconn.RemoteAddr(), func(e *tcpFlow) { e.conn = tcpconn })
 	conn.handles = append(conn.handles, handle)
-	conn.opts = gopacket.SerializeOptions{
-		FixLengths:       true,
-		ComputeChecksums: true,
-	}
 	go conn.captureFlow(handle, tcpconn.LocalAddr().(*net.TCPAddr).Port)
 	go conn.cleaner()
 
@@ -535,17 +505,11 @@ func Dial(network, address string) (*TCPConn, error) {
 // Listen acts like net.ListenTCP,
 // and returns a single packet-oriented connection
 func Listen(network, address string) (*TCPConn, error) {
-	// init gopacket.layers
-	layers.Init()
 	// fields
 	conn := new(TCPConn)
 	conn.flowTable = make(map[string]*tcpFlow)
 	conn.die = make(chan struct{})
 	conn.chMessage = make(chan message)
-	conn.opts = gopacket.SerializeOptions{
-		FixLengths:       true,
-		ComputeChecksums: true,
-	}
 
 	// resolve address
 	laddr, err := net.ResolveTCPAddr(network, address)

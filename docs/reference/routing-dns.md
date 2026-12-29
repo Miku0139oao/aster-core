@@ -40,6 +40,16 @@ rules:
 | `AND`、`OR`、`NOT` | 邏輯規則 |
 | `MATCH` | 無條件 final |
 
+### 網域規則的索引
+
+連續 16 條以上的 `DOMAIN`、`DOMAIN-SUFFIX` 會自動建立索引，不需要設定，比對順序與結果不變。中間夾一條其他類型的規則會把它們分成兩段，每段各自要滿 16 條；規則很多時，把網域規則排在一起比較快。`sub-rules` 內的規則與 `with_low_memory` 版本不建立索引。
+
+### 查看與停用規則
+
+`GET /rules` 每條規則的 `extra` 有 `disabled`、`hitCount`、`hitAt`、`missCount`、`missAt`。從未發生的時間是 1970-01-01T00:00:00Z（以本機時區顯示）。
+
+`PATCH /rules/disable` 的內容是「規則編號: 是否停用」，例如 `{"0": true, "3": false}`，成功回 204。超出範圍的編號會被忽略，並在 `X-Aster-Warning` 標頭與日誌列出前 10 個、總數與目前的規則數，例如 `ignored rule indexes out of range: 120, 121 (2 in total, 100 rules loaded)`。
+
 ## Rule providers
 
 ```yaml
@@ -61,7 +71,7 @@ Behavior：
 
 - `domain`
 - `ipcidr`
-- `classical`
+- `classical`：連續 8 條以上的 `IP-CIDR`、`IP-CIDR6`、`SRC-IP-CIDR` 會合併成一次查詢，比對順序與結果不變
 
 Format 依 provider parser 支援 text、YAML 與 MRS 等形式。MRS 是壓縮二進位格式，適合大型規則。
 
@@ -91,6 +101,16 @@ dns:
 - DoQ
 - DHCP
 - System resolver
+
+### DoT 共用連線
+
+DoT 上游（`tls://`）的同時查詢會共用連線：
+
+- 每台伺服器最多 2 條；一條上等待的查詢超過 32 個才開第二條，閒置 30 秒後關閉。
+- 沿用的連線 2 秒內沒有任何回應就換新連線，未完成的查詢各重試一次。
+- 伺服器連續 2 次在還有查詢等待時關閉連線，就改成一條連線一個查詢，10 分鐘後再試共用。
+
+加上 `#disable-reuse=true`（例如 `tls://8.8.8.8#disable-reuse=true`）則每個查詢都用新連線。
 
 ## Fake-IP
 

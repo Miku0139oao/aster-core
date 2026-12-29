@@ -1,7 +1,7 @@
 package constant
 
 import (
-	"errors"
+	"fmt"
 	"strings"
 )
 
@@ -10,6 +10,15 @@ var StackTypeMapping = map[string]TUNStack{
 	strings.ToLower(TunSystem.String()): TunSystem,
 	strings.ToLower(TunMixed.String()):  TunMixed,
 	strings.ToLower(TunMips.String()):   TunMips,
+}
+
+// tunStackNames lists the keys of StackTypeMapping in the order error messages
+// show them.
+var tunStackNames = []string{
+	strings.ToLower(TunGvisor.String()),
+	strings.ToLower(TunSystem.String()),
+	strings.ToLower(TunMixed.String()),
+	strings.ToLower(TunMips.String()),
 }
 
 const (
@@ -25,7 +34,7 @@ type TUNStack int
 func (e *TUNStack) UnmarshalText(data []byte) error {
 	mode, exist := StackTypeMapping[strings.ToLower(string(data))]
 	if !exist {
-		return errors.New("invalid tun stack")
+		return fmt.Errorf("invalid tun stack %q, expected %s", data, strings.Join(tunStackNames, ", "))
 	}
 	*e = mode
 	return nil

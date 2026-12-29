@@ -3,6 +3,7 @@
 package tsubasa
 
 import (
+	"math/rand"
 	"testing"
 	"time"
 )
@@ -250,6 +251,237 @@ func TestReceiverMemberCapCountsOnlyMembers(t *testing.T) {
 	r.accept(0, 4, 3, []streamFrame{repairFrame(6, 1, packets...)}, nil, base, deliver)
 	if r.held != 0 || r.buffered != 0 {
 		t.Fatalf("stripe bytes not released: held %d buffered %d", r.held, r.buffered)
+	}
+}
+
+// bulkSymbol 是最長的修復符號，用較少的封包就能達到預算。
+var bulkSymbol = make([]byte, 0xffff+2)
+
+// bulkRepair 屬於 256 個成員的條帶，少量符號不會觸發重建。
+func bulkRepair(first uint64, seed uint32, data []byte) streamFrame {
+	return streamFrame{
+		kind: frameRepair, id: first, offset: receiveStripePackets - 1,
+		value: receiveStripePackets, seed: seed, data: data,
+	}
+}
+
+// fillRepairBudget 用起點 10 以後的條帶把預算剛好用完，載體包號從 10000 起。
+func fillRepairBudget(t *testing.T, r *receiver, now time.Time) {
+	t.Helper()
+	for i := uint64(0); r.repairHeld < repairBudget; i++ {
+		data := bulkSymbol[:min(len(bulkSymbol), repairBudget-r.repairHeld)]
+		pn := 10000 + i
+		r.accept(0, pn, pn-1, []streamFrame{bulkRepair(10+i, 0, data)}, nil, now, func(streamFrame) {})
+		if !r.got(pn) {
+			t.Fatalf("repair %d refused within budget: held %d", i, r.repairHeld)
+		}
+	}
+	checkRepairAccounting(t, r)
+}
+
+// checkRepairAccounting 由條帶內容重算計數，並確認預算與 oldest 正確。
+func checkRepairAccounting(t *testing.T, r *receiver) {
+	t.Helper()
+	var oldest *receiveStripe
+	total, exempt := 0, 0
+	for _, s := range r.stripes {
+		n := 0
+		for _, data := range s.repairs {
+			n += len(data)
+		}
+		if oldest == nil && !s.whole {
+			oldest, exempt = s, n
+		}
+		total += n
+	}
+	if r.repairHeld != total {
+		t.Fatalf("repair bytes counted as %d, stripes hold %d", r.repairHeld, total)
+	}
+	if r.oldest != oldest {
+		t.Fatalf("oldest incomplete stripe not tracked: %d stripes, tracked %v, expected %v", len(r.stripes), r.oldest != nil, oldest != nil)
+	}
+	if total-exempt > repairBudget {
+		t.Fatalf("stripes past the oldest hold %d repair bytes, budget %d", total-exempt, repairBudget)
+	}
+}
+
+func TestReceiverRepairBudget(t *testing.T) {
+	var r receiver
+	now := time.Unix(1700000000, 0)
+	deliver := func(streamFrame) {}
+	want := repairBudget / len(bulkSymbol)
+	send := func(i int) uint64 {
+		pn := uint64(10000 + i)
+		r.accept(0, pn, pn-1, []streamFrame{bulkRepair(uint64(2+i), 0, bulkSymbol)}, nil, now, deliver)
+		return pn
+	}
+	for i := 0; i < 2*want; i++ {
+		pn := send(i)
+		if r.got(pn) != (i < want) {
+			t.Fatalf("repair %d: acknowledged %v with %d bytes held", i, r.got(pn), r.repairHeld)
+		}
+		if r.repairHeld > repairBudget {
+			t.Fatalf("repair %d: %d bytes held, budget %d", i, r.repairHeld, repairBudget)
+		}
+	}
+	checkRepairAccounting(t, &r)
+	if len(r.stripes) != want || r.largest != uint64(10000+want-1) {
+		t.Fatalf("refused repairs changed state: %d stripes, largest %d", len(r.stripes), r.largest)
+	}
+	// floor 越過第一個條帶後空出額度，重送同一個封包就會收下。
+	r.accept(0, 20000, 20000-3, []streamFrame{{kind: framePing}}, nil, now, deliver)
+	checkRepairAccounting(t, &r)
+	if pn := send(want); !r.got(pn) || r.repairHeld != want*len(bulkSymbol) {
+		t.Fatalf("resent repair refused after release: held %d", r.repairHeld)
+	}
+	checkRepairAccounting(t, &r)
+	// 裁剪全部條帶後歸零。
+	r.accept(0, 20001, 5001, []streamFrame{{kind: framePing}}, nil, now, deliver)
+	checkRepairAccounting(t, &r)
+	if r.repairHeld != 0 || r.buffered != 0 || len(r.stripes) != 0 {
+		t.Fatalf("bytes left after pruning: repair %d buffered %d stripes %d", r.repairHeld, r.buffered, len(r.stripes))
+	}
+}
+
+func TestReceiverRepairBudgetWithOlderStripes(t *testing.T) {
+	// 每個新條帶都比先前的更舊，因此一律放行；失去豁免的條帶不可繼續累積。
+	var r receiver
+	now := time.Unix(1700000000, 0)
+	pn := uint64(10000)
+	for i := uint64(0); i < 700; i++ {
+		for seed := uint32(0); seed < 2; seed++ {
+			r.accept(0, pn, pn-1, []streamFrame{bulkRepair(3000-i, seed, bulkSymbol)}, nil, now, func(streamFrame) {})
+			if !r.got(pn) {
+				t.Fatalf("repair for the oldest stripe %d refused", 3000-i)
+			}
+			pn++
+		}
+		if s := r.stripes[0]; s.first != 3000-i || s.parity != 2 {
+			t.Fatalf("oldest stripe did not keep its repairs: %+v", s.stripeSummary)
+		}
+		checkRepairAccounting(t, &r)
+	}
+}
+
+func TestReceiverOldestStripeCompletesOverBudget(t *testing.T) {
+	var r receiver
+	now := time.Unix(1700000000, 0)
+	var got string
+	deliver := func(f streamFrame) {
+		if f.kind == frameData {
+			got += string(f.data)
+		}
+	}
+	fillRepairBudget(t, &r, now)
+	r.held = receiveBytes + 1
+	packets := [][]byte{packetAt(1, 1, 0, "A"), packetAt(2, 1, 1, "B")}
+	for _, raw := range packets {
+		pn, back, frames, own, err := parseStreamPacket(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.accept(0, pn, back, frames, own, now, deliver)
+		if r.got(pn) {
+			t.Fatalf("member %d accepted beyond receive cap", pn)
+		}
+	}
+	r.accept(0, 20000, 19999, []streamFrame{bulkRepair(5000, 0, bulkSymbol)}, nil, now, deliver)
+	if r.got(20000) {
+		t.Fatal("repair for a newer stripe accepted beyond budget")
+	}
+	for i, seed := range []uint32{7, 8, 9, 10} {
+		pn := uint64(20001 + i)
+		r.accept(0, pn, pn-1, []streamFrame{repairFrame(seed, 1, packets...)}, nil, now, deliver)
+		if !r.got(pn) {
+			t.Fatalf("repair %d for the oldest stripe refused", i)
+		}
+		checkRepairAccounting(t, &r)
+	}
+	if got != "AB" || r.next != 3 || r.repairHeld != repairBudget {
+		t.Fatalf("oldest stripe not recovered: got %q next %d held %d", got, r.next, r.repairHeld)
+	}
+}
+
+func TestReceiverRepairBudgetPerPacket(t *testing.T) {
+	var r receiver
+	now := time.Unix(1700000000, 0)
+	delivered := 0
+	deliver := func(streamFrame) { delivered++ }
+	fillRepairBudget(t, &r, now)
+
+	// 同一封包的資料也不交付，等重送時一起處理。
+	r.accept(0, 20000, 19999, []streamFrame{bulkRepair(5000, 0, bulkSymbol), {kind: framePing}}, nil, now, deliver)
+	if r.got(20000) || delivered != 0 {
+		t.Fatalf("refused packet acknowledged or delivered: %d frames", delivered)
+	}
+	// 成員封包夾帶的修復幀同樣受限。
+	member := []streamFrame{{kind: frameMember}, bulkRepair(5000, 0, bulkSymbol)}
+	r.accept(0, 20001, 20000, member, []byte{1}, now, deliver)
+	if r.got(20001) || r.held != 0 {
+		t.Fatalf("member carried a repair past the budget: held %d", r.held)
+	}
+	// 重複的符號不佔額度，照常確認。
+	r.accept(0, 20002, 20001, []streamFrame{bulkRepair(11, 0, bulkSymbol)}, nil, now, deliver)
+	if !r.got(20002) || r.repairHeld != repairBudget {
+		t.Fatalf("duplicate repair refused or counted: held %d", r.repairHeld)
+	}
+	// 因最舊條帶放行的封包，不能順便替其他條帶超額保留。
+	r.accept(0, 20003, 20002, []streamFrame{bulkRepair(5000, 0, bulkSymbol), bulkRepair(10, 1, bulkSymbol)}, nil, now, deliver)
+	if !r.got(20003) || r.repairHeld != repairBudget+len(bulkSymbol) {
+		t.Fatalf("oldest stripe repair not kept alone: held %d", r.repairHeld)
+	}
+	if _, found := r.locateStripe(5000); found {
+		t.Fatal("stripe created for a repair past the budget")
+	}
+	checkRepairAccounting(t, &r)
+
+	refused := []streamFrame{bulkRepair(5000, 0, bulkSymbol)}
+	if n := testing.AllocsPerRun(100, func() {
+		if r.repairsFit(20004, refused) {
+			t.Error("repair past the budget fits")
+		}
+	}); n != 0 {
+		t.Fatalf("budget check allocates %v times", n)
+	}
+}
+
+func TestReceiverRepairAccountingRandom(t *testing.T) {
+	const seed = 1
+	rng := rand.New(rand.NewSource(seed))
+	var r receiver
+	now := time.Unix(1700000000, 0)
+	deliver := func(streamFrame) {}
+	floor := uint64(1)
+	completed := false
+	for i := uint64(0); i < 3000; i++ {
+		first := floor + 8*uint64(rng.Intn(900))
+		carrier := 100000 + i
+		switch n := rng.Intn(100); {
+		case n < 5:
+			floor += 8
+			r.accept(0, carrier, carrier-floor, []streamFrame{{kind: framePing}}, nil, now, deliver)
+		case n < 50:
+			index := uint64(rng.Intn(2))
+			pn := first + index
+			r.accept(0, pn, pn-floor, []streamFrame{{kind: frameMember, id: index, offset: index}}, []byte{1, 2, 3}, now, deliver)
+		default:
+			f := streamFrame{kind: frameRepair, id: first, offset: 1, value: 2, seed: uint32(rng.Intn(12)), data: bulkSymbol}
+			r.accept(0, carrier, carrier-floor, []streamFrame{f}, nil, now, deliver)
+		}
+		checkRepairAccounting(t, &r)
+		if r.buffered != r.held+r.repairHeld {
+			t.Fatalf("seed %d step %d: buffered %d, held %d, repair %d", seed, i, r.buffered, r.held, r.repairHeld)
+		}
+		for _, s := range r.stripes {
+			completed = completed || s.whole
+		}
+	}
+	if !completed {
+		t.Fatalf("seed %d completed no stripe", seed)
+	}
+	r.accept(0, 110000, 0, []streamFrame{{kind: framePing}}, nil, now, deliver)
+	if r.repairHeld != 0 || r.buffered != 0 || r.held != 0 || r.oldest != nil {
+		t.Fatalf("seed %d: bytes left after pruning: repair %d buffered %d held %d", seed, r.repairHeld, r.buffered, r.held)
 	}
 }
 

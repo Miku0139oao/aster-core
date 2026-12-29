@@ -75,6 +75,38 @@ port: 401-429,501-503
 | `sudoku` | Sudoku server | TCP |
 | `trusttunnel` | TrustTunnel server | QUIC |
 
+## 握手期限與上限
+
+這些數值都是固定值，沒有設定鍵。通過驗證後，連線不再受握手期限限制。所有上限的總表請看[安全上限與逾時](/reference/configuration#安全上限與逾時)。
+
+| 入站 | 15 秒內要完成的事 |
+| --- | --- |
+| HTTP、mixed | 送出第一個通過驗證的請求；被拒絕後重試不會重新計時 |
+| SOCKS、Snell、Shadowsocks | 完成驗證並送出目標位址；中途有進度不會重新計時 |
+| Trojan、VMess、VLESS | 完成握手（VLESS 包含 `decryption`）並送完協定的請求標頭 |
+| TrustTunnel（TCP） | 完成握手並通過驗證；QUIC（HTTP/3）不套用 |
+| ShadowTLS、RESTLS、JLS、REALITY、TLSMirror | 送完 ClientHello |
+
+- **WebSocket、gRPC、XHTTP：** 15 秒會計算兩次：先是連線建立到第一個請求，再來是傳輸建立後到協定的請求標頭收完。每個 HTTP/1.1 請求的標頭要在 10 秒內送完；被拒絕的請求若帶有內容，內容要在 15 秒內送完。
+- **mixed：** 等待第一個 byte 與接下來的協定握手各自計算 15 秒。
+- **VMess 走 mKCP 或 Mekya：** mKCP 本身 10 秒的驗證期限會先到。
+- **Snell 重用連線：** 只有第一個請求受期限限制，請求之間的等待不受限。
+- **TrustTunnel：** 沒有任何進行中的請求時，仍有 30 秒的閒置逾時。
+- **偽裝網站：** 使用 RESTLS、JLS、REALITY 或 TLSMirror 時，不是 TLS 的連線會直接轉送到偽裝網站，不受期限限制；ShadowTLS 要先收完一整個 record 才會轉送。這個期限只到 ClientHello 收完為止，之後的握手步驟與轉送的連線都沒有時間上限。
+
+大小上限：
+
+- HTTP、mixed 入站每個請求的標頭（請求行加全部標頭）最多 1 MiB，超過時回 431 並關閉連線。請求內容與 CONNECT 之後的資料不計。
+- simple-obfs `http` 的第一個請求：標頭 64 KiB、內容 64 KiB，超過時關閉連線。
+- TLSMirror 連線登記：請求與回應各 4 KiB（請求超過時回 413，其他讀取錯誤回 400）；標頭 10 秒、整個請求 30 秒、閒置 30 秒。
+- gRPC 傳輸（入站與出站相同）：連續空 frame 最多 1,024 個，單一 frame 的資料長度最多 2^31−1 bytes，超過時該連線結束。
+
+## ShadowQUIC listener
+
+`quic-versions` 決定接受哪些 QUIC 版本，可填 `v1`、`v2`，預設 `[v1]`。其他版本的連線會直接轉給偽裝上游處理。
+
+`jls-upstream.quic-version-probe` 已停用：仍可寫在設定裡，但會被忽略。
+
 ## VLESS listener
 
 ```yaml
@@ -108,6 +140,8 @@ Security 選項：
 - VLESS `decryption`
 
 若 `allow-insecure` 不是 `true`，必須配置至少一種有效 security/decryption。
+
+`xhttp-config` 的 `uplink-data-placement` 設為 `header` 或 `cookie` 時，每個請求最多 16,384 個標頭值，其他設定是 500 個；標頭總大小以 1 MiB 為限。使用 `cookie` 時，單一請求最多 3,000 個 cookie，`uplink-chunk-size` 不要設得太小。這些上限都不能設定。
 
 ### REALITY
 
@@ -189,5 +223,11 @@ aster:
 | TProxy TCP | 主要 Linux |
 | TProxy UDP | Linux |
 | 自動 iptables | Linux，不能與 TUN 同時啟用 |
+
+自動 iptables（`iptables.enable: true`）只在 Linux 生效，需要 `tproxy-port` 不為 0：
+
+- `iptables.dns-redirect` 預設開啟，需要 `dns.enable: true` 與 `IP:port` 格式的 `dns.listen`（例如 `0.0.0.0:1053`）；不需要時設為 `false`。
+- `iptables.inbound-interface` 預設 `lo`，留空也代表 `lo`。名稱長度 1 到 15 bytes，不可含空白、斜線或控制字元，不可以 `-` 開頭，也不可以是 `.` 或 `..`。
+- 重新載入時若套用失敗，核心繼續執行，但沒有自動 iptables 規則，直到下一次成功載入。
 
 透明代理務必分開測試 TCP、UDP、DNS hijack、IPv4、IPv6 與 local traffic loop。

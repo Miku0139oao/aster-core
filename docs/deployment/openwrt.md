@@ -16,9 +16,9 @@ Aster OpenWrt package：
 
 ## 需求
 
-- OpenWrt 24.10 或更新版本。
+- 從原始碼編譯需要 OpenWrt 25.12 或更新版本。24.10 的 feed 沒有 Go 1.27，請使用[預編檔](#不編譯直接安裝)。
 - Packages feed。
-- `golang/host`
+- `golang1.27/host`
 - `upx/host`
 - Target dependencies：CA bundle、`ip-full`、`kmod-inet-diag`、`kmod-tun`、`kmod-sched-bpf`
 
@@ -28,7 +28,7 @@ Aster OpenWrt package：
 cp -r openwrt/aster-core /path/to/openwrt/package/aster-core
 cd /path/to/openwrt
 ./scripts/feeds update packages
-./scripts/feeds install golang upx
+./scripts/feeds install golang1.27 upx
 make menuconfig
 make package/aster-core/compile V=s
 ```
@@ -50,6 +50,24 @@ make package/aster-core/compile V=s \
 
 必須是 OpenWrt build environment 可讀取的絕對 Linux path。
 
+## 版本字串
+
+套件版本是日期，例如 `2026.12.27`。`mihomo -v` 顯示的核心版本另外決定：
+
+| 來源 | 版本 |
+| --- | --- |
+| `PKG_SOURCE_VERSION` 是 40 碼的完整 commit | `alpha-main-<前 7 碼>` |
+| `PKG_SOURCE_VERSION` 是分支或 tag，或設定了 `ASTER_CORE_LOCAL_SOURCE` | `alpha-openwrt-<套件版本>` |
+
+可以用 `ASTER_CORE_VERSION` 指定自己的字串。先清掉套件，避免沿用之前編好的檔案：
+
+```sh
+make package/aster-core/clean
+make package/aster-core/compile V=s ASTER_CORE_VERSION=alpha-openwrt-custom
+```
+
+請保留 `alpha-` 開頭，內建更新器才會使用 `Prerelease-main`。更新器只比對字串是否相同，所以字串和發布版不同時，控制台會一直顯示有新版。
+
 ## Feed 發布前
 
 Repository recipe 的 `PKG_SOURCE_VERSION:=main` 與 `PKG_MIRROR_HASH:=skip` 只適合開發。
@@ -64,7 +82,17 @@ Repository recipe 的 `PKG_SOURCE_VERSION:=main` 與 `PKG_MIRROR_HASH:=skip` 只
 
 ## 與既有 Mihomo package 切換
 
-舊型 Nikki：
+舊型 Nikki 使用獨立的 Mihomo 套件。OpenWrt 25.12 與更新版本使用 apk，只寫實際安裝的那個 Mihomo 套件：
+
+```sh
+apk del mihomo-meta
+apk add --allow-untrusted ./aster-core-*.apk
+apk add nikki luci-app-nikki
+```
+
+Nikki 仍需要 `mihomo`，所以第一步可能會保留 `mihomo-meta`，安裝 Aster 時才會換掉。自己編譯的套件沒有路由器信任的簽章，所以要加 `--allow-untrusted`。
+
+仍使用 opkg 的系統：
 
 ```sh
 opkg remove mihomo-meta mihomo-alpha --force-depends
@@ -75,8 +103,6 @@ opkg install nikki luci-app-nikki
 `--force-depends` 只用於短暫移除 concrete provider；必須立即安裝 Aster，恢復 virtual `mihomo` dependency。
 
 新型 Nikki 可能把 core 打包在自身 package，並同時提供 `mihomo`。此時不要刪除 Nikki；安裝 Aster 後由較高 alternatives priority 選擇 Aster，移除 Aster 則恢復 Nikki bundled core。
-
-APK-based snapshot 請使用對應 `apk add/del`。
 
 ## 驗證
 
@@ -95,6 +121,67 @@ Mihomo Meta ...
 ```
 
 `Mihomo Meta` 是刻意保留的相容字串，Nikki LuCI backend 會解析它。
+
+## 不編譯直接安裝
+
+每個 `Prerelease-main` 都有預編檔。先查路由器的套件架構：
+
+```sh
+. /etc/openwrt_release; echo "$DISTRIB_ARCH"
+```
+
+再對照下載名稱：
+
+| OpenWrt 架構 | 下載名稱 |
+| --- | --- |
+| `x86_64` | `amd64-v1` |
+| `aarch64_*` | `arm64` |
+| `arm_cortex-a7*` | `armv7` |
+| `mipsel_24kc` | `mipsle-softfloat` |
+
+其他名稱請看 [`.github/build-targets.txt`](https://github.com/Miku0139oao/aster-core/blob/main/.github/build-targets.txt) 中 `linux` 各列的 `output` 欄。
+
+下載並驗證執行檔，`arch` 請改成你的下載名稱：
+
+```sh
+cd /tmp
+arch=arm64
+base=https://github.com/Miku0139oao/aster-core/releases/download/Prerelease-main
+
+wget -O version.txt "$base/version.txt"
+wget -O checksums.txt "$base/checksums.txt"
+file="aster-core-linux-${arch}-$(cat version.txt).gz"
+wget -O "$file" "$base/$file"
+
+grep -F "  ./$file" checksums.txt > aster-core.sha256 && sha256sum -c aster-core.sha256
+```
+
+最後一個指令必須顯示 `OK` 才能繼續。BusyBox 的 `sha256sum` 沒有 `--ignore-missing`，所以先用 `grep` 取出這個檔案的那一行。驗證失敗時請重新下載這三個檔案，因為發布內容可能在下載途中換過。
+
+預編檔沒有 UPX 壓縮，安裝前先用 `df -h /overlay` 確認空間。接著安裝執行檔，並讓 `/usr/bin/mihomo` 指向它：
+
+```sh
+mkdir -p /usr/libexec
+gzip -dc "$file" > /usr/libexec/aster-core.new &&
+  chmod 0755 /usr/libexec/aster-core.new &&
+  mv /usr/libexec/aster-core.new /usr/libexec/aster-core &&
+  ln -sf /usr/libexec/aster-core /usr/bin/mihomo
+/usr/bin/mihomo -v
+```
+
+解壓縮失敗時，刪除 `/usr/libexec/aster-core.new` 即可，原本的核心還在。
+
+套件管理員不知道這些檔案：
+
+- 請保留原本的 Mihomo 套件或內含核心的 Nikki，才能滿足 `mihomo` 相依性。
+- 缺少 Aster 使用的套件時請自行安裝：`ca-bundle`、`ip-full`、`kmod-inet-diag`、`kmod-tun` 與 `kmod-sched-bpf`。
+- 之後安裝、升級或移除提供 `/usr/bin/mihomo` 的套件時，連結可能被改寫。請用 `/usr/bin/mihomo -v` 確認，必要時重新執行 `ln -sf`。
+
+## 更新
+
+用套件安裝的核心，建議安裝新版套件來更新。用控制台更新會直接換掉執行檔，套件管理員仍記錄舊版本，之後的套件操作可能把舊檔換回來；新檔也沒有 UPX 壓縮，會多佔 overlay 空間。
+
+用預編檔安裝的核心，請重做上面的步驟或用控制台更新，然後重新啟動 Nikki。
 
 ## 類 dae 的 Kernel DIRECT（推薦）
 

@@ -32,7 +32,7 @@ anytls://<password>@<server>:<port>?security=reality&sni=<sni>&fp=chrome&pbk=<pu
 
 ## 1. 下載與安裝 Aster Core
 
-依[下載](/downloads)選擇作業系統與 CPU 架構。目前請用 [`Prerelease-main`](https://github.com/Miku0139oao/aster-core/releases/tag/Prerelease-main)；這是會隨 `main` 更新的 prerelease，官方編號 `v*` 尚未發布。舊款 x86-64 優先 `amd64-v1` 或 `amd64-compatible`。
+依[下載](/downloads)選擇作業系統與 CPU 架構。目前請用 [`Prerelease-main`](https://github.com/Miku0139oao/aster-core/releases/tag/Prerelease-main)；這是會隨 `main` 更新的 prerelease，官方編號 `v*` 尚未發布。舊款 x86-64 優先 `amd64-v1`。
 
 下載 asset 與同一個 release 的 [`checksums.txt`](https://github.com/Miku0139oao/aster-core/releases/download/Prerelease-main/checksums.txt)，把兩者放在同一個目錄後再驗證。Linux：
 
@@ -61,10 +61,11 @@ chmod +x ./aster-core
 ./aster-core -v
 ```
 
-Windows `.zip` asset 驗證成功後解壓：
+Windows `.zip` asset 驗證成功後解壓。解壓後的檔名帶有架構，例如 `aster-core-windows-amd64-v1.exe`；先改名，後面的步驟都使用 `aster-core.exe`：
 
 ```powershell
 Expand-Archive <downloaded-release-file> -DestinationPath .
+Rename-Item .\aster-core-windows-<arch>.exe aster-core.exe
 .\aster-core.exe -v
 ```
 
@@ -99,6 +100,25 @@ New-Item -ItemType Directory -Force .\config
 ```
 
 `-d ./config` 會把這個目錄設為 Aster home。`cache.db`、provider cache 與其他相對路徑都會以它為基準，因此正式使用後不要只備份 YAML。
+
+### 已經有分享連結
+
+服務供應者給的是分享連結或 Base64 訂閱時，可以直接轉成完整設定，不必手動填欄位。把連結存成 `links.txt`（每行一條），在 Linux 或 macOS 執行：
+
+```sh
+umask 077
+./aster-core convert-links -profile links.txt > ./config/config.yaml
+./aster-core -d ./config -f ./config/config.yaml -t
+```
+
+Windows 請使用 PowerShell 7 或更新版本，舊版 PowerShell 會用另一種編碼存檔：
+
+```powershell
+.\aster-core.exe convert-links -profile links.txt > .\config\config.yaml
+.\aster-core.exe -d .\config -f .\config\config.yaml -t
+```
+
+`links.txt` 與 `config.yaml` 都含有節點憑證，請只讓自己能讀取。檢查通過後可以直接跳到[啟動並觀察 log](#_6-啟動並觀察-log)。這份設定不會開啟 Controller 與內建 DNS，後面用到這兩項的步驟可以略過。詳細說明見[分享連結轉換](/reference/cli#分享連結轉換)。
 
 ## 3. 準備 secret 與節點資料
 

@@ -15,33 +15,34 @@ flowchart TD
     G --> H[Controller routes]
 ```
 
-`main.go`：
+`main.go` 呼叫 `component/cli`：
 
-1. 解析 flags/env。
-2. 處理 `convert-ruleset`、`generate`、`age` 子命令。
+1. 處理 `generate`、`age`、`convert-ruleset`、`convert-links`、`help`、`version` 子命令。
+2. 解析 flags/env。
 3. 設定 home、geodata、age keys。
-4. 取得 config bytes 或 file。
-5. `-t` 時只 parse。
+4. `-t` 時只檢查設定並列出所有問題。
+5. 取得 config bytes 或 file。
 6. 一般模式呼叫 `hub.Parse`。
-7. 註冊 updater、post-up/down、signals。
+7. 執行 post-up，等待 signals；結束時執行 shutdown 與 post-down。
 
 ## Apply config
 
 `hub/executor` 的主要順序：
 
 1. Lock config apply。
-2. 暫停 tunnel。
-3. 更新 CA、experimental、auth users。
-4. 更新 proxies/providers。
-5. 更新 rules、sniffer、hosts。
-6. 更新 general、NTP、DNS。
-7. Stage Aster managed listeners。
-8. Patch listeners。
-9. Configure Aster。
-10. 更新 TUN、iptables、tunnels。
-11. 載入 providers/profile/updater。
-12. Reset resolver connections。
+2. 重新載入時，先預抓 providers，縮短暫停時間。
+3. 暫停 tunnel。
+4. 更新 CA、experimental、auth users。
+5. 更新 proxies。
+6. 更新 traffic control、sniffer、hosts。
+7. 更新 general、DNS、NTP。
+8. Stage Aster managed listeners，更新 listeners，再設定 Aster。
+9. 更新 iptables、tunnels。
+10. 載入 proxy providers、profile、rule providers。
+11. 切換到新的 rules，啟用新的健康檢查，並淘汰不再使用的 providers 與 geodata。
+12. 更新 TUN。
 13. 恢復 running。
+14. 執行 GC、reset resolver connections，並在背景啟動 UI 與 geodata 更新。
 
 這不是完整 ACID transaction。部分 subsystem 已更新後仍可能遇到後續錯誤；Aster listener 路徑另採 fail-closed。
 
@@ -61,7 +62,7 @@ flowchart LR
     J --> K[Transport]
 ```
 
-TCP 會建立 connection tracker；UDP 依 key hash 分配到 worker queue。Queue 滿時 UDP packet 可能被 drop，因此高流量環境需實測容量與延遲。
+TCP 會建立 connection tracker。所有 UDP 封包都依 key hash 分配到 worker queue，由 worker 建立流並轉交封包。Worker queue 每個 256 格（`with_low_memory` 為 64），滿時會丟棄封包並寫入警告，因此高流量環境需實測容量與延遲。
 
 ## Package map
 

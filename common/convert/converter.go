@@ -7,35 +7,56 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
-
-	"github.com/Miku0139oao/aster-core/log"
 )
 
-// ConvertsV2Ray convert V2Ray subscribe proxies data to mihomo proxies config
+// ConvertsV2Ray convert V2Ray subscribe proxies data to mihomo proxies config.
+// Lines that cannot be converted are skipped and logged.
 func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
+	proxies, skipped, err := ConvertsV2RayWithReport(buf)
+	logSkipped(skipped)
+	return proxies, err
+}
+
+// ConvertsV2RayWithReport converts like ConvertsV2Ray and also returns the lines
+// that were skipped, in document order. The report is returned together with
+// the error when no line could be converted. It does not log anything.
+func ConvertsV2RayWithReport(buf []byte) ([]map[string]any, []Skipped, error) {
 	data := DecodeBase64(buf)
 
 	arr := strings.Split(string(data), "\n")
 
 	proxies := make([]map[string]any, 0, len(arr))
 	names := make(map[string]int, 200)
+	var skipped []Skipped
 
-	for idx, line := range arr {
+	for index, line := range arr {
 		line = strings.TrimRight(line, " \r")
-		if line == "" {
+		if strings.TrimSpace(line) == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
 
 		scheme, body, found := strings.Cut(line, "://")
+		skip := func(reason string) {
+			skipped = append(skipped, Skipped{Line: index + 1, Scheme: scheme, Reason: reason})
+		}
 		if !found {
+			scheme = ""
+			skip(reasonMissingScheme)
 			continue
 		}
 
 		scheme = strings.ToLower(scheme)
+		if !validScheme(scheme) {
+			scheme = ""
+			skip(reasonInvalidScheme)
+			continue
+		}
+
 		switch scheme {
 		case "hysteria":
 			urlHysteria, err := url.Parse(line)
 			if err != nil {
+				skip(reasonMalformedLink)
 				continue
 			}
 
@@ -73,6 +94,7 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
 			hopLine, ports := splitHysteria2Ports(line)
 			urlHysteria2, err := url.Parse(hopLine)
 			if err != nil {
+				skip(reasonMalformedLink)
 				continue
 			}
 
@@ -108,16 +130,26 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
 				if auth := query.Get("auth"); auth != "" {
 					hysteria2["password"] = auth
 				}
-			} else if auth, _ := url.PathUnescape(urlHysteria2.User.String()); auth != "" {
-				hysteria2["password"] = auth
+			} else if auth := urlHysteria2.User.String(); auth != "" {
+				// URI userinfo is percent-encoded; authentication expects the original bytes.
+				password, err := url.PathUnescape(auth)
+				if err != nil {
+					skip(reasonInvalidCredentials)
+					continue
+				}
+				hysteria2["password"] = password
 			}
 
 			proxies = append(proxies, hysteria2)
 
 		case "tsubasa":
-			if node := convertTsubasa(line, names); node != nil {
-				proxies = append(proxies, node)
+			node := convertTsubasa(line, names)
+			if node == nil {
+				skip(reasonUnsupportedParameters)
+				continue
 			}
+			proxies = append(proxies, node)
+
 		case "tuic":
 			// A temporary unofficial TUIC share link standard
 			// Modified from https://github.com/daeuniverse/dae/discussions/182
@@ -126,6 +158,7 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
 			//   2. Remove `allow_insecure` field
 			urlTUIC, err := url.Parse(line)
 			if err != nil {
+				skip(reasonMalformedLink)
 				continue
 			}
 			query := urlTUIC.Query()
@@ -164,6 +197,7 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
 		case "trojan":
 			urlTrojan, err := url.Parse(line)
 			if err != nil {
+				skip(reasonMalformedLink)
 				continue
 			}
 
@@ -232,16 +266,17 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
 		case "vless":
 			urlVLess, err := url.Parse(line)
 			if err != nil {
+				skip(reasonMalformedLink)
 				continue
 			}
-			if decodedHost, err := tryDecodeBase64([]byte(urlVLess.Host)); err == nil {
-				urlVLess.Host = string(decodedHost)
+			if reason := decodeVLessAuthority(urlVLess); reason != "" {
+				skip(reason)
+				continue
 			}
 			query := urlVLess.Query()
 			vless := make(map[string]any, 20)
-			err = handleVShareLink(names, urlVLess, scheme, vless)
-			if err != nil {
-				log.Warnln("error:%s scheme:%s line:%d", err.Error(), scheme, idx+1)
+			if reason := handleVShareLink(names, urlVLess, scheme, vless); reason != "" {
+				skip(reason)
 				continue
 			}
 			if flow := query.Get("flow"); flow != "" {
@@ -260,13 +295,13 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
 				// Xray VMessAEAD share link
 				urlVMess, err := url.Parse(line)
 				if err != nil {
+					skip(reasonMalformedLink)
 					continue
 				}
 				query := urlVMess.Query()
 				vmess := make(map[string]any, 20)
-				err = handleVShareLink(names, urlVMess, scheme, vmess)
-				if err != nil {
-					log.Warnln("error:%s scheme:%s line:%d", err.Error(), scheme, idx+1)
+				if reason := handleVShareLink(names, urlVMess, scheme, vmess); reason != "" {
+					skip(reason)
 					continue
 				}
 				vmess["alterId"] = 0
@@ -282,10 +317,12 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
 			values := make(map[string]any, 20)
 
 			if jsonDc.Decode(&values) != nil {
+				skip(reasonInvalidJSON)
 				continue
 			}
 			tempName, ok := values["ps"].(string)
 			if !ok {
+				skip(reasonMissingName)
 				continue
 			}
 			name := uniqueName(names, tempName)
@@ -414,6 +451,7 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
 		case "ss":
 			urlSS, err := url.Parse(line)
 			if err != nil {
+				skip(reasonMalformedLink)
 				continue
 			}
 
@@ -422,11 +460,17 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
 				// Legacy ss://BASE64(method:password@host:port)#tag links.
 				dcBuf, err := TryDecodeBase64(urlSS.Host)
 				if err != nil {
+					skip(reasonInvalidBase64)
 					continue
 				}
 
 				urlSS, err = url.Parse("ss://" + string(dcBuf))
-				if err != nil || urlSS.Port() == "" {
+				if err != nil {
+					skip(reasonMalformedLink)
+					continue
+				}
+				if urlSS.Port() == "" {
+					skip(reasonMissingPort)
 					continue
 				}
 			}
@@ -442,10 +486,12 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
 				// standard or URL-safe with optional padding.
 				dcBuf, err := TryDecodeBase64(cipherRaw)
 				if err != nil {
+					skip(reasonInvalidCredentials)
 					continue
 				}
 				cipher, password, found = strings.Cut(string(dcBuf), ":")
 				if !found || VerifyMethod(cipher, password) != nil {
+					skip(reasonInvalidCredentials)
 					continue
 				}
 			}
@@ -497,6 +543,7 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
 		case "ssr":
 			dcBuf, err := TryDecodeBase64(body)
 			if err != nil {
+				skip(reasonInvalidBase64)
 				continue
 			}
 
@@ -504,12 +551,14 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
 
 			before, after, ok := strings.Cut(string(dcBuf), "/?")
 			if !ok {
+				skip(reasonMalformedLink)
 				continue
 			}
 
 			beforeArr := strings.Split(before, ":")
 
 			if len(beforeArr) != 6 {
+				skip(reasonMalformedLink)
 				continue
 			}
 
@@ -522,6 +571,7 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
 
 			query, err := url.ParseQuery(urlSafe(after))
 			if err != nil {
+				skip(reasonMalformedLink)
 				continue
 			}
 
@@ -556,14 +606,17 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
 		case "socks", "socks5", "socks5h", "http", "https":
 			link, err := url.Parse(line)
 			if err != nil {
+				skip(reasonMalformedLink)
 				continue
 			}
 			server := link.Hostname()
 			if server == "" {
+				skip(reasonMissingHost)
 				continue
 			}
 			portStr := link.Port()
 			if portStr == "" {
+				skip(reasonMissingPort)
 				continue
 			}
 			remarks := link.Fragment
@@ -609,20 +662,23 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
 			// https://github.com/anytls/anytls-go/blob/main/docs/uri_scheme.md
 			link, err := url.Parse(line)
 			if err != nil {
+				skip(reasonMalformedLink)
 				continue
 			}
-			username := link.User.Username()
+			// AnyTLS authenticates with a password only, so a user name is dropped.
 			password, exist := link.User.Password()
 			if !exist {
-				password = username
+				password = link.User.Username()
 			}
 			query := link.Query()
 			server := link.Hostname()
 			if server == "" {
+				skip(reasonMissingHost)
 				continue
 			}
 			portStr := link.Port()
 			if portStr == "" {
+				skip(reasonMissingPort)
 				continue
 			}
 			insecure, sni := query.Get("insecure"), query.Get("sni")
@@ -639,21 +695,18 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
 			anytls["type"] = "anytls"
 			anytls["server"] = server
 			anytls["port"] = portStr
-			anytls["username"] = username
 			anytls["password"] = password
 			anytls["sni"] = sni
 			anytls["fingerprint"] = fingerprint
 			anytls["skip-cert-verify"] = insecureBool
 			anytls["udp"] = true
 			if query.Get("security") == "reality" {
-				publicKey := query.Get("pbk")
-				if publicKey == "" {
+				realityOpts := realityOptions(query)
+				if realityOpts == nil {
+					skip(reasonMissingRealityKey)
 					continue
 				}
-				anytls["reality-opts"] = map[string]any{
-					"public-key": publicKey,
-					"short-id":   query.Get("sid"),
-				}
+				anytls["reality-opts"] = realityOpts
 				clientFingerprint := query.Get("fp")
 				if clientFingerprint == "" {
 					clientFingerprint = "chrome"
@@ -666,6 +719,7 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
 		case "mierus":
 			urlMieru, err := url.Parse(line)
 			if err != nil {
+				skip(reasonMalformedLink)
 				continue
 			}
 
@@ -673,6 +727,7 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
 
 			server := urlMieru.Hostname()
 			if server == "" {
+				skip(reasonMissingHost)
 				continue
 			}
 			username := urlMieru.User.Username()
@@ -693,9 +748,11 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
 			portList := query["port"]
 			protocolList := query["protocol"]
 			if len(portList) == 0 || len(portList) != len(protocolList) {
+				skip(reasonPortProtocolMismatch)
 				continue
 			}
 
+			invalidPort := false
 			for i, port := range portList {
 				protocol := protocolList[i]
 				name := uniqueName(names, fmt.Sprintf("%s:%s/%s", baseName, port, protocol))
@@ -714,6 +771,7 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
 				} else {
 					portNum, err := strconv.Atoi(port)
 					if err != nil {
+						invalidPort = true
 						continue
 					}
 					mieru["port"] = portNum
@@ -731,14 +789,20 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
 
 				proxies = append(proxies, mieru)
 			}
+			if invalidPort {
+				skip(reasonInvalidPort)
+			}
+
+		default:
+			skip(reasonUnsupportedScheme)
 		}
 	}
 
 	if len(proxies) == 0 {
-		return nil, fmt.Errorf("convert v2ray subscribe error: format invalid")
+		return nil, skipped, fmt.Errorf("convert v2ray subscribe error: format invalid")
 	}
 
-	return proxies, nil
+	return proxies, skipped, nil
 }
 
 func uniqueName(names map[string]int, name string) string {

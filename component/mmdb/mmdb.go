@@ -2,8 +2,6 @@ package mmdb
 
 import (
 	"fmt"
-	"os"
-	"path/filepath"
 	"sync"
 
 	C "github.com/Miku0139oao/aster-core/constant"
@@ -35,6 +33,50 @@ var (
 	asnLoaded bool
 )
 
+// mapMu serializes mapping and unmapping database files. On Windows the reader
+// library looks up the handle of a mapping by its address, and it releases the
+// address first. A file mapped at that moment can take over the address, which
+// leaves the handle of the old file open and the file in use until exit.
+var mapMu sync.Mutex
+
+func openDatabase(path string) (*maxminddb.Reader, error) {
+	mapMu.Lock()
+	defer mapMu.Unlock()
+	return openDatabaseFile(path)
+}
+
+// closeDatabase closes reader, which may be nil.
+func closeDatabase(reader *maxminddb.Reader) {
+	if reader == nil {
+		return
+	}
+	mapMu.Lock()
+	defer mapMu.Unlock()
+	_ = reader.Close()
+}
+
+// setIPReader installs reader as the live IP database and returns the previous
+// one for the caller to close. A nil reader means that no database is loaded.
+// The caller holds ipMu.
+func setIPReader(reader *maxminddb.Reader) *maxminddb.Reader {
+	old := ipReader
+	ipReader = reader
+	ipLoaded = reader != nil
+	ipType = typeMaxmind
+	if reader != nil {
+		ipType = classifyIPDatabase(reader)
+	}
+	return old
+}
+
+// setASNReader is the ASN counterpart of setIPReader. The caller holds asnMu.
+func setASNReader(reader *maxminddb.Reader) *maxminddb.Reader {
+	old := asnReader
+	asnReader = reader
+	asnLoaded = reader != nil
+	return old
+}
+
 func classifyIPDatabase(reader *maxminddb.Reader) databaseType {
 	switch reader.Metadata.DatabaseType {
 	case "sing-geoip":
@@ -52,20 +94,15 @@ func LoadFromBytes(buffer []byte) {
 		log.Fatalln("Can't load mmdb: %s", err.Error())
 	}
 	ipMu.Lock()
-	old := ipReader
-	ipReader = mmdb
-	ipType = classifyIPDatabase(mmdb)
-	ipLoaded = true
+	old := setIPReader(mmdb)
 	ipMu.Unlock()
-	if old != nil {
-		_ = old.Close()
-	}
+	closeDatabase(old)
 }
 
 func Verify(path string) bool {
-	instance, err := maxminddb.Open(path)
+	instance, err := openDatabase(path)
 	if err == nil {
-		instance.Close()
+		closeDatabase(instance)
 	}
 	return err == nil
 }
@@ -89,14 +126,12 @@ func ensureIPLoaded() error {
 	}
 	mmdbPath := C.Path.MMDB()
 	log.Infoln("Load MMDB file: %s", mmdbPath)
-	mmdb, err := maxminddb.Open(mmdbPath)
+	mmdb, err := openDatabase(mmdbPath)
 	if err != nil {
 		log.Warnln("Can't load MMDB: %s", err.Error())
 		return fmt.Errorf("can't load MMDB: %w", err)
 	}
-	ipReader = mmdb
-	ipType = classifyIPDatabase(mmdb)
-	ipLoaded = true
+	setIPReader(mmdb)
 	return nil
 }
 
@@ -122,13 +157,12 @@ func ensureASNLoaded() error {
 	}
 	asnPath := C.Path.ASN()
 	log.Infoln("Load ASN file: %s", asnPath)
-	asn, err := maxminddb.Open(asnPath)
+	asn, err := openDatabase(asnPath)
 	if err != nil {
 		log.Warnln("Can't load ASN: %s", err.Error())
 		return fmt.Errorf("can't load ASN: %w", err)
 	}
-	asnReader = asn
-	asnLoaded = true
+	setASNReader(asn)
 	return nil
 }
 
@@ -144,18 +178,12 @@ func ReloadIP() {
 	path := C.Path.MMDB()
 	ipMu.Lock()
 	defer ipMu.Unlock()
-	opened, err := maxminddb.Open(path)
+	opened, err := openDatabase(path)
 	if err != nil {
 		log.Errorln("Can't reload MMDB: %s", err.Error())
 		return
 	}
-	old := ipReader
-	ipReader = opened
-	ipType = classifyIPDatabase(opened)
-	ipLoaded = true
-	if old != nil {
-		_ = old.Close()
-	}
+	closeDatabase(setIPReader(opened))
 }
 
 // ReloadASN reopens the configured ASN database and swaps it in while no
@@ -164,138 +192,10 @@ func ReloadASN() {
 	path := C.Path.ASN()
 	asnMu.Lock()
 	defer asnMu.Unlock()
-	opened, err := maxminddb.Open(path)
+	opened, err := openDatabase(path)
 	if err != nil {
 		log.Errorln("Can't reload ASN: %s", err.Error())
 		return
 	}
-	old := asnReader
-	asnReader = opened
-	asnLoaded = true
-	if old != nil {
-		_ = old.Close()
-	}
-}
-
-// writeTempDatabase writes data to a temporary file in the same directory as
-// path so it can be renamed over path atomically.
-func writeTempDatabase(path string, data []byte) (string, error) {
-	dir := filepath.Dir(path)
-	f, err := os.CreateTemp(dir, "."+filepath.Base(path)+".update-*")
-	if err != nil {
-		return "", err
-	}
-	tmp := f.Name()
-	ok := false
-	defer func() {
-		if !ok {
-			_ = f.Close()
-			_ = os.Remove(tmp)
-		}
-	}()
-	if _, err := f.Write(data); err != nil {
-		return "", err
-	}
-	if err := f.Close(); err != nil {
-		return "", err
-	}
-	if err := os.Chmod(tmp, 0o644); err != nil {
-		return "", err
-	}
-	ok = true
-	return tmp, nil
-}
-
-func validateMMDB(data []byte) error {
-	instance, err := maxminddb.FromBytes(data)
-	if err != nil {
-		return err
-	}
-	return instance.Close()
-}
-
-// ReplaceIP validates data as a MaxMind DB, stages it next to path, then under
-// the write lock closes the old reader, renames the staged file over path,
-// opens it and swaps the live IP reader. On any failure before the rename the
-// old reader and file are untouched; if the rename itself fails the old file is
-// reopened so lookups keep being served.
-func ReplaceIP(path string, data []byte) error {
-	if err := validateMMDB(data); err != nil {
-		return fmt.Errorf("invalid MMDB database file: %s", err)
-	}
-	if path == "" {
-		return fmt.Errorf("can't save MMDB database file: empty path")
-	}
-	tmp, err := writeTempDatabase(path, data)
-	if err != nil {
-		return fmt.Errorf("can't save MMDB database file: %w", err)
-	}
-
-	ipMu.Lock()
-	defer ipMu.Unlock()
-	if ipReader != nil {
-		_ = ipReader.Close()
-		ipReader = nil
-		ipLoaded = false
-		ipType = typeMaxmind
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
-		// The old file is still at path; reopen it so lookups keep working.
-		if restored, rerr := maxminddb.Open(path); rerr == nil {
-			ipReader = restored
-			ipType = classifyIPDatabase(restored)
-			ipLoaded = true
-		} else {
-			log.Errorln("Can't restore MMDB after failed replace: %s", rerr.Error())
-		}
-		return fmt.Errorf("can't save MMDB database file: %w", err)
-	}
-	opened, err := maxminddb.Open(path)
-	if err != nil {
-		return fmt.Errorf("can't load MMDB database file: %w", err)
-	}
-	ipReader = opened
-	ipType = classifyIPDatabase(opened)
-	ipLoaded = true
-	return nil
-}
-
-// ReplaceASN is the ASN counterpart of ReplaceIP.
-func ReplaceASN(path string, data []byte) error {
-	if err := validateMMDB(data); err != nil {
-		return fmt.Errorf("invalid ASN database file: %s", err)
-	}
-	if path == "" {
-		return fmt.Errorf("can't save ASN database file: empty path")
-	}
-	tmp, err := writeTempDatabase(path, data)
-	if err != nil {
-		return fmt.Errorf("can't save ASN database file: %w", err)
-	}
-
-	asnMu.Lock()
-	defer asnMu.Unlock()
-	if asnReader != nil {
-		_ = asnReader.Close()
-		asnReader = nil
-		asnLoaded = false
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
-		if restored, rerr := maxminddb.Open(path); rerr == nil {
-			asnReader = restored
-			asnLoaded = true
-		} else {
-			log.Errorln("Can't restore ASN after failed replace: %s", rerr.Error())
-		}
-		return fmt.Errorf("can't save ASN database file: %w", err)
-	}
-	opened, err := maxminddb.Open(path)
-	if err != nil {
-		return fmt.Errorf("can't load ASN database file: %w", err)
-	}
-	asnReader = opened
-	asnLoaded = true
-	return nil
+	closeDatabase(setASNReader(opened))
 }

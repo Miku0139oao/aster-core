@@ -2,14 +2,19 @@ package statistic
 
 import (
 	"sync"
+	stdatomic "sync/atomic"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/Miku0139oao/aster-core/common/atomic"
 	"github.com/Miku0139oao/aster-core/common/utils"
+	"github.com/Miku0139oao/aster-core/common/xsync"
 	C "github.com/Miku0139oao/aster-core/constant"
 
+	"github.com/gofrs/uuid/v5"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/cpu"
 )
 
 type trafficObserverTest struct {
@@ -464,6 +469,61 @@ func TestManagerPushUploadedIgnoresZero(t *testing.T) {
 	require.Zero(t, down)
 }
 
+func TestManagerZeroValue(t *testing.T) {
+	requireTraffic := func(manager *Manager, totalUp, totalDown, up, down int64) {
+		t.Helper()
+		gotUp, gotDown := manager.Total()
+		require.Equal(t, totalUp, gotUp)
+		require.Equal(t, totalDown, gotDown)
+		gotUp, gotDown = manager.Now()
+		require.Equal(t, up, gotUp)
+		require.Equal(t, down, gotDown)
+		snapshot := manager.Snapshot()
+		require.Equal(t, totalUp, snapshot.UploadTotal)
+		require.Equal(t, totalDown, snapshot.DownloadTotal)
+		require.Empty(t, snapshot.Connections)
+	}
+
+	manager := &Manager{}
+	requireTraffic(manager, 0, 0, 0, 0)
+
+	manager.PushUploaded(100)
+	manager.PushUploaded(20)
+	manager.PushDownloaded(40)
+	requireTraffic(manager, 120, 40, 0, 0)
+
+	manager.rollBlip()
+	requireTraffic(manager, 120, 40, 120, 40)
+
+	manager.ResetStatistic()
+	requireTraffic(manager, 0, 0, 0, 0)
+
+	manager.PushDownloaded(7)
+	manager.rollBlip()
+	requireTraffic(manager, 0, 7, 0, 7)
+}
+
+func TestManagerTotalsDoNotShareCacheLines(t *testing.T) {
+	var manager Manager
+	const size = unsafe.Sizeof(manager.uploadTotal)
+	const line = unsafe.Sizeof(cpu.CacheLinePad{})
+
+	upload := unsafe.Offsetof(manager.uploadTotal)
+	download := unsafe.Offsetof(manager.downloadTotal)
+	for name, gap := range map[string]uintptr{
+		"before upload":               upload - (unsafe.Offsetof(manager.downloadBlip) + size),
+		"between upload and download": download - (upload + size),
+		"after download":              unsafe.Offsetof(manager.pid) - (download + size),
+	} {
+		if gap < line {
+			t.Errorf("gap %s is %d bytes, want at least %d", name, gap, line)
+		}
+	}
+	if observer := unsafe.Offsetof(manager.observer); observer < download+size+line {
+		t.Errorf("observer at offset %d shares a cache line with the download total at %d", observer, download)
+	}
+}
+
 func BenchmarkPrincipalReportUpload(b *testing.B) {
 	manager := &Manager{}
 	manager.SetTrafficObserver(&trafficObserverTest{})
@@ -499,6 +559,73 @@ func BenchmarkManagerPushUploadedForParallel(b *testing.B) {
 	b.RunParallel(func(pb *testing.PB) {
 		for pb.Next() {
 			manager.PushUploadedFor("vless-in", "user-id", 1500)
+		}
+	})
+}
+
+// referenceManager keeps the field order Manager had before its totals were
+// isolated, so that the benchmark below can compare the two layouts.
+type referenceManager struct {
+	connections   xsync.Map[uuid.UUID, Tracker]
+	reapOnce      xsync.Map[uuid.UUID, *sync.Once]
+	uploadTemp    atomic.Int64
+	downloadTemp  atomic.Int64
+	uploadBlip    atomic.Int64
+	downloadBlip  atomic.Int64
+	uploadTotal   atomic.Int64
+	downloadTotal atomic.Int64
+	pid           int32
+	memory        stdatomic.Uint64
+	observer      stdatomic.Pointer[trafficObserverHolder]
+	principalMu   sync.RWMutex
+	principals    map[Principal]int
+	blipMu        sync.Mutex
+
+	scavengeEnabled atomic.Bool
+	scavengeIdleNs  atomic.Int64
+	idleSinceNs     atomic.Int64
+	scavenged       atomic.Bool
+	collect         func()
+}
+
+func (m *referenceManager) PushUploaded(size int64) {
+	if size <= 0 {
+		return
+	}
+	m.uploadTotal.Add(size)
+}
+
+func (m *referenceManager) PushDownloaded(size int64) {
+	if size <= 0 {
+		return
+	}
+	m.downloadTotal.Add(size)
+}
+
+// BenchmarkManagerParallel has half of the workers upload and the other half
+// download, like the two directions of relayed connections.
+func BenchmarkManagerParallel(b *testing.B) {
+	b.Run("old", func(b *testing.B) {
+		manager := &referenceManager{}
+		benchmarkPushParallel(b, manager.PushUploaded, manager.PushDownloaded)
+	})
+	b.Run("new", func(b *testing.B) {
+		manager := &Manager{}
+		benchmarkPushParallel(b, manager.PushUploaded, manager.PushDownloaded)
+	})
+}
+
+func benchmarkPushParallel(b *testing.B, upload, download func(size int64)) {
+	var workers atomic.Int64
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		push := upload
+		if workers.Add(1)%2 == 0 {
+			push = download
+		}
+		for pb.Next() {
+			push(1500)
 		}
 	})
 }

@@ -1,0 +1,36 @@
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directories: ["/", "/.github/actions/*"]
+    schedule: { interval: weekly }
+    cooldown: { default-days: 7 }
+    groups:
+      actions: { patterns: ["*"] }
+
+  # test/ is a separate module that replaces this one with ../. After a bump
+  # here, run "cd test && go mod tidy" on the branch or the interop lint fails.
+  - package-ecosystem: gomod
+    directory: /
+    schedule: { interval: weekly }
+    cooldown: { default-days: 7 }
+    open-pull-requests-limit: 3
+    groups:
+      golang-x: { patterns: ["golang.org/x/*"] }
+      other-minor: { patterns: ["*"], exclude-patterns: ["golang.org/x/*"], update-types: [minor, patch] }
+    ignore:
+      # Forks follow mihomo's go.mod, not their own newest tag. When syncing by
+      # hand, do not take sing-mux v0.3.13 or later, even if mihomo does: those
+      # tags embed an http2 copy that lacks security fixes. go.mod pins v0.3.12
+      # plus the padding fix instead.
+      - dependency-name: "github.com/metacubex/*"
+      # Replaced by a metacubex fork in go.mod.
+      - dependency-name: "google.golang.org/protobuf"
+
+  - package-ecosystem: npm
+    directory: /docs
+    schedule: { interval: monthly }
+    cooldown: { default-days: 7 }
+
+  - package-ecosystem: docker
+    directories: ["/", "/docker"]
+    schedule: { interval: monthly }

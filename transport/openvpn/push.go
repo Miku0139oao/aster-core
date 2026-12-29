@@ -1,10 +1,13 @@
 package openvpn
 
 import (
+	"encoding/base64"
+	"errors"
 	"fmt"
 	"net/netip"
 	"strconv"
 	"strings"
+	"time"
 )
 
 const PushRequest = "PUSH_REQUEST"
@@ -25,16 +28,63 @@ type PushReply struct {
 	// Cipher is the single cipher pushed by the server via the "cipher"
 	// option (legacy or fallback).
 	Cipher string
+
+	// AuthTokenUser and AuthTokenPass replace the configured credentials on the
+	// next rekey. They are empty when the server does not rotate credentials.
+	AuthTokenUser string
+	AuthTokenPass string
+
+	// PushContinuation is the "push-continuation" option of the latest
+	// segment: 2 means more segments follow, 1 marks the last one, and 0 means
+	// the reply was not split.
+	PushContinuation int
+
+	// HasPushReply tells a PUSH_REPLY from a value that only carries
+	// AUTH_PENDING.
+	HasPushReply bool
+
+	// AuthPending is set when the server announced deferred authentication.
+	// AuthPendingTimeout is the time it allows, counted from the key method 2
+	// exchange; zero is a valid timeout.
+	AuthPending        bool
+	AuthPendingTimeout time.Duration
 }
 
+// ParsePushReply parses a PUSH_REPLY that must assign a tunnel address.
 func ParsePushReply(message string) (*PushReply, error) {
+	reply, err := parsePushReplyInner(message)
+	if err != nil {
+		return nil, err
+	}
+	if len(reply.Prefixes) == 0 {
+		return nil, errPushReplyNoAddress
+	}
+	return reply, nil
+}
+
+var errPushReplyNoAddress = errors.New("openvpn push reply missing ifconfig address")
+
+// AuthToken returns the credentials pushed by the server. user is empty when
+// only the password changes.
+func (p *PushReply) AuthToken() (user, pass string, ok bool) {
+	if p == nil || p.AuthTokenPass == "" {
+		return "", "", false
+	}
+	return p.AuthTokenUser, p.AuthTokenPass, true
+}
+
+// parsePushReplyInner parses one PUSH_REPLY segment. Unlike ParsePushReply it
+// accepts a segment without a tunnel address, as sent on a rekey or as part of
+// a split reply.
+func parsePushReplyInner(message string) (*PushReply, error) {
 	message = strings.TrimRight(message, "\x00")
 	if !strings.HasPrefix(message, "PUSH_REPLY") {
 		return nil, fmt.Errorf("unexpected openvpn push message %q", message)
 	}
 	reply := &PushReply{
-		Raw:    message,
-		PeerID: PeerIDUnset,
+		Raw:          message,
+		PeerID:       PeerIDUnset,
+		HasPushReply: true,
 	}
 	for _, option := range splitPushOptions(message) {
 		fields := strings.Fields(option)
@@ -108,12 +158,42 @@ func ParsePushReply(message string) (*PushReply, error) {
 			if len(fields) >= 2 {
 				reply.Cipher = strings.TrimSpace(fields[1])
 			}
+		case "auth-token":
+			if len(fields) >= 2 {
+				reply.AuthTokenPass = fields[1]
+			}
+		case "auth-token-user":
+			if len(fields) >= 2 {
+				user, err := decodeAuthTokenUser(fields[1])
+				if err != nil {
+					return nil, fmt.Errorf("decode auth-token-user: %w", err)
+				}
+				reply.AuthTokenUser = user
+			}
+		case "push-continuation":
+			if len(fields) != 2 {
+				return nil, errors.New("invalid push-continuation")
+			}
+			n, err := strconv.Atoi(fields[1])
+			if err != nil || n < 0 || n > 2 {
+				return nil, fmt.Errorf("invalid push-continuation %q", fields[1])
+			}
+			reply.PushContinuation = n
 		}
 	}
-	if len(reply.Prefixes) == 0 {
-		return nil, fmt.Errorf("openvpn push reply missing ifconfig address")
-	}
 	return reply, nil
+}
+
+// decodeAuthTokenUser decodes the base64 user name, with or without padding.
+func decodeAuthTokenUser(raw string) (string, error) {
+	data, err := base64.StdEncoding.DecodeString(raw)
+	if err != nil {
+		data, err = base64.RawStdEncoding.DecodeString(raw)
+	}
+	if err != nil {
+		return "", err
+	}
+	return string(data), nil
 }
 
 func splitPushOptions(message string) []string {

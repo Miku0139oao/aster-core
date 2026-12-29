@@ -1,21 +1,15 @@
 package geodata
 
 import (
-	"context"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"sync"
-	"time"
 
 	"github.com/Miku0139oao/aster-core/common/atomic"
-	mihomoHttp "github.com/Miku0139oao/aster-core/component/http"
 	"github.com/Miku0139oao/aster-core/component/mmdb"
 	C "github.com/Miku0139oao/aster-core/constant"
 	"github.com/Miku0139oao/aster-core/log"
-
-	"github.com/metacubex/http"
 )
 
 var (
@@ -100,52 +94,19 @@ func verifyMaxmind(path string) error {
 }
 
 // downloadToPath downloads url into a temporary file next to path, validates it
-// with verify and renames it over path only once it is valid. Non-2xx responses
-// are rejected before their body is read; a failed download or validation never
-// replaces an existing file.
-func downloadToPath(url string, path string, verify func(string) error) (err error) {
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second*90)
-	defer cancel()
-	resp, err := mihomoHttp.HttpRequest(ctx, url, http.MethodGet, nil, nil)
-	if err != nil {
-		return
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		return fmt.Errorf("unexpected status: %s", resp.Status)
-	}
-
-	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".download-*")
+// with verify and moves it to path only once it is valid. A failed download or
+// validation never replaces an existing file.
+func downloadToPath(url string, path string, verify func(string) error) error {
+	staged, err := stageDownload(url, path, "")
 	if err != nil {
 		return err
 	}
-	tmp := f.Name()
-	renamed := false
-	defer func() {
-		if !renamed {
-			_ = f.Close()
-			_ = os.Remove(tmp)
-		}
-	}()
-	if _, err = io.Copy(f, resp.Body); err != nil {
+	// Nothing is left to remove once the staged file was renamed.
+	defer func() { _ = os.Remove(staged.path) }()
+	if err := verify(staged.path); err != nil {
 		return err
 	}
-	if err = f.Close(); err != nil {
-		return err
-	}
-	if err = os.Chmod(tmp, 0o644); err != nil {
-		return err
-	}
-	if verify != nil {
-		if err = verify(tmp); err != nil {
-			return err
-		}
-	}
-	if err = os.Rename(tmp, path); err != nil {
-		return err
-	}
-	renamed = true
-	return nil
+	return installFile(staged.path, path)
 }
 
 func InitGeoSite() error {

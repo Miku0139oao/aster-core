@@ -56,11 +56,15 @@ func saveCertPoolState(t *testing.T) {
 	mutex.Lock()
 	oldPool := globalCertPool.Load()
 	oldExtra := append([]string(nil), extraCertPool...)
+	oldLastCertificates := append([]string(nil), lastCertificates...)
+	oldLastPool := lastCertPool
 	mutex.Unlock()
 	t.Cleanup(func() {
 		mutex.Lock()
 		extraCertPool = oldExtra
 		globalCertPool.Store(oldPool)
+		lastCertificates = oldLastCertificates
+		lastCertPool = oldLastPool
 		mutex.Unlock()
 	})
 }

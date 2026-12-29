@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"net/netip"
 	"os"
 	"runtime"
 	"strconv"
@@ -15,6 +14,7 @@ import (
 	"github.com/Miku0139oao/aster-core/adapter"
 	"github.com/Miku0139oao/aster-core/adapter/inbound"
 	"github.com/Miku0139oao/aster-core/adapter/outboundgroup"
+	proxyProvider "github.com/Miku0139oao/aster-core/adapter/provider"
 	asterManager "github.com/Miku0139oao/aster-core/component/aster"
 	"github.com/Miku0139oao/aster-core/component/auth"
 	"github.com/Miku0139oao/aster-core/component/ca"
@@ -42,6 +42,7 @@ import (
 	"github.com/Miku0139oao/aster-core/listener/tproxy"
 	"github.com/Miku0139oao/aster-core/log"
 	"github.com/Miku0139oao/aster-core/ntp/ntp"
+	ruleProvider "github.com/Miku0139oao/aster-core/rules/provider"
 	"github.com/Miku0139oao/aster-core/tunnel"
 	"github.com/Miku0139oao/aster-core/tunnel/statistic"
 )
@@ -104,24 +105,36 @@ func ParseWithBytes(buf []byte) (*config.Config, error) {
 	return config.Parse(buf)
 }
 
-// ApplyConfig dispatch configure to all parts without ExternalController
+// ApplyConfig dispatch configure to all parts without ExternalController. The
+// outcome is recorded, see LastApply.
 func ApplyConfig(cfg *config.Config, force bool) error {
 	mux.Lock()
 	defer mux.Unlock()
-	return applyConfigLocked(cfg, force)
+	err := applyConfigLocked(cfg, force)
+	RecordApply(err)
+	return err
 }
 
 // ApplyFromBytes parses and applies a configuration inside one critical
 // section, so the parse-time temporary general settings update cannot
-// interleave with another parse, apply or patch.
+// interleave with another parse, apply or patch. The outcome is recorded, see
+// LastApply. The controller keeps its settings; the names of those that differ
+// are logged.
 func ApplyFromBytes(buf []byte, force bool) error {
 	mux.Lock()
 	defer mux.Unlock()
 	cfg, err := config.Parse(buf)
 	if err != nil {
-		return &ParseError{Err: err}
+		err = &ParseError{Err: err}
+		RecordApply(err)
+		return err
 	}
-	return applyConfigLocked(cfg, force)
+	err = applyConfigLocked(cfg, force)
+	RecordApply(err)
+	if err == nil {
+		warnControllerSettings(cfg)
+	}
+	return err
 }
 
 // ApplyFromPath reads, parses and applies a configuration file like
@@ -129,7 +142,9 @@ func ApplyFromBytes(buf []byte, force bool) error {
 func ApplyFromPath(path string, force bool) error {
 	buf, err := readConfig(path)
 	if err != nil {
-		return &ParseError{Err: err}
+		err = &ParseError{Err: err}
+		RecordApply(err)
+		return err
 	}
 	return ApplyFromBytes(buf, force)
 }
@@ -145,6 +160,12 @@ func PatchConfig(fn func() error) error {
 func applyConfigLocked(cfg *config.Config, force bool) error {
 	log.SetLevel(cfg.General.LogLevel)
 
+	// New connections are held back from here to OnRunning, so a reload fetches
+	// what it can before. On startup there is no configuration to fetch through.
+	if tunnel.Status() == tunnel.Running {
+		prefetchProviders(cfg)
+	}
+
 	tunnel.OnSuspend()
 	resumed := false
 	defer func() {
@@ -153,15 +174,16 @@ func applyConfigLocked(cfg *config.Config, force bool) error {
 		}
 	}()
 
-	ca.ResetCertificate()
-	for _, c := range cfg.TLS.CustomTrustCert {
-		if err := ca.AddCertificate(c); err != nil {
-			log.Warnln("%s\nadd error: %s", c, err.Error())
-		}
+	// This configuration is final from here on, so the previous list is not needed.
+	certErrs, _ := ca.ReplaceCertificates(cfg.TLS.CustomTrustCert)
+	for _, err := range certErrs {
+		log.Warnln("Ignoring invalid certificate: %s", err)
 	}
 
 	updateExperimental(cfg.Experimental)
 	updateUsers(cfg.Users)
+	// Downloads below may use a proxy of cfg by name, so the proxies have to be
+	// published before the providers are loaded.
 	updateProxies(cfg.Proxies, cfg.Providers)
 	// Traffic-control Configure is transactional internally, so a failure keeps
 	// its old runtime. It must not abort the rest of the apply: skipping the
@@ -181,7 +203,7 @@ func applyConfigLocked(cfg *config.Config, force bool) error {
 	// must still be applied: skipping it leaves proxy providers unloaded and the
 	// tun, tunnel and inner listeners bound to the retired configuration.
 	inboundErr := updateInbounds(cfg, force)
-	updateIPTables(cfg)
+	iptablesErr := updateIPTables(cfg)
 	updateTunnels(cfg.Tunnels)
 
 	tunnel.OnInnerLoading()
@@ -196,17 +218,26 @@ func applyConfigLocked(cfg *config.Config, force bool) error {
 	// were still loading; the previous rule snapshot stays consistent until
 	// the atomic swap here.
 	updateRules(cfg.Rules, cfg.SubRules, cfg.RuleProviders)
+	// Everything reusable belongs to the new configuration now. Doing this only
+	// here lets a configuration that fails to parse leave the running one intact.
+	proxyProvider.CommitHealthCheckTasks(cfg.Providers)
+	proxyProvider.RetainReusableProxyProviders(cfg.Providers)
+	ruleProvider.RetainReusableRuleProviders(cfg.RuleProviders)
+	geodata.RetainGeoMatchers(cfg.GeoMatcherGeneration)
 	// TUN creation resolves route-address-set names against the published
 	// rule-provider snapshot and reads their initialized strategies, so it must
 	// run after updateRules (yet before OnRunning starts handling traffic).
 	tunErr := updateTun(cfg.General) // tun should not care "force"
-	runtime.GC()
 	tunnel.OnRunning()
 	resumed = true
+	// Releases what parsing and the retired configuration left behind. A full
+	// collection takes a while, so traffic is not kept waiting for it.
+	runtime.GC()
+	resolver.ResetConnection()
+	// Starts downloads in the background, whose DNS queries the reset would cancel.
 	updateUpdater(cfg)
 
-	resolver.ResetConnection()
-	return errors.Join(trafficControlErr, inboundErr, tunErr)
+	return errors.Join(trafficControlErr, inboundErr, iptablesErr, tunErr)
 }
 
 func updateInbounds(cfg *config.Config, force bool) error {
@@ -260,7 +291,10 @@ func configuredListenerNames(config *config.Aster) []string {
 }
 
 func initInnerTcp() {
-	inner.New(tunnel.Tunnel)
+	// Downloads in the background may be reading it, so it is only written once.
+	if inner.GetTunnel() != C.Tunnel(tunnel.Tunnel) {
+		inner.New(tunnel.Tunnel)
+	}
 }
 
 func GetGeneral() *config.General {
@@ -321,7 +355,22 @@ func GetGeneral() *config.General {
 }
 
 func updateListeners(general *config.General, listeners map[string]C.InboundListener, force bool) error {
+	restore := func() {}
+	if force {
+		// A listener that is turned off may hold the port another one moves to. The
+		// bind address has not changed yet, so restoring returns to the old one.
+		restore = listener.ReleaseDisabled(listener.Ports{
+			Port:              general.Port,
+			SocksPort:         general.SocksPort,
+			RedirPort:         general.RedirPort,
+			TProxyPort:        general.TProxyPort,
+			MixedPort:         general.MixedPort,
+			ShadowSocksConfig: general.ShadowSocksConfig,
+			VmessConfig:       general.VmessConfig,
+		}, general.TuicServer.Enable, tunnel.Tunnel)
+	}
 	if err := listener.PatchInboundListeners(listeners, tunnel.Tunnel, true); err != nil {
+		restore()
 		return err
 	}
 	if !force {
@@ -336,14 +385,16 @@ func updateListeners(general *config.General, listeners map[string]C.InboundList
 
 	bindAddress := general.BindAddress
 	listener.SetBindAddress(bindAddress)
-	listener.ReCreateHTTP(general.Port, tunnel.Tunnel)
-	listener.ReCreateSocks(general.SocksPort, tunnel.Tunnel)
-	listener.ReCreateRedir(general.RedirPort, tunnel.Tunnel)
-	listener.ReCreateTProxy(general.TProxyPort, tunnel.Tunnel)
-	listener.ReCreateMixed(general.MixedPort, tunnel.Tunnel)
-	listener.ReCreateShadowSocks(general.ShadowSocksConfig, tunnel.Tunnel)
-	listener.ReCreateVmess(general.VmessConfig, tunnel.Tunnel)
-	listener.ReCreateTuic(general.TuicServer, tunnel.Tunnel)
+	// These log their own failures. A port that is in use must not fail the whole
+	// configuration, which would keep the program from starting.
+	_ = listener.ReCreateHTTP(general.Port, tunnel.Tunnel)
+	_ = listener.ReCreateSocks(general.SocksPort, tunnel.Tunnel)
+	_ = listener.ReCreateRedir(general.RedirPort, tunnel.Tunnel)
+	_ = listener.ReCreateTProxy(general.TProxyPort, tunnel.Tunnel)
+	_ = listener.ReCreateMixed(general.MixedPort, tunnel.Tunnel)
+	_ = listener.ReCreateShadowSocks(general.ShadowSocksConfig, tunnel.Tunnel)
+	_ = listener.ReCreateVmess(general.VmessConfig, tunnel.Tunnel)
+	_ = listener.ReCreateTuic(general.TuicServer, tunnel.Tunnel)
 	return nil
 }
 
@@ -465,43 +516,6 @@ func updateRules(rules []C.Rule, subRules map[string][]C.Rule, ruleProviders map
 	tunnel.UpdateRules(rules, subRules, ruleProviders)
 }
 
-func loadProvider[T P.Provider](providers map[string]T) {
-	load := func(pv T) {
-		name := pv.Name()
-		if pv.VehicleType() == P.Compatible {
-			log.Infoln("Start initial compatible provider %s", name)
-		} else {
-			log.Infoln("Start initial provider %s", name)
-		}
-
-		if err := pv.Initial(); err != nil {
-			switch pv.Type() {
-			case P.Proxy:
-				{
-					log.Errorln("initial proxy provider %s error: %v", name, err)
-				}
-			case P.Rule:
-				{
-					log.Errorln("initial rule provider %s error: %v", name, err)
-				}
-			}
-		}
-	}
-
-	wg := sync.WaitGroup{}
-	ch := make(chan struct{}, concurrentCount)
-	for _, pv := range providers {
-		pv := pv
-		wg.Add(1)
-		ch <- struct{}{}
-		go func() {
-			defer func() { <-ch; wg.Done() }()
-			load(pv)
-		}()
-	}
-	wg.Wait()
-}
-
 func updateSniffer(snifferConfig *sniffer.Config) {
 	dispatcher, err := sniffer.NewDispatcher(snifferConfig)
 	if err != nil {
@@ -525,13 +539,13 @@ func updateUpdater(cfg *config.Config) {
 	general := cfg.General
 	updater.SetGeoAutoUpdate(general.GeoAutoUpdate)
 	updater.SetGeoUpdateInterval(general.GeoUpdateInterval)
-	defaultGeoUpdater.Reconfigure(general.GeoAutoUpdate, general.GeoUpdateInterval)
+	updateGeoUpdater(general)
 
 	controller := cfg.Controller
 	// Reconfigure the shared instance in place: replacing the package pointer
 	// would race with HTTP handlers that read DefaultUiUpdater to download the UI.
 	updater.DefaultUiUpdater.Reconfigure(controller.ExternalUI, controller.ExternalUIURL, controller.ExternalUIName)
-	updater.DefaultUiUpdater.AutoDownloadUI()
+	go updater.DefaultUiUpdater.AutoDownloadUI() // must not delay the end of the reload
 }
 
 //go:linkname temporaryUpdateGeneral github.com/Miku0139oao/aster-core/config.temporaryUpdateGeneral
@@ -562,12 +576,7 @@ func updateGeneralSettings(general *config.General, logging bool, applyGeodata b
 		log.Infoln("Use tcp concurrent")
 	}
 
-	inbound.SetTfo(general.InboundTfo)
-	inbound.SetMPTCP(general.InboundMPTCP)
-
-	keepalive.SetKeepAliveIdle(time.Duration(general.KeepAliveIdle) * time.Second)
-	keepalive.SetKeepAliveInterval(time.Duration(general.KeepAliveInterval) * time.Second)
-	keepalive.SetDisableKeepAlive(general.DisableKeepAlive)
+	UpdateSocketOptions(general)
 
 	adapter.UnifiedDelay.Store(general.UnifiedDelay)
 
@@ -590,6 +599,18 @@ func updateGeneralSettings(general *config.General, logging bool, applyGeodata b
 	}
 	mihomoHttp.SetUA(general.GlobalUA)
 	resource.SetETag(general.ETagSupport)
+}
+
+// UpdateSocketOptions sets the options every socket opened afterwards uses. It is
+// part of applying a configuration and only needed for a socket that has to exist
+// before.
+func UpdateSocketOptions(general *config.General) {
+	inbound.SetTfo(general.InboundTfo)
+	inbound.SetMPTCP(general.InboundMPTCP)
+
+	keepalive.SetKeepAliveIdle(time.Duration(general.KeepAliveIdle) * time.Second)
+	keepalive.SetKeepAliveInterval(time.Duration(general.KeepAliveInterval) * time.Second)
+	keepalive.SetDisableKeepAlive(general.DisableKeepAlive)
 }
 
 func updateUsers(users []auth.AuthUser) {
@@ -630,71 +651,11 @@ func patchSelectGroup(proxies map[string]C.Proxy) {
 	}
 }
 
-func updateIPTables(cfg *config.Config) {
-	tproxy.CleanupTProxyIPTables()
-
-	iptables := cfg.IPTables
-	if runtime.GOOS != "linux" || !iptables.Enable {
-		return
-	}
-
-	var err error
-	defer func() {
-		if err != nil {
-			log.Errorln("[IPTABLES] setting iptables failed: %s", err.Error())
-			os.Exit(2)
-		}
-	}()
-
-	if cfg.General.Tun.Enable {
-		err = fmt.Errorf("when tun is enabled, iptables cannot be set automatically")
-		return
-	}
-
-	var (
-		inboundInterface = "lo"
-		bypass           = iptables.Bypass
-		tProxyPort       = cfg.General.TProxyPort
-		dnsCfg           = cfg.DNS
-		DnsRedirect      = iptables.DnsRedirect
-
-		dnsPort netip.AddrPort
-	)
-
-	if tProxyPort == 0 {
-		err = fmt.Errorf("tproxy-port must be greater than zero")
-		return
-	}
-
-	if DnsRedirect {
-		if !dnsCfg.Enable {
-			err = fmt.Errorf("DNS server must be enable")
-			return
-		}
-
-		dnsPort, err = netip.ParseAddrPort(dnsCfg.Listen)
-		if err != nil {
-			err = fmt.Errorf("DNS server must be correct")
-			return
-		}
-	}
-
-	if iptables.InboundInterface != "" {
-		inboundInterface = iptables.InboundInterface
-	}
-
-	dialer.DefaultRoutingMark.CompareAndSwap(0, 2158)
-
-	err = tproxy.SetTProxyIPTables(inboundInterface, bypass, uint16(tProxyPort), DnsRedirect, dnsPort.Port())
-	if err != nil {
-		return
-	}
-
-	log.Infoln("[IPTABLES] Setting iptables completed")
-}
-
+// Shutdown stores the remaining state and releases what the system keeps after
+// the program ends. It does not wait for a reload or an update in progress, and
+// it is safe to call when a configuration was applied only partly or never.
 func Shutdown() {
-	defaultGeoUpdater.Reconfigure(false, 0)
+	stopGeoUpdater()
 	statistic.DefaultManager.SetTrafficObserver(nil)
 	if err := asterManager.Default.Flush(); err != nil {
 		log.Warnln("Final Aster traffic flush failed: %s", err)

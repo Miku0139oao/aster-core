@@ -107,6 +107,8 @@ aster-core -f config.age --age-secret-key '<secret-key>'
 aster-core -d /path/to/home -f /path/to/config.yaml -t
 ```
 
+`-t` 會列出所有問題，不會建立設定檔，也不會套用設定。拼錯的欄位名稱是警告，加上 `-strict` 才會算失敗；給腳本使用時可以加上 `-test-format json`。詳見[檢查設定](/reference/cli#檢查設定)。
+
 `-t` 通過仍不保證所有 runtime 條件成立，例如：
 
 - 連接埠已被其他程序使用。

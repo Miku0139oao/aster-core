@@ -13,8 +13,10 @@ import (
 )
 
 var (
-	initOnce     sync.Once
-	fileMode     os.FileMode = 0o666
+	initOnce sync.Once
+	// fileMode applies to a newly created cache file. It records visited domains
+	// and dashboard data, so other local users must not be able to read it.
+	fileMode     os.FileMode = 0o600
 	defaultCache *CacheFile
 
 	bucketSelected         = []byte("selected")

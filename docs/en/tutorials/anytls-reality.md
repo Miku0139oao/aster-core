@@ -534,6 +534,7 @@ Query-to-YAML mapping:
 | `fp` | `client-fingerprint` |
 | `pbk` | `reality-opts.public-key` |
 | `sid` | `reality-opts.short-id` |
+| `support-x25519mlkem768` (optional) | `reality-opts.support-x25519mlkem768` |
 
 If the password is not the pure hex from this page and contains `@`, `:`, `/`, `?`, `#`, or `%`, URL-encode the userinfo first. Do not concatenate the raw string.
 

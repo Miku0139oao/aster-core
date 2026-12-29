@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/Miku0139oao/aster-core/common/convert"
+
 	"github.com/stretchr/testify/require"
 )
 

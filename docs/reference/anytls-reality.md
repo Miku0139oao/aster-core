@@ -59,6 +59,7 @@ anytls://<password>@proxy.example.com:443?security=reality&sni=www.microsoft.com
 | `fp` | 瀏覽器指紋 |
 | `pbk` | REALITY 公開金鑰 |
 | `sid` | short ID |
+| `support-x25519mlkem768` | 選填，`true` 或 `false`，對應 `reality-opts.support-x25519mlkem768` |
 | `#AnyTLS-REALITY` | 顯示名稱，可自行修改 |
 
 如果使用 `username:password@host` 的寫法，Aster 會使用冒號後面的內容當作密碼。

@@ -29,6 +29,9 @@ import (
 
 const maxPacketLength = 0x3fff
 
+// handshakeTimeout bounds how long a client may take to send its first request.
+var handshakeTimeout = N.HandshakeTimeout
+
 type Listener struct {
 	closed    atomic.Bool
 	config    LC.SnellServer
@@ -163,6 +166,9 @@ func (l *Listener) AddrList() (addrList []net.Addr) {
 
 func (l *Listener) HandleConn(rawConn net.Conn, tunnel C.Tunnel, additions ...inbound.Addition) {
 	defer rawConn.Close()
+	// Only the first request is bounded. A client that reuses the stream may
+	// leave it idle for as long as it likes between two requests.
+	finishHandshake := N.SetHandshakeDeadline(rawConn, handshakeTimeout)
 	user, loaded := shadowtls.UserFromConn(rawConn)
 	if jlsUser, jlsLoaded := jls.UserFromConn(rawConn); jlsLoaded {
 		user, loaded = jlsUser, true
@@ -187,14 +193,17 @@ func (l *Listener) HandleConn(rawConn net.Conn, tunnel C.Tunnel, additions ...in
 		stream = snell.ServerStreamConn(conn, []byte(l.config.Psk), l.config.Version)
 	}
 	for {
-		reuse, err := l.handleRequest(stream, tunnel, additions...)
+		reuse, err := l.handleRequest(stream, finishHandshake, tunnel, additions...)
 		if err != nil || !reuse {
 			return
 		}
 	}
 }
 
-func (l *Listener) handleRequest(stream *snell.Snell, tunnel C.Tunnel, additions ...inbound.Addition) (bool, error) {
+// handleRequest serves one request and reports whether the stream can carry
+// another one. finishHandshake is called as soon as the request is parsed and
+// before anything is relayed.
+func (l *Listener) handleRequest(stream *snell.Snell, finishHandshake func(), tunnel C.Tunnel, additions ...inbound.Addition) (bool, error) {
 	br := bufio.NewReader(stream)
 	version, err := br.ReadByte()
 	if err != nil {
@@ -220,12 +229,12 @@ func (l *Listener) handleRequest(stream *snell.Snell, tunnel C.Tunnel, additions
 
 	switch command {
 	case snell.CommandConnect, snell.CommandConnectV2:
-		return l.handleTCP(stream, br, command == snell.CommandConnectV2, clientID, tunnel, additions...)
+		return l.handleTCP(stream, br, command == snell.CommandConnectV2, clientID, finishHandshake, tunnel, additions...)
 	case snell.CommandUDP:
 		if !l.config.UDP {
 			return false, errors.New("snell UDP is disabled")
 		}
-		return false, l.handleUDP(stream, clientID, tunnel, additions...)
+		return false, l.handleUDP(stream, clientID, finishHandshake, tunnel, additions...)
 	default:
 		return false, fmt.Errorf("snell unknown command: %d", command)
 	}
@@ -246,7 +255,7 @@ func readClientID(r *bufio.Reader) (string, error) {
 	return string(id), nil
 }
 
-func (l *Listener) handleTCP(stream *snell.Snell, br *bufio.Reader, reuse bool, clientID string, tunnel C.Tunnel, additions ...inbound.Addition) (bool, error) {
+func (l *Listener) handleTCP(stream *snell.Snell, br *bufio.Reader, reuse bool, clientID string, finishHandshake func(), tunnel C.Tunnel, additions ...inbound.Addition) (bool, error) {
 	hostLen, err := br.ReadByte()
 	if err != nil {
 		return false, err
@@ -263,24 +272,31 @@ func (l *Listener) handleTCP(stream *snell.Snell, br *bufio.Reader, reuse bool, 
 	if _, err := io.ReadFull(br, portBytes[:]); err != nil {
 		return false, err
 	}
+	finishHandshake()
 
 	metadata := l.metadata(C.TCP, string(hostBytes), binary.BigEndian.Uint16(portBytes[:]), stream, clientID, additions...)
-	conn := &tcpRequestConn{
+	requestConn := &tcpRequestConn{
 		Conn:   stream,
 		reader: br,
 		reuse:  reuse,
 	}
-	tunnel.HandleTCPConn(conn, metadata)
-	if !reuse {
-		return false, nil
-	}
-	return true, nil
+	// The record layer is stateful: its nonce advances as soon as a record
+	// header is opened, so a read deadline that expires while the body is still
+	// in flight would desynchronize the whole stream. N.NewDeadlineConn only
+	// gives up waiting and lets the underlying read finish.
+	tunnel.HandleTCPConn(N.NewDeadlineConn(requestConn), metadata)
+
+	// That read may outlive HandleTCPConn, for example after a failed dial. The
+	// stream can only be handed to the next request once this one was read up to
+	// its end marker.
+	return reuse && requestConn.readEOF.Load(), nil
 }
 
-func (l *Listener) handleUDP(stream *snell.Snell, clientID string, tunnel C.Tunnel, additions ...inbound.Addition) error {
+func (l *Listener) handleUDP(stream *snell.Snell, clientID string, finishHandshake func(), tunnel C.Tunnel, additions ...inbound.Addition) error {
 	if _, err := stream.Write([]byte{snell.CommandTunnel}); err != nil {
 		return err
 	}
+	finishHandshake()
 
 	connID := utils.NewUUIDV4().String()
 	localAddr := N.NewCustomAddr(C.SNELL.String(), connID, stream.RemoteAddr())
@@ -357,11 +373,16 @@ type tcpRequestConn struct {
 	writeMu      sync.Mutex
 	closeOnce    sync.Once
 	replyWritten bool
+	readEOF      atomic.Bool // the client's end marker for this request was read
 }
 
 func (c *tcpRequestConn) Read(p []byte) (int, error) {
+	if c.readEOF.Load() {
+		return 0, io.EOF // whatever follows belongs to the next request
+	}
 	n, err := c.reader.Read(p)
 	if errors.Is(err, shadowaead.ErrZeroChunk) {
+		c.readEOF.Store(true)
 		err = io.EOF
 	}
 	return n, err
