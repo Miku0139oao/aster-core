@@ -154,23 +154,39 @@ func NewWithConfig(config LC.AuthServer, lc C.InboundListenConfig, tunnel C.Tunn
 type prefixConn struct {
 	net.Conn
 	head byte
-	read bool
+	read atomic.Bool
 }
 
 func (c *prefixConn) Read(p []byte) (int, error) {
-	if c.read {
+	if c.read.Load() {
 		return c.Conn.Read(p)
 	}
 	if len(p) == 0 {
 		return 0, nil
 	}
 	p[0] = c.head
-	c.read = true
+	c.read.Store(true)
 	if len(p) == 1 {
 		return 1, nil
 	}
 	n, err := c.Conn.Read(p[1:])
 	return 1 + n, err
+}
+
+// Upstream lets sing's Cast/Unwrap chain (CloseWrite and the zero-copy paths)
+// reach the underlying net.Conn.
+func (c *prefixConn) Upstream() any {
+	return c.Conn
+}
+
+// ReaderReplaceable is true only once the buffered head byte has been read.
+func (c *prefixConn) ReaderReplaceable() bool {
+	return c.read.Load()
+}
+
+// WriterReplaceable reports that writes always go straight to the underlying conn.
+func (c *prefixConn) WriterReplaceable() bool {
+	return true
 }
 
 func handleConn(conn net.Conn, tunnel C.Tunnel, store auth.AuthStore, additions ...inbound.Addition) {

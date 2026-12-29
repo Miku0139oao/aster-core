@@ -75,6 +75,24 @@ func TestBaseProviderPublishesStrategiesAtomically(t *testing.T) {
 	wg.Wait()
 }
 
+func TestRulesParseSingleLineYAMLWithPayloadAndRules(t *testing.T) {
+	for _, suffix := range []string{"", "\n"} {
+		buf := []byte(`{"payload":["a.example.com"],"rules":["b.example.com"]}` + suffix)
+		strategy, err := rulesParse(buf, NewDomainStrategy(), P.YamlRule)
+		if err != nil {
+			t.Fatalf("parse single-line payload+rules (newline=%q): %v", suffix, err)
+		}
+		if strategy.Count() != 2 {
+			t.Fatalf("newline=%q: count=%d want 2", suffix, strategy.Count())
+		}
+		for _, host := range []string{"a.example.com", "b.example.com"} {
+			if !strategy.Match(&C.Metadata{Host: host}, C.RuleMatchHelper{}) {
+				t.Fatalf("newline=%q: host %q not loaded", suffix, host)
+			}
+		}
+	}
+}
+
 func TestRulesParseSingleLineYAML(t *testing.T) {
 	strategy, err := rulesParse(
 		[]byte("payload: [example.com, api.example.com]"),

@@ -2,6 +2,7 @@ package congestion
 
 import (
 	"math"
+	"math/bits"
 	"time"
 
 	"github.com/metacubex/quic-go/congestion"
@@ -203,6 +204,7 @@ func (m *maxAckHeightTracker) Update(
 		extraAcked: extraBytesAcked,
 		bytesAcked: m.aggregationEpochBytes,
 		timeDelta:  aggregationDelta,
+		round:      roundTripCount,
 	}
 	m.maxAckHeightFilter.Update(newEvent, roundTripCount)
 	return extraBytesAcked
@@ -558,9 +560,21 @@ func (b *bandwidthSampler) OnPacketSent(
 	bytesInFlight congestion.ByteCount,
 	isRetransmittable bool,
 ) {
+	// quic-go allocates packet numbers per encryption level and restarts them
+	// at 0, so the packet number is not globally increasing. A packet number
+	// that does not increase marks the start of a new packet number space:
+	// drop the previous space's entries instead of letting Emplace reject the
+	// new packets and letting stale entries match the new space's ACKs.
+	newPacketNumberSpace := b.lastSentPacket != invalidPacketNumber && packetNumber <= b.lastSentPacket
+	if newPacketNumberSpace {
+		b.resetForNewPacketNumberSpace()
+	}
 	b.lastSentPacket = packetNumber
 
 	if !isRetransmittable {
+		if newPacketNumberSpace {
+			b.resetA0Point(sentTime)
+		}
 		return
 	}
 
@@ -572,19 +586,8 @@ func (b *bandwidthSampler) OnPacketSent(
 	// artificially low samples for most packets in flight, but it provides with
 	// samples at important points where we would not have them otherwise, most
 	// importantly at the beginning of the connection.
-	if bytesInFlight == 0 {
-		b.lastAckedPacketAckTime = sentTime
-		if b.overestimateAvoidance {
-			b.recentAckPoints.Clear()
-			b.recentAckPoints.Update(sentTime, b.totalBytesAcked)
-			b.a0Candidates.Clear()
-			b.a0Candidates.PushBack(*b.recentAckPoints.MostRecentPoint())
-		}
-		b.totalBytesSentAtLastAckedPacket = b.totalBytesSent
-
-		// In this situation ack compression is not a concern, set send rate to
-		// effectively infinite.
-		b.lastAckedPacketSentTime = sentTime
+	if bytesInFlight == 0 || newPacketNumberSpace {
+		b.resetA0Point(sentTime)
 	}
 
 	b.connectionStateMap.Emplace(packetNumber, newConnectionStateOnSentPacket(
@@ -593,6 +596,27 @@ func (b *bandwidthSampler) OnPacketSent(
 		bytesInFlight+bytes,
 		b,
 	))
+}
+
+func (b *bandwidthSampler) resetForNewPacketNumberSpace() {
+	b.connectionStateMap = newPacketNumberIndexedQueue[connectionStateOnSentPacket](defaultConnectionStateMapQueueSize)
+	b.lastAckedPacket = invalidPacketNumber
+	b.endOfAppLimitedPhase = invalidPacketNumber
+}
+
+func (b *bandwidthSampler) resetA0Point(sentTime monotime.Time) {
+	b.lastAckedPacketAckTime = sentTime
+	if b.overestimateAvoidance {
+		b.recentAckPoints.Clear()
+		b.recentAckPoints.Update(sentTime, b.totalBytesAcked)
+		b.a0Candidates.Clear()
+		b.a0Candidates.PushBack(*b.recentAckPoints.MostRecentPoint())
+	}
+	b.totalBytesSentAtLastAckedPacket = b.totalBytesSent
+
+	// In this situation ack compression is not a concern, set send rate to
+	// effectively infinite.
+	b.lastAckedPacketSentTime = sentTime
 }
 
 func (b *bandwidthSampler) OnCongestionEvent(
@@ -866,8 +890,21 @@ func sentPacketToSendTimeState(sentPacket *connectionStateOnSentPacket, sendTime
 // BytesFromBandwidthAndTimeDelta calculates the bytes
 // from a bandwidth(bits per second) and a time delta
 func bytesFromBandwidthAndTimeDelta(bandwidth Bandwidth, delta time.Duration) congestion.ByteCount {
-	return (congestion.ByteCount(bandwidth) * congestion.ByteCount(delta)) /
-		(congestion.ByteCount(time.Second) * 8)
+	if bandwidth == 0 || delta <= 0 {
+		return 0
+	}
+	// Compute bandwidth * delta as a 128-bit product so high bandwidth-delay
+	// products cannot overflow, and saturate if the result does not fit.
+	const divisor = uint64(8 * time.Second)
+	hi, lo := bits.Mul64(uint64(bandwidth), uint64(delta))
+	if hi >= divisor {
+		return math.MaxInt64
+	}
+	quot, _ := bits.Div64(hi, lo, divisor)
+	if quot > math.MaxInt64 {
+		return math.MaxInt64
+	}
+	return congestion.ByteCount(quot)
 }
 
 func timeDeltaFromBytesAndBandwidth(bytes congestion.ByteCount, bandwidth Bandwidth) time.Duration {

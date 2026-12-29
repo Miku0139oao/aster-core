@@ -110,6 +110,9 @@ func buildSubscriptionLink(publicBaseURL string, managed C.ManagedUserListener, 
 		if config.ShadowTLS.Enable || config.ResTLS.Enable || config.JLSConfig.Enable {
 			return "", ErrNotFound
 		}
+		if config.Decryption != "" && config.Decryption != "none" {
+			return "", ErrNotFound
+		}
 		if port == "" {
 			port = config.Port
 		}

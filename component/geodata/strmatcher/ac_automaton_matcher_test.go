@@ -69,6 +69,38 @@ func TestMphMatchFullDomainNoAlloc(t *testing.T) {
 	}
 }
 
+func TestACAutomatonMatchesSubstrThroughFailChain(t *testing.T) {
+	ac := NewACAutomaton()
+	if !ac.Add("google", Substr) || !ac.Add("xgoogleads", Substr) {
+		t.Fatal("supported patterns were rejected")
+	}
+	ac.Build()
+
+	for _, input := range []string{"googleads", "googleads.example", "www.googleads.com"} {
+		if !ac.Match(input) {
+			t.Errorf("Match(%q) = false, want true", input)
+		}
+	}
+	for _, input := range []string{"goole", "gogle", "example.com"} {
+		if ac.Match(input) {
+			t.Errorf("Match(%q) = true, want false", input)
+		}
+	}
+}
+
+func TestMphMatcherMatchesSubstrThroughFailChain(t *testing.T) {
+	group := NewMphMatcherGroup()
+	for _, pattern := range []string{"google", "xgoogleads"} {
+		if _, err := group.AddPattern(pattern, Substr); err != nil {
+			t.Fatal(err)
+		}
+	}
+	group.Build()
+	if len(group.Match("googleads.example")) == 0 {
+		t.Fatal("substring ending inside a longer trie state was not matched")
+	}
+}
+
 func TestACIndexDoesNotAliasUnsupportedBytes(t *testing.T) {
 	idx, ok := acCharIndex('A')
 	if !ok || idx != 0 {

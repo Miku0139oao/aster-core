@@ -1,6 +1,7 @@
 package xhttp
 
 import (
+	"context"
 	"errors"
 	"io"
 	"strconv"
@@ -10,24 +11,36 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestUploadQueueRejectsPacketOverflowWithoutBlocking(t *testing.T) {
+func TestUploadQueueBackpressuresPacketOverflow(t *testing.T) {
 	q := NewUploadQueue(2)
+	require.NoError(t, q.Push(Packet{Seq: 0, Payload: []byte{'0'}}))
 	require.NoError(t, q.Push(Packet{Seq: 1, Payload: []byte{'1'}}))
-	require.NoError(t, q.Push(Packet{Seq: 2, Payload: []byte{'2'}}))
 
 	done := make(chan error, 1)
-	go func() { done <- q.Push(Packet{Seq: 3, Payload: []byte{'3'}}) }()
+	go func() { done <- q.Push(Packet{Seq: 2, Payload: []byte{'2'}}) }()
 	select {
 	case err := <-done:
-		require.ErrorIs(t, err, ErrQueueTooLarge)
-	case <-time.After(100 * time.Millisecond):
-		t.Fatal("overflowing producer blocked instead of failing fast")
+		require.Failf(t, "overflowing producer did not wait", "err=%v", err)
+	case <-time.After(50 * time.Millisecond):
 	}
 
 	buf := make([]byte, 4)
 	n, err := q.Read(buf)
-	require.Zero(t, n)
-	require.ErrorIs(t, err, ErrQueueTooLarge)
+	require.NoError(t, err)
+	require.Equal(t, "0", string(buf[:n]))
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(time.Second):
+		t.Fatal("producer did not resume after the reader drained a packet")
+	}
+
+	n, err = q.Read(buf)
+	require.NoError(t, err)
+	require.Equal(t, "1", string(buf[:n]))
+	n, err = q.Read(buf)
+	require.NoError(t, err)
+	require.Equal(t, "2", string(buf[:n]))
 	require.NoError(t, q.Close())
 }
 
@@ -36,28 +49,144 @@ func TestUploadQueueAllowsDuplicateReplacementAtPacketLimit(t *testing.T) {
 	require.NoError(t, q.Push(Packet{Seq: 0, Payload: []byte("aa")}))
 	require.NoError(t, q.Push(Packet{Seq: 1, Payload: []byte("bb")}))
 	require.NoError(t, q.Push(Packet{Seq: 1, Payload: []byte("b")}))
-	require.ErrorIs(t, q.Push(Packet{Seq: 2, Payload: []byte("c")}), ErrQueueTooLarge)
+
+	done := make(chan error, 1)
+	go func() { done <- q.Push(Packet{Seq: 2, Payload: []byte("c")}) }()
+	select {
+	case err := <-done:
+		require.Failf(t, "overflowing producer did not wait", "err=%v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
 
 	buf := make([]byte, 4)
 	n, err := q.Read(buf)
 	require.NoError(t, err)
 	require.Equal(t, "aa", string(buf[:n]))
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(time.Second):
+		t.Fatal("producer did not resume after the reader drained a packet")
+	}
 	n, err = q.Read(buf)
 	require.NoError(t, err)
 	require.Equal(t, "b", string(buf[:n]))
+	n, err = q.Read(buf)
+	require.NoError(t, err)
+	require.Equal(t, "c", string(buf[:n]))
 	require.NoError(t, q.Close())
 }
 
 func TestUploadQueueByteLimitAndCloseReleaseReferences(t *testing.T) {
 	q := NewUploadQueue(4, 3)
+	require.ErrorIs(t, q.Push(Packet{Seq: 0, Payload: []byte("abcd")}), ErrQueueTooLarge)
 	require.NoError(t, q.Push(Packet{Seq: 0, Payload: []byte("abc")}))
-	require.ErrorIs(t, q.Push(Packet{Seq: 1, Payload: []byte("d")}), ErrQueueTooLarge)
+
+	done := make(chan error, 1)
+	go func() { done <- q.Push(Packet{Seq: 1, Payload: []byte("d")}) }()
+	select {
+	case err := <-done:
+		require.Failf(t, "producer did not wait for byte backpressure", "err=%v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+
 	require.NoError(t, q.Close())
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, io.ErrClosedPipe)
+	case <-time.After(time.Second):
+		t.Fatal("producer did not wake when the queue closed")
+	}
 	require.Nil(t, q.packets)
 	require.Nil(t, q.buf)
 	require.False(t, q.hasReady)
 	require.Zero(t, q.queuedBytes)
 	require.True(t, errors.Is(q.CanPush(2), io.ErrClosedPipe))
+}
+
+func TestUploadQueueAdmitsInOrderPacketWhenFull(t *testing.T) {
+	q := NewUploadQueue(2, 4)
+	require.NoError(t, q.Push(Packet{Seq: 1, Payload: []byte("b")}))
+	require.NoError(t, q.Push(Packet{Seq: 2, Payload: []byte("c")}))
+
+	done := make(chan error, 1)
+	go func() { done <- q.Push(Packet{Seq: 0, Payload: []byte("a")}) }()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(time.Second):
+		t.Fatal("in-order packet blocked behind out-of-order packets")
+	}
+
+	buf := make([]byte, 4)
+	for _, want := range []string{"a", "b", "c"} {
+		n, err := q.Read(buf)
+		require.NoError(t, err)
+		require.Equal(t, want, string(buf[:n]))
+	}
+	require.NoError(t, q.Close())
+}
+
+func TestUploadQueuePushWaitHonorsContext(t *testing.T) {
+	q := NewUploadQueue(1)
+	require.NoError(t, q.Push(Packet{Seq: 0, Payload: []byte("a")}))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- q.PushWithContext(ctx, Packet{Seq: 1, Payload: []byte("b")}) }()
+	select {
+	case err := <-done:
+		require.Failf(t, "producer did not wait", "err=%v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(time.Second):
+		t.Fatal("producer did not wake when the context was canceled")
+	}
+	require.NoError(t, q.Close())
+}
+
+func TestUploadQueueCancelDoesNotLoseWakeup(t *testing.T) {
+	for i := 0; i < 200; i++ {
+		q := NewUploadQueue(1)
+		require.NoError(t, q.Push(Packet{Seq: 0, Payload: []byte("a")}))
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() {
+			done <- q.PushWithContext(ctx, Packet{Seq: 1, Payload: []byte("b")})
+		}()
+		cancel()
+		select {
+		case err := <-done:
+			require.ErrorIs(t, err, context.Canceled)
+		case <-time.After(time.Second):
+			t.Fatal("canceled push lost its wakeup")
+		}
+		require.NoError(t, q.Close())
+	}
+}
+
+func TestUploadQueueAcknowledgesConsumedDuplicate(t *testing.T) {
+	q := NewUploadQueue(1)
+	require.NoError(t, q.Push(Packet{Seq: 0, Payload: []byte("a")}))
+
+	buf := make([]byte, 1)
+	n, err := q.Read(buf)
+	require.NoError(t, err)
+	require.Equal(t, "a", string(buf[:n]))
+
+	require.NoError(t, q.Push(Packet{Seq: 0, Payload: []byte("a")}))
+	require.Zero(t, q.QueuedBytes())
+	require.NoError(t, q.Push(Packet{Seq: 1, Payload: []byte("b")}))
+	n, err = q.Read(buf)
+	require.NoError(t, err)
+	require.Equal(t, "b", string(buf[:n]))
+	require.NoError(t, q.Close())
 }
 
 func TestUploadQueueReassemblesOutOfOrder(t *testing.T) {

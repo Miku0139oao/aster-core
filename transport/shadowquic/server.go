@@ -131,6 +131,9 @@ func (s *Server) handleBrutalNegotiation(state *connState, conn net.Conn) {
 }
 
 func (s *Server) configureBrutalCongestion(quicConn *quic.Conn, clientRx uint64) (bool, error) {
+	if clientRx > brutalNegotiationMaxRx {
+		return false, errBrutalNegotiationRxRange
+	}
 	if s.option.ReceiveBPS > 0 && s.option.IgnoreClientBandwidth && clientRx == 0 {
 		return false, errors.New("shadowquic: brutal negotiation failed")
 	}

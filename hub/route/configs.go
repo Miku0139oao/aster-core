@@ -423,8 +423,14 @@ func (e *tunPatchValidationError) Error() string { return e.err.Error() }
 func (e *tunPatchValidationError) Unwrap() error { return e.err }
 
 func patchConfigs(w http.ResponseWriter, r *http.Request) {
-	general := &configSchema{}
+	var general *configSchema
 	if err := decodeRequestJSON(w, r, &general); err != nil {
+		writeDecodeJSONError(w, r, err)
+		return
+	}
+	// A JSON null body decodes to a nil pointer; reject it instead of
+	// dereferencing nil in applyConfigPatch.
+	if general == nil {
 		render.Status(r, http.StatusBadRequest)
 		render.JSON(w, r, ErrBadRequest)
 		return
@@ -464,6 +470,9 @@ func applyConfigPatch(general *configSchema) error {
 				return LC.Tun{}, &tunPatchValidationError{err: err}
 			}
 			if err := config.ValidateTunProcessorsPerChannel(merged.ProcessorsPerChannel); err != nil {
+				return LC.Tun{}, &tunPatchValidationError{err: err}
+			}
+			if err := config.ValidateTunGSOMaxSize(merged.GSOMaxSize); err != nil {
 				return LC.Tun{}, &tunPatchValidationError{err: err}
 			}
 			if err := config.ValidateKernelDirectTun(merged); err != nil {
@@ -540,9 +549,8 @@ func updateConfigs(w http.ResponseWriter, r *http.Request) {
 		Path    string `json:"path"`
 		Payload string `json:"payload"`
 	}{}
-	if err := decodeRequestJSON(w, r, &req); err != nil {
-		render.Status(r, http.StatusBadRequest)
-		render.JSON(w, r, ErrBadRequest)
+	if err := decodeRequestJSONLimit(w, r, &req, configPayloadBodyLimit); err != nil {
+		writeDecodeJSONError(w, r, err)
 		return
 	}
 

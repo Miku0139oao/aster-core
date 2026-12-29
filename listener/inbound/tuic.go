@@ -2,6 +2,7 @@ package inbound
 
 import (
 	"strings"
+	"sync"
 
 	C "github.com/Miku0139oao/aster-core/constant"
 	LC "github.com/Miku0139oao/aster-core/listener/config"
@@ -37,6 +38,7 @@ type Tuic struct {
 	config *TuicOption
 	l      *tuic.Listener
 	ts     LC.TuicServer
+	mu     sync.Mutex
 }
 
 func NewTuic(options *TuicOption) (*Tuic, error) {
@@ -76,6 +78,12 @@ func (t *Tuic) Config() C.InboundConfig {
 
 // Address implements constant.InboundListener
 func (t *Tuic) Address() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.addressLocked()
+}
+
+func (t *Tuic) addressLocked() string {
 	var addrList []string
 	if t.l != nil {
 		for _, addr := range t.l.AddrList() {
@@ -87,17 +95,21 @@ func (t *Tuic) Address() string {
 
 // Listen implements constant.InboundListener
 func (t *Tuic) Listen(tunnel C.Tunnel) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	var err error
 	t.l, err = tuic.New(t.ts, t.ListenConfig(), tunnel, t.Additions()...)
 	if err != nil {
 		return err
 	}
-	log.Infoln("Tuic[%s] proxy listening at: %s", t.Name(), t.Address())
+	log.Infoln("Tuic[%s] proxy listening at: %s", t.Name(), t.addressLocked())
 	return nil
 }
 
 // Close implements constant.InboundListener
 func (t *Tuic) Close() error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	l := t.l
 	t.l = nil
 	if l == nil {

@@ -111,6 +111,34 @@ func TestTCPTrackerServesQuotaPortalForNewHTTPConnection(t *testing.T) {
 	require.Len(t, writeCounts, 1)
 }
 
+func TestTCPTrackerReadBufferAdvancesPortalOffsetByWrittenBytes(t *testing.T) {
+	response := []byte("HTTP/1.1 302 Found\r\nLocation: http://portal.example/\r\nCache-Control: no-store\r\n\r\n")
+	tracker := &tcpTracker{control: &tcpControl{portalResponse: response}}
+
+	// A full buffer reports ErrShortBuffer without consuming any response.
+	full := buf.NewSize(4)
+	t.Cleanup(full.Release)
+	_, err := full.Write([]byte("1234"))
+	require.NoError(t, err)
+	require.ErrorIs(t, tracker.ReadBuffer(full), io.ErrShortBuffer)
+	require.Zero(t, tracker.control.portalOffset)
+
+	// Partial writes advance the offset only by the bytes actually copied.
+	var got []byte
+	for len(got) < len(response) {
+		chunk := buf.NewSize(8)
+		require.NoError(t, tracker.ReadBuffer(chunk))
+		require.NotEmpty(t, chunk.Bytes())
+		got = append(got, chunk.Bytes()...)
+		chunk.Release()
+	}
+	require.Equal(t, response, got)
+
+	tail := buf.NewSize(8)
+	t.Cleanup(tail.Release)
+	require.ErrorIs(t, tracker.ReadBuffer(tail), io.EOF)
+}
+
 func configureEnabledTrafficControl(tb testing.TB) {
 	tb.Helper()
 	config := &trafficControl.Config{

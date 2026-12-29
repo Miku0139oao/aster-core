@@ -13,6 +13,15 @@ const (
 	brutalMinAckRate              = 0.8
 	brutalCongestionWindowFactor  = 2
 	brutalInitialCongestionWindow = congestion.ByteCount(10240)
+	// brutalMinBps is the smallest positive rate accepted, so the pacer never
+	// divides by zero.
+	brutalMinBps = uint64(1)
+	// brutalMaxBps bounds the supplied bandwidth in bytes per second so that
+	// the conversions to the signed ByteCount and the float64 window math stay
+	// in range. 1 TiB/s (about 8.8 Tbit/s) is far beyond any real link.
+	brutalMaxBps = uint64(1 << 40)
+	// brutalMaxCongestionWindow bounds the computed congestion window.
+	brutalMaxCongestionWindow = congestion.ByteCount(1 << 50)
 )
 
 var _ congestion.CongestionControlEx = (*BrutalSender)(nil)
@@ -34,13 +43,18 @@ type brutalPacketInfo struct {
 }
 
 func NewBrutalSender(bps uint64) *BrutalSender {
+	bps = min(max(bps, brutalMinBps), brutalMaxBps)
 	b := &BrutalSender{
 		bps:             congestion.ByteCount(bps),
 		maxDatagramSize: congestion.InitialPacketSize,
 		ackRate:         1,
 	}
 	b.pacer = NewPacer(func() congestion.ByteCount {
-		return congestion.ByteCount(float64(b.bps) / b.ackRate)
+		rate := congestion.ByteCount(float64(b.bps) / b.ackRate)
+		if rate < congestion.ByteCount(brutalMinBps) {
+			rate = congestion.ByteCount(brutalMinBps)
+		}
+		return rate
 	})
 	return b
 }
@@ -69,7 +83,11 @@ func (b *BrutalSender) GetCongestionWindow() congestion.ByteCount {
 	if rtt <= 0 {
 		return brutalInitialCongestionWindow
 	}
-	cwnd := congestion.ByteCount(float64(b.bps) * rtt.Seconds() * brutalCongestionWindowFactor / b.ackRate)
+	cwndFloat := float64(b.bps) * rtt.Seconds() * brutalCongestionWindowFactor / b.ackRate
+	if cwndFloat >= float64(brutalMaxCongestionWindow) {
+		return brutalMaxCongestionWindow
+	}
+	cwnd := congestion.ByteCount(cwndFloat)
 	if cwnd < b.maxDatagramSize {
 		cwnd = b.maxDatagramSize
 	}

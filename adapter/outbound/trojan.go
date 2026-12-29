@@ -108,7 +108,7 @@ func (t *Trojan) StreamConnContext(ctx context.Context, c net.Conn, metadata *C.
 			alpn = t.option.ALPN
 		}
 
-		if t.shadowTLSConfig != nil || t.restlsConfig != nil || t.jlsConfig != nil {
+		if t.shadowTLSConfig != nil || t.restlsConfig != nil || t.jlsConfig != nil || t.realityConfig != nil {
 			c, err = vmess.StreamTLSConn(ctx, c, &vmess.TLSConfig{
 				Host:              t.option.SNI,
 				SkipCertVerify:    t.option.SkipCertVerify,
@@ -121,6 +121,7 @@ func (t *Trojan) StreamConnContext(ctx context.Context, c net.Conn, metadata *C.
 				ShadowTLS:         t.shadowTLSConfig,
 				Restls:            t.restlsConfig,
 				JLS:               t.jlsConfig,
+				Reality:           t.realityConfig,
 			})
 			if err != nil {
 				return nil, err

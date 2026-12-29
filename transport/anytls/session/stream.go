@@ -112,6 +112,9 @@ func (s *Stream) runDieHook() {
 func (s *Stream) closeLocally() {
 	var once bool
 	s.dieOnce.Do(func() {
+		// A stream that dies before its SYNACK will never receive one; its
+		// watcher must not later close the still-healthy session.
+		s.sess.cancelSynDone(s.id)
 		s.setDieError(net.ErrClosed)
 		s.pipeR.Close()
 		once = true
@@ -124,6 +127,7 @@ func (s *Stream) closeLocally() {
 func (s *Stream) closeWithError(err error) error {
 	var once bool
 	s.dieOnce.Do(func() {
+		s.sess.cancelSynDone(s.id)
 		s.setDieError(err)
 		s.pipeR.Close()
 		once = true

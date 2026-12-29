@@ -6,9 +6,12 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/Miku0139oao/aster-core/transport/vless"
+
 	"github.com/metacubex/sing/common/buf"
 	"github.com/metacubex/sing/common/bufio"
 	M "github.com/metacubex/sing/common/metadata"
+	N "github.com/metacubex/sing/common/network"
 )
 
 type discardNetConn struct {
@@ -59,6 +62,62 @@ func TestServerPacketConnWriteToLengthPrefix(t *testing.T) {
 		t.Fatalf("n=%d", n)
 	}
 	want := []byte{0, 3, 'a', 'b', 'c'}
+	if string(capture.data) != string(want) {
+		t.Fatalf("got %v want %v", capture.data, want)
+	}
+}
+
+// TestServerPacketConnWriteToResponseHeader covers the production chain where
+// serverPacketConn wraps *serverConn, which prepends the [Version, 0] response
+// header on top of the 2-byte length prefix. The first datagram must carry both
+// headers and later datagrams only the length prefix.
+func TestServerPacketConnWriteToResponseHeader(t *testing.T) {
+	capture := &captureNetConn{}
+	responseConn := &serverConn{ExtendedConn: bufio.NewExtendedConn(capture)}
+	conn := newServerPacketConn(bufio.NewExtendedConn(responseConn), M.ParseSocksaddr("192.0.2.1:443"))
+
+	if n, err := conn.WriteTo([]byte("abc"), nil); err != nil {
+		t.Fatal(err)
+	} else if n != 3 {
+		t.Fatalf("n=%d", n)
+	}
+	wantFirst := []byte{vless.Version, 0, 0, 3, 'a', 'b', 'c'}
+	if string(capture.data) != string(wantFirst) {
+		t.Fatalf("first datagram: got %v want %v", capture.data, wantFirst)
+	}
+
+	capture.data = nil
+	if n, err := conn.WriteTo([]byte("de"), nil); err != nil {
+		t.Fatal(err)
+	} else if n != 2 {
+		t.Fatalf("n=%d", n)
+	}
+	wantSecond := []byte{0, 2, 'd', 'e'}
+	if string(capture.data) != string(wantSecond) {
+		t.Fatalf("second datagram: got %v want %v", capture.data, wantSecond)
+	}
+}
+
+func TestServerPacketConnWritePacketResponseHeader(t *testing.T) {
+	capture := &captureNetConn{}
+	responseConn := &serverConn{ExtendedConn: bufio.NewExtendedConn(capture)}
+	conn := newServerPacketConn(bufio.NewExtendedConn(responseConn), M.ParseSocksaddr("192.0.2.1:443"))
+
+	payload := []byte("abc")
+	headroom := N.CalculateFrontHeadroom(conn)
+	if headroom != 4 {
+		t.Fatalf("headroom=%d, want 4", headroom)
+	}
+	buffer := buf.NewSize(len(payload) + headroom)
+	defer buffer.Release()
+	buffer.Resize(headroom, 0)
+	if _, err := buffer.Write(payload); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.WritePacket(buffer, M.ParseSocksaddr("192.0.2.1:443")); err != nil {
+		t.Fatal(err)
+	}
+	want := []byte{vless.Version, 0, 0, 3, 'a', 'b', 'c'}
 	if string(capture.data) != string(want) {
 		t.Fatalf("got %v want %v", capture.data, want)
 	}

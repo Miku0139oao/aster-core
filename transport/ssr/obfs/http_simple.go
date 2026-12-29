@@ -3,7 +3,6 @@ package obfs
 import (
 	"bytes"
 	"encoding/hex"
-	"io"
 	"net"
 	"strconv"
 	"strings"
@@ -32,14 +31,17 @@ type httpConn struct {
 	hasSentHeader bool
 	hasRecvHeader bool
 	buf           []byte
+	recvBuf       []byte
 }
+
+const maxHTTPHeaderSize = 1 << 16
 
 func (h *httpObfs) StreamConn(c net.Conn) net.Conn {
 	return &httpConn{Conn: c, httpObfs: h}
 }
 
 func (c *httpConn) Read(b []byte) (int, error) {
-	if c.buf != nil {
+	if len(c.buf) > 0 {
 		n := copy(b, c.buf)
 		if n == len(c.buf) {
 			c.buf = nil
@@ -55,21 +57,39 @@ func (c *httpConn) Read(b []byte) (int, error) {
 
 	buf := pool.Get(pool.RelayBufferSize)
 	defer pool.Put(buf)
-	n, err := c.Conn.Read(buf)
-	if err != nil {
-		return 0, err
+	for {
+		n, err := c.Conn.Read(buf)
+		if n > 0 {
+			c.recvBuf = append(c.recvBuf, buf[:n]...)
+		}
+		if pos := bytes.Index(c.recvBuf, []byte("\r\n\r\n")); pos >= 0 {
+			if pos+4 > maxHTTPHeaderSize {
+				c.recvBuf = nil
+				return 0, errHTTPHeaderTooLarge
+			}
+			c.hasRecvHeader = true
+			payload := c.recvBuf[pos+4:]
+			n = copy(b, payload)
+			if n < len(payload) {
+				c.buf = append(c.buf, payload[n:]...)
+			}
+			c.recvBuf = nil
+			if len(payload) > 0 {
+				return n, nil
+			}
+			if err != nil {
+				return 0, err
+			}
+			return c.Conn.Read(b)
+		}
+		if err != nil {
+			return 0, err
+		}
+		if len(c.recvBuf) > maxHTTPHeaderSize {
+			c.recvBuf = nil
+			return 0, errHTTPHeaderTooLarge
+		}
 	}
-	pos := bytes.Index(buf[:n], []byte("\r\n\r\n"))
-	if pos == -1 {
-		return 0, io.EOF
-	}
-	c.hasRecvHeader = true
-	dataLength := n - pos - 4
-	n = copy(b, buf[4+pos:n])
-	if dataLength > n {
-		c.buf = append(c.buf, buf[4+pos+n:4+pos+dataLength]...)
-	}
-	return n, nil
 }
 
 func (c *httpConn) Write(b []byte) (int, error) {

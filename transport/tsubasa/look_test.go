@@ -5,15 +5,20 @@ package tsubasa
 import (
 	"bytes"
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
 	"crypto/ecdh"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"io"
 	"net"
 	"testing"
 	"time"
 
 	"github.com/metacubex/mlkem"
+	"golang.org/x/crypto/hkdf"
 )
 
 func testServerHello(t *testing.T, sessionID []byte, suite uint16, keyShare []byte) []byte {
@@ -379,5 +384,109 @@ func TestHandshakeFirstPathFailover(t *testing.T) {
 	}
 	if _, err := c1.Write([]byte{1}); err == nil {
 		t.Fatal("failed path was not closed")
+	}
+}
+
+// hybridReplyWithoutStreams seals a hybrid reply for hi that authenticates but
+// does not advertise capStreams. It returns the ServerHello key share
+// (ML-KEM ciphertext || X25519 key), the reply nonce and the sealed reply.
+func hybridReplyWithoutStreams(t *testing.T, hi *hybridInitiator, psk []byte) (keyShare, nonce, sealed []byte) {
+	t.Helper()
+	ek, err := mlkem.NewEncapsulationKey768(hi.ek)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, ct := ek.Encapsulate()
+	ephSPriv, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ephS := ephSPriv.PublicKey().Bytes()
+	reply := make([]byte, 12)
+	binary.BigEndian.PutUint64(reply, uint64(time.Now().Unix()))
+	binary.BigEndian.PutUint32(reply[8:], 42)
+	reply = appendField(reply, fieldVersions, []byte{wireVersion})
+	var capsRaw [8]byte
+	binary.LittleEndian.PutUint64(capsRaw[:], capPQ|capKEM|capDatagrams)
+	reply = appendField(reply, fieldCaps, capsRaw[:])
+	ephC := hi.x25519.PublicKey().Bytes()
+	aead, err := packetAEAD(psk, "tsubasa-handshake-v1|"+hybridLabel+"reply|", append(append([]byte(nil), ephC...), ephS...))
+	if err != nil {
+		t.Fatal(err)
+	}
+	nonce = make([]byte, echNonceLen)
+	sealed = aead.Seal(nil, nonce, reply, append(append([]byte(nil), ephS...), ct...))
+	keyShare = append(append([]byte(nil), ct...), ephS...)
+	return keyShare, nonce, sealed
+}
+
+func TestLookTLSReceiveSurfacesHybridError(t *testing.T) {
+	psk := derivePSK("tls-look-reject-test")
+	h, err := startTLSLookHandshake(psk, "www.example.org", nil, clientCaps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyShare, nonce, sealed := hybridReplyWithoutStreams(t, h.hybrid, psk)
+	sh := appendTLSRecord(nil, tlsRecHandshake, 0x0301, testServerHello(t, h.hello.sessionID, tlsSuiteAES128GCM, keyShare))
+	tampered := append(append([]byte(nil), nonce...), sealed...)
+	tampered[len(tampered)-1] ^= 1
+	seg := append(append([]byte(nil), sh...), appendTLSRecord(nil, tlsRecAppData, 0x0303, tampered)...)
+	// An unauthenticated candidate is not a semantic rejection: keep waiting.
+	if sess, err := h.receive(seg); sess != nil || err != nil {
+		t.Fatalf("tampered reply: sess=%v err=%v", sess, err)
+	}
+	seg = append(append([]byte(nil), sh...), appendTLSRecord(nil, tlsRecAppData, 0x0303, append(append([]byte(nil), nonce...), sealed...))...)
+	if sess, err := h.receive(seg); sess != nil || !errors.Is(err, errNoStreams) {
+		t.Fatalf("authenticated reply: sess=%v err=%v", sess, err)
+	}
+}
+
+// buildLookHandshakePacket wraps payload in a QUIC Handshake long packet with
+// header protection under hpBlock, matching parseServerHandshakePacket.
+func buildLookHandshakePacket(hpBlock cipher.Block, payload []byte) []byte {
+	const pnLen = 4
+	length := appendQuicVarint(nil, uint64(pnLen+len(payload)))
+	pkt := make([]byte, 0, 7+len(length)+pnLen+len(payload))
+	pkt = append(pkt, 0xe3, 0, 0, 0, 1, 0, 0) // Handshake long header, empty DCID/SCID
+	pkt = append(pkt, length...)
+	pnOff := len(pkt)
+	pkt = append(pkt, 0, 0, 0, 0)
+	pkt = append(pkt, payload...)
+	mask := quicHeaderMask(hpBlock, pkt[pnOff+4:pnOff+20])
+	pkt[0] ^= mask[0] & 0x0f
+	for j := 0; j < pnLen; j++ {
+		pkt[pnOff+j] ^= mask[j+1]
+	}
+	return pkt
+}
+
+func TestQuicOpenServerReplySurfacesHybridError(t *testing.T) {
+	psk := derivePSK("quic-look-reject-test")
+	q, err := startQuicLookHandshake(psk, "www.example.org", nil, clientCaps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyShare, nonce, sealed := hybridReplyWithoutStreams(t, q.hybrid, psk)
+	ephS := keyShare[kemCipherLen:]
+	hpKey := make([]byte, 16)
+	hpInfo := append(append([]byte("tsubasa handshake hp|"), q.x25519Pub...), ephS...)
+	if _, err := io.ReadFull(hkdf.Expand(sha256.New, psk, hpInfo), hpKey); err != nil {
+		t.Fatal(err)
+	}
+	hpBlock, err := aes.NewCipher(hpKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := append(append(append([]byte(nil), nonce...), sealed...), make([]byte, helloTailLen)...)
+	tampered := append([]byte(nil), body...)
+	tampered[echNonceLen+len(sealed)-1] ^= 1
+	q.hsRaw = [][]byte{buildLookHandshakePacket(hpBlock, tampered)}
+	// An unauthenticated candidate is not a semantic rejection: keep waiting.
+	if sess, err := q.openServerReply(keyShare); sess != nil || err != nil {
+		t.Fatalf("tampered reply: sess=%v err=%v", sess, err)
+	}
+	q.hsRaw = [][]byte{buildLookHandshakePacket(hpBlock, body)}
+	if sess, err := q.openServerReply(keyShare); sess != nil || !errors.Is(err, errNoStreams) {
+		t.Fatalf("authenticated reply: sess=%v err=%v", sess, err)
 	}
 }

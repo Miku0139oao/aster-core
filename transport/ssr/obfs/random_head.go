@@ -42,10 +42,24 @@ func (c *randomHeadConn) Read(b []byte) (int, error) {
 	}
 	buf := pool.Get(pool.RelayBufferSize)
 	defer pool.Put(buf)
-	c.Conn.Read(buf)
-	c.rawTransRecv = true
-	c.Write(nil)
-	return 0, nil
+	for {
+		n, err := c.Conn.Read(buf)
+		if n > 0 {
+			// The server starts with a random head of 4..99 bytes without any
+			// marker, so the first read is discarded as a whole.
+			c.rawTransRecv = true
+			if _, werr := c.Write(nil); werr != nil {
+				return 0, werr
+			}
+			if err != nil {
+				return 0, err
+			}
+			return c.Conn.Read(b)
+		}
+		if err != nil {
+			return 0, err
+		}
+	}
 }
 
 func (c *randomHeadConn) Write(b []byte) (int, error) {

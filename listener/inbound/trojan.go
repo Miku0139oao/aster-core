@@ -2,6 +2,7 @@ package inbound
 
 import (
 	"strings"
+	"sync"
 
 	C "github.com/Miku0139oao/aster-core/constant"
 	LC "github.com/Miku0139oao/aster-core/listener/config"
@@ -49,6 +50,7 @@ type Trojan struct {
 	config *TrojanOption
 	l      C.MultiAddrListener
 	vs     LC.TrojanServer
+	mu     sync.Mutex
 }
 
 func NewTrojan(options *TrojanOption) (*Trojan, error) {
@@ -99,6 +101,12 @@ func (v *Trojan) Config() C.InboundConfig {
 
 // Address implements constant.InboundListener
 func (v *Trojan) Address() string {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return v.addressLocked()
+}
+
+func (v *Trojan) addressLocked() string {
 	var addrList []string
 	if v.l != nil {
 		for _, addr := range v.l.AddrList() {
@@ -110,17 +118,21 @@ func (v *Trojan) Address() string {
 
 // Listen implements constant.InboundListener
 func (v *Trojan) Listen(tunnel C.Tunnel) error {
+	v.mu.Lock()
+	defer v.mu.Unlock()
 	l, err := trojan.New(v.vs, v.ListenConfig(), tunnel, v.Additions()...)
 	if err != nil {
 		return err
 	}
 	v.l = l
-	log.Infoln("Trojan[%s] proxy listening at: %s", v.Name(), v.Address())
+	log.Infoln("Trojan[%s] proxy listening at: %s", v.Name(), v.addressLocked())
 	return nil
 }
 
 // Close implements constant.InboundListener
 func (v *Trojan) Close() error {
+	v.mu.Lock()
+	defer v.mu.Unlock()
 	l := v.l
 	v.l = nil
 	if l == nil {

@@ -22,10 +22,40 @@ import (
 // cannot exhaust memory by streaming an unbounded JSON document.
 const requestBodyLimit = 1 << 20
 
-// decodeRequestJSON decodes a bounded JSON request body.
+// configPayloadBodyLimit caps PUT /configs bodies. Unlike the small
+// control-plane commands that share requestBodyLimit, the payload field
+// carries a complete (JSON-escaped) configuration document, so a larger bound
+// is needed while still bounding memory.
+const configPayloadBodyLimit = 16 << 20
+
+// decodeRequestJSON decodes a JSON request body capped at requestBodyLimit.
 func decodeRequestJSON(w http.ResponseWriter, r *http.Request, value any) error {
-	r.Body = http.MaxBytesReader(w, r.Body, requestBodyLimit)
+	return decodeRequestJSONLimit(w, r, value, requestBodyLimit)
+}
+
+// decodeRequestJSONLimit decodes a JSON request body capped at limit bytes.
+func decodeRequestJSONLimit(w http.ResponseWriter, r *http.Request, value any, limit int64) error {
+	r.Body = http.MaxBytesReader(w, r.Body, limit)
 	return render.DecodeJSON(r.Body, value)
+}
+
+// isRequestBodyTooLarge reports whether err was caused by a request body
+// exceeding the MaxBytesReader limit.
+func isRequestBodyTooLarge(err error) bool {
+	var maxErr *http.MaxBytesError
+	return errors.As(err, &maxErr)
+}
+
+// writeDecodeJSONError writes the response for a failed decodeRequestJSON call.
+// An oversized body is reported as 413, malformed JSON as 400.
+func writeDecodeJSONError(w http.ResponseWriter, r *http.Request, err error) {
+	if isRequestBodyTooLarge(err) {
+		render.Status(r, http.StatusRequestEntityTooLarge)
+		render.JSON(w, r, newError(err.Error()))
+		return
+	}
+	render.Status(r, http.StatusBadRequest)
+	render.JSON(w, r, ErrBadRequest)
 }
 
 func isWebSocketRequest(r *http.Request) bool {

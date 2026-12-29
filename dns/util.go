@@ -227,6 +227,35 @@ func cloneMsg(msg *D.Msg) *D.Msg {
 	return out
 }
 
+// privateOptMsg returns a shallow copy of m whose OPT RR header is private to
+// the caller. PackBuffer rewrites the OPT RR header's extended RCODE whenever
+// m has an OPT record, so any msgs shared across concurrent upstreams must
+// pack such a copy. m itself is returned when it has no OPT record because
+// packing it is read-only.
+func privateOptMsg(m *D.Msg) *D.Msg {
+	opt := m.IsEdns0()
+	if opt == nil {
+		return m
+	}
+	extra := make([]D.RR, len(m.Extra))
+	copy(extra, m.Extra)
+	optCopy := *opt
+	for i, rr := range extra {
+		if rrOpt, ok := rr.(*D.OPT); ok && rrOpt == opt {
+			extra[i] = &optCopy
+			break
+		}
+	}
+	msgCopy := *m
+	msgCopy.Extra = extra
+	return &msgCopy
+}
+
+// packMsg packs m into buf without mutating shared state on m.
+func packMsg(m *D.Msg, buf []byte) ([]byte, error) {
+	return privateOptMsg(m).PackBuffer(buf)
+}
+
 // extraWithoutOPT returns Extra without OPT RRs. The caller's Extra slice is
 // never compacted in place; a new slice is allocated only when OPT is mixed
 // with other records.
@@ -310,11 +339,13 @@ func peekIPsFromCache(c dnsCache, q D.Question) (ips []netip.Addr, expire time.T
 // putMsgToCache puts a dns message into the cache.
 // the msg is copied before being stored in the cache, so it can be modified without affecting the original msg.
 func putMsgToCache(c dnsCache, q D.Question, msg *D.Msg) {
+	key := cacheKey(q)
 	// skip dns cache for acme challenge
 	if q.Qtype == D.TypeTXT && strings.HasPrefix(q.Name, "_acme-challenge.") {
 		if log.Enabled(log.DEBUG) {
 			log.Debugln("[DNS] dns cache ignored because of acme challenge for: %s", q.Name)
 		}
+		c.Delete(key)
 		return
 	}
 
@@ -332,10 +363,13 @@ func putMsgToCache(c dnsCache, q D.Question, msg *D.Msg) {
 		ttl = minTTLAll(tmp.Answer, tmp.Ns, tmp.Extra)
 	}
 	if ttl == 0 {
+		// A fresh but uncacheable answer (empty NOERROR/NXDOMAIN without SOA,
+		// or any TTL-0 record) must invalidate a stale entry for this key
+		// instead of leaving the old answer served indefinitely.
+		c.Delete(key)
 		return
 	}
 
-	key := cacheKey(q)
 	if !compactibleMessage(key.name, &tmp) && cacheEntryOverhead+len(key.name)+tmp.Len() > maxCacheEntryBytes {
 		// An expired small answer may still occupy this key; a successful
 		// oversized refresh must invalidate it instead of leaving stale data
@@ -417,6 +451,10 @@ type clientWithDisableTypes struct {
 	disableTypes map[uint16]struct{}
 }
 
+// unwrap exposes the wrapped client so batchExchange can still recognize an
+// rcode:// nameserver behind the disabled-types middleware.
+func (c clientWithDisableTypes) unwrap() dnsClient { return c.dnsClient }
+
 func (c clientWithDisableTypes) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.Msg, err error) {
 	// filter dns request
 	if slices.ContainsFunc(m.Question, c.inQuestion) {
@@ -481,6 +519,10 @@ type clientWithEdns0Subnet struct {
 	ecsPrefix   netip.Prefix
 	ecsOverride bool
 }
+
+// unwrap exposes the wrapped client so batchExchange can still recognize an
+// rcode:// nameserver behind the ECS middleware.
+func (c clientWithEdns0Subnet) unwrap() dnsClient { return c.dnsClient }
 
 func (c clientWithEdns0Subnet) ExchangeContext(ctx context.Context, m *D.Msg) (*D.Msg, error) {
 	m = m.Copy()
@@ -637,6 +679,21 @@ func msgToLogString(msg *D.Msg) string {
 	}
 }
 
+// isRCodeClient reports whether client is an rcodeClient, including when it is
+// wrapped by the ECS or disabled-types middleware added in transform.
+func isRCodeClient(client dnsClient) bool {
+	for {
+		switch c := client.(type) {
+		case rcodeClient:
+			return true
+		case interface{ unwrap() dnsClient }:
+			client = c.unwrap()
+		default:
+			return false
+		}
+	}
+}
+
 func batchExchange(ctx context.Context, clients []dnsClient, m *D.Msg) (msg *D.Msg, cache bool, err error) {
 	cache = true
 	fast, ctx := picker.WithTimeout[*D.Msg](ctx, resolver.DefaultDNSTimeout)
@@ -648,16 +705,20 @@ func batchExchange(ctx context.Context, clients []dnsClient, m *D.Msg) (msg *D.M
 		_, qTypeStr = msgToQtype(m)
 	}
 	for _, client := range clients {
-		if _, isRCodeClient := client.(rcodeClient); isRCodeClient {
+		if isRCodeClient(client) {
 			msg, err = client.ExchangeContext(ctx, m)
 			return msg, false, err
 		}
 		client := client // shadow define client to ensure the value captured by the closure will not be changed in the next loop
+		// Each upstream gets its own message with a private OPT RR so that
+		// packing (e.g. the plain udp/tcp client's miekg/dns Msg.Pack) never
+		// mutates state shared with sibling upstreams.
+		query := privateOptMsg(m)
 		fast.Go(func() (*D.Msg, error) {
 			if debug {
 				log.Debugln("[DNS] resolve %s %s from %s", domain, qTypeStr, client.Address())
 			}
-			m, err := client.ExchangeContext(ctx, m)
+			m, err := client.ExchangeContext(ctx, query)
 			if err != nil {
 				return nil, err
 			} else if cache && (m.Rcode == D.RcodeServerFailure || m.Rcode == D.RcodeRefused) {

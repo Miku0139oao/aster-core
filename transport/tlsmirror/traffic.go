@@ -210,24 +210,30 @@ func chooseNextTrafficStep(step TrafficStep, current int) (int, bool, error) {
 	if len(step.NextStep) == 0 {
 		return 0, false, nil
 	}
-	total := int32(0)
+	total := int64(0)
 	for _, candidate := range step.NextStep {
-		total += candidate.Weight
+		if candidate.Weight < 0 {
+			return 0, false, fmt.Errorf("tlsmirror: invalid next-step weight %d", candidate.Weight)
+		}
+		total += int64(candidate.Weight)
 	}
 	if total <= 0 {
 		return 0, false, fmt.Errorf("tlsmirror: invalid next-step weight total %d", total)
 	}
-	n, err := rand.Int(rand.Reader, big.NewInt(int64(total)))
+	n, err := rand.Int(rand.Reader, big.NewInt(total))
 	if err != nil {
 		return 0, false, err
 	}
-	selected := int32(n.Int64())
-	cursor := int32(0)
+	selected := n.Int64()
+	cursor := int64(0)
 	for _, candidate := range step.NextStep {
-		if cursor >= selected {
+		if candidate.Weight == 0 {
+			continue
+		}
+		cursor += int64(candidate.Weight)
+		if selected < cursor {
 			return candidate.GotoLocation, true, nil
 		}
-		cursor += candidate.Weight
 	}
 	return current + 1, true, nil
 }

@@ -53,7 +53,7 @@ func (c *MultiplexClient) Dial(ctx context.Context, targetAddress string) (net.C
 		return nil, ctx.Err()
 	}
 
-	stream, err := c.sess.OpenStream(addrBuf)
+	stream, err := c.sess.OpenStreamContext(ctx, addrBuf)
 	if err != nil {
 		return nil, err
 	}
@@ -113,18 +113,22 @@ func (s *MultiplexServer) AcceptTCP() (net.Conn, string, error) {
 	if s == nil || s.sess == nil {
 		return nil, "", fmt.Errorf("nil session")
 	}
-	stream, payload, err := s.sess.AcceptStream()
-	if err != nil {
-		return nil, "", err
-	}
+	for {
+		stream, payload, err := s.sess.AcceptStream()
+		if err != nil {
+			return nil, "", err
+		}
 
-	target, err := DecodeAddress(payload)
-	if err != nil {
-		_ = stream.Close()
-		return nil, "", err
-	}
+		target, err := DecodeAddress(payload)
+		if err != nil {
+			// A malformed OPEN payload only invalidates that stream; keep accepting so
+			// one bad stream cannot tear down the whole multiplex session.
+			_ = stream.Close()
+			continue
+		}
 
-	return stream, target, nil
+		return stream, target, nil
+	}
 }
 
 func (s *MultiplexServer) Close() error {

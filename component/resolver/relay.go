@@ -58,7 +58,7 @@ func RelayDnsConn(ctx context.Context, conn net.Conn, readTimeout time.Duration)
 			defer cancel()
 			inData := buff[:n]
 			outBuff := buff[2:]
-			msg, err := relayDnsPacket(ctx, inData, outBuff, 0)
+			msg, err := relayDnsPacket(ctx, inData, outBuff, 0, false)
 			if err != nil {
 				return err
 			}
@@ -87,7 +87,7 @@ func RelayDnsConn(ctx context.Context, conn net.Conn, readTimeout time.Duration)
 	return nil
 }
 
-func relayDnsPacket(ctx context.Context, payload []byte, target []byte, maxSize int) ([]byte, error) {
+func relayDnsPacket(ctx context.Context, payload []byte, target []byte, maxSize int, udp bool) ([]byte, error) {
 	msg := &D.Msg{}
 	if err := msg.Unpack(payload); err != nil {
 		return nil, err
@@ -102,8 +102,10 @@ func relayDnsPacket(ctx context.Context, payload []byte, target []byte, maxSize 
 
 	r.SetRcode(msg, r.Rcode)
 	if maxSize > 0 {
-		if size := RequestUDPSize(msg); size < maxSize {
-			maxSize = size
+		if udp {
+			if size := RequestUDPSize(msg); size < maxSize {
+				maxSize = size
+			}
 		}
 		r.Truncate(maxSize)
 	}
@@ -120,7 +122,16 @@ func relayDnsPacket(ctx context.Context, payload []byte, target []byte, maxSize 
 	return data, nil
 }
 
-// RelayDnsPacket will truncate udp message up to SafeDnsPacketSize
+// RelayDnsPacket will truncate the reply up to SafeDnsPacketSize.
+// It is intended for stream transports such as DoH over HTTP, where the
+// client's EDNS0 UDP payload size does not apply.
 func RelayDnsPacket(ctx context.Context, payload []byte, target []byte) ([]byte, error) {
-	return relayDnsPacket(ctx, payload, target, SafeDnsPacketSize)
+	return relayDnsPacket(ctx, payload, target, SafeDnsPacketSize, false)
+}
+
+// RelayDnsPacketUDP will truncate the reply up to the smaller of
+// SafeDnsPacketSize and the client's advertised EDNS0 UDP payload size
+// (512 without an OPT record).
+func RelayDnsPacketUDP(ctx context.Context, payload []byte, target []byte) ([]byte, error) {
+	return relayDnsPacket(ctx, payload, target, SafeDnsPacketSize, true)
 }

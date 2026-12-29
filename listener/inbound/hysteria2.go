@@ -2,6 +2,7 @@ package inbound
 
 import (
 	"strings"
+	"sync"
 
 	C "github.com/Miku0139oao/aster-core/constant"
 	LC "github.com/Miku0139oao/aster-core/listener/config"
@@ -86,6 +87,7 @@ type Hysteria2 struct {
 	config *Hysteria2Option
 	l      *sing_hysteria2.Listener
 	ts     LC.Hysteria2Server
+	mu     sync.Mutex
 }
 
 func NewHysteria2(options *Hysteria2Option) (*Hysteria2, error) {
@@ -136,6 +138,12 @@ func (t *Hysteria2) Config() C.InboundConfig {
 
 // Address implements constant.InboundListener
 func (t *Hysteria2) Address() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.addressLocked()
+}
+
+func (t *Hysteria2) addressLocked() string {
 	var addrList []string
 	if t.l != nil {
 		for _, addr := range t.l.AddrList() {
@@ -147,17 +155,21 @@ func (t *Hysteria2) Address() string {
 
 // Listen implements constant.InboundListener
 func (t *Hysteria2) Listen(tunnel C.Tunnel) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	var err error
 	t.l, err = sing_hysteria2.New(t.ts, t.ListenConfig(), tunnel, t.Additions()...)
 	if err != nil {
 		return err
 	}
-	log.Infoln("Hysteria2[%s] proxy listening at: %s", t.Name(), t.Address())
+	log.Infoln("Hysteria2[%s] proxy listening at: %s", t.Name(), t.addressLocked())
 	return nil
 }
 
 // Close implements constant.InboundListener
 func (t *Hysteria2) Close() error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	l := t.l
 	t.l = nil
 	if l == nil {

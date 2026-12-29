@@ -61,6 +61,24 @@ type PacketUpWriter struct {
 // lifetime of a long-lived connection.
 const maxRetainedPacketUpBuffer = 64 << 10
 
+const (
+	packetUpRetryInitialDelay = 100 * time.Millisecond
+	packetUpRetryMaxDelay     = 2 * time.Second
+)
+
+// packetUpRetryDelay returns the backoff before retrying a throttled or
+// temporarily unavailable packet-up request.
+func packetUpRetryDelay(attempt int) time.Duration {
+	delay := packetUpRetryInitialDelay
+	for i := 0; i < attempt && delay < packetUpRetryMaxDelay; i++ {
+		delay *= 2
+	}
+	if delay > packetUpRetryMaxDelay {
+		delay = packetUpRetryMaxDelay
+	}
+	return delay
+}
+
 func (c *PacketUpWriter) Write(b []byte) (int, error) {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
@@ -130,31 +148,44 @@ func (c *PacketUpWriter) write(b []byte) (int, error) {
 		Path:   c.cfg.NormalizedPath(),
 	}
 
-	req, err := http.NewRequestWithContext(c.ctx, c.cfg.GetNormalizedUplinkHTTPMethod(), u.String(), nil)
-	if err != nil {
-		return 0, err
-	}
-
+	// A throttled or temporarily unavailable response means the server did not
+	// accept this packet, so retry with the same sequence number instead of
+	// treating a transient condition as a fatal tunnel error.
 	seqStr := strconv.FormatUint(c.seq, 10)
-	c.seq++
+	for attempt := 0; ; attempt++ {
+		req, err := http.NewRequestWithContext(c.ctx, c.cfg.GetNormalizedUplinkHTTPMethod(), u.String(), nil)
+		if err != nil {
+			return 0, err
+		}
 
-	if err := c.cfg.FillPacketRequest(req, c.sessionID, seqStr, b); err != nil {
-		return 0, err
+		if err := c.cfg.FillPacketRequest(req, c.sessionID, seqStr, b); err != nil {
+			return 0, err
+		}
+		req.Host = c.cfg.Host
+
+		resp, err := c.transport.RoundTrip(req)
+		if err != nil {
+			return 0, err
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+
+		if resp.StatusCode == http.StatusOK {
+			c.seq++
+			return len(b), nil
+		}
+		if resp.StatusCode != http.StatusTooManyRequests && resp.StatusCode != http.StatusServiceUnavailable {
+			return 0, fmt.Errorf("xhttp packet-up bad status: %s", resp.Status)
+		}
+
+		timer := time.NewTimer(packetUpRetryDelay(attempt))
+		select {
+		case <-c.ctx.Done():
+			timer.Stop()
+			return 0, c.ctx.Err()
+		case <-timer.C:
+		}
 	}
-	req.Host = c.cfg.Host
-
-	resp, err := c.transport.RoundTrip(req)
-	if err != nil {
-		return 0, err
-	}
-	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, resp.Body)
-
-	if resp.StatusCode != http.StatusOK {
-		return 0, fmt.Errorf("xhttp packet-up bad status: %s", resp.Status)
-	}
-
-	return len(b), nil
 }
 
 func (c *PacketUpWriter) Close() error {
@@ -296,15 +327,19 @@ func NewClient(cfg *Config, makeTransport TransportMaker, makeDownloadTransport 
 		if err != nil {
 			return nil, err
 		}
-		client.makeTransport = client.uploadManager.GetTransport
-		if cfg.DownloadConfig != nil {
-			if makeDownloadTransport == nil {
-				return nil, fmt.Errorf("xhttp: download manager requires download transport maker")
-			}
-			client.downloadManager, err = NewReuseManager(cfg.DownloadConfig.ReuseConfig, makeDownloadTransport)
-			if err != nil {
-				return nil, err
-			}
+		if client.uploadManager != nil {
+			client.makeTransport = client.uploadManager.GetTransport
+		}
+	}
+	if cfg.DownloadConfig != nil && cfg.DownloadConfig.ReuseConfig != nil {
+		if makeDownloadTransport == nil {
+			return nil, fmt.Errorf("xhttp: download manager requires download transport maker")
+		}
+		client.downloadManager, err = NewReuseManager(cfg.DownloadConfig.ReuseConfig, makeDownloadTransport)
+		if err != nil {
+			return nil, err
+		}
+		if client.downloadManager != nil {
 			client.makeDownloadTransport = client.downloadManager.GetTransport
 		}
 	}

@@ -47,7 +47,9 @@ func (r IPReader) LookupCode(ipAddress net.IP) []string {
 	ipMu.RLock()
 	if !ipLoaded {
 		ipMu.RUnlock()
-		ensureIPLoaded()
+		if err := ensureIPLoaded(); err != nil {
+			return []string{}
+		}
 		ipMu.RLock()
 	}
 	defer ipMu.RUnlock()
@@ -104,7 +106,9 @@ func (r ASNReader) LookupASN(ip net.IP) (string, string) {
 	asnMu.RLock()
 	if !asnLoaded {
 		asnMu.RUnlock()
-		ensureASNLoaded()
+		if err := ensureASNLoaded(); err != nil {
+			return "", ""
+		}
 		asnMu.RLock()
 	}
 	defer asnMu.RUnlock()

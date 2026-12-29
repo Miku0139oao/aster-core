@@ -205,6 +205,9 @@ func New(options LC.Tun, tunnel C.Tunnel, additions ...inbound.Addition) (l *Lis
 	if err := LC.ValidateTunCongestionController(options.Stack, options.CongestionController); err != nil {
 		return nil, err
 	}
+	if err := validateGSOMaxSize(options.GSOMaxSize); err != nil {
+		return nil, err
+	}
 	if len(additions) == 0 {
 		additions = []inbound.Addition{
 			inbound.WithInName("DEFAULT-TUN"),
@@ -336,7 +339,7 @@ func New(options LC.Tun, tunnel C.Tunnel, additions ...inbound.Addition) (l *Lis
 	includeUID := uidToRange(options.IncludeUID)
 	if len(options.IncludeUIDRange) > 0 {
 		var err error
-		includeUID, err = parseRange(includeUID, options.IncludeUIDRange)
+		includeUID, err = parseRange(includeUID, options.IncludeUIDRange, 32)
 		if err != nil {
 			return nil, E.Cause(err, "parse include_uid_range")
 		}
@@ -344,7 +347,7 @@ func New(options LC.Tun, tunnel C.Tunnel, additions ...inbound.Addition) (l *Lis
 	excludeUID := uidToRange(options.ExcludeUID)
 	if len(options.ExcludeUIDRange) > 0 {
 		var err error
-		excludeUID, err = parseRange(excludeUID, options.ExcludeUIDRange)
+		excludeUID, err = parseRange(excludeUID, options.ExcludeUIDRange, 32)
 		if err != nil {
 			return nil, E.Cause(err, "parse exclude_uid_range")
 		}
@@ -352,7 +355,7 @@ func New(options LC.Tun, tunnel C.Tunnel, additions ...inbound.Addition) (l *Lis
 	excludeSrcPort := uidToRange(options.ExcludeSrcPort)
 	if len(options.ExcludeSrcPortRange) > 0 {
 		var err error
-		excludeSrcPort, err = parseRange(excludeSrcPort, options.ExcludeSrcPortRange)
+		excludeSrcPort, err = parseRange(excludeSrcPort, options.ExcludeSrcPortRange, 16)
 		if err != nil {
 			return nil, E.Cause(err, "parse exclude_src_port_range")
 		}
@@ -360,7 +363,7 @@ func New(options LC.Tun, tunnel C.Tunnel, additions ...inbound.Addition) (l *Lis
 	excludeDstPort := uidToRange(options.ExcludeDstPort)
 	if len(options.ExcludeDstPortRange) > 0 {
 		var err error
-		excludeDstPort, err = parseRange(excludeDstPort, options.ExcludeDstPortRange)
+		excludeDstPort, err = parseRange(excludeDstPort, options.ExcludeDstPortRange, 16)
 		if err != nil {
 			return nil, E.Cause(err, "parse exclude_dst_port_range")
 		}
@@ -683,6 +686,10 @@ func New(options LC.Tun, tunnel C.Tunnel, additions ...inbound.Addition) (l *Lis
 						err = E.Cause(err, "initialize required TC eBPF kernel-direct")
 						return
 					}
+					if fallbackErr := kernelDirectEBPFFallbackError(runtime.GOOS, options, kerneldirect.NFTablesAvailable); fallbackErr != nil {
+						err = E.Cause(fallbackErr, "TC eBPF kernel-direct unavailable (", err, "); nftables fallback: ")
+						return
+					}
 					log.Warnln("[TUN] TC eBPF kernel-direct unavailable, using nftables fallback: %v", err)
 					err = nil
 				} else {
@@ -939,13 +946,23 @@ func (d *cDialerInterfaceFinder) pickInterfaceName(query, destination netip.Addr
 	}
 }
 
+// validateGSOMaxSize rejects non-default gso-max-size values. sing-tun v0.4.29
+// hard-codes its GSO segment buffer size at 65536 and exposes no option to
+// change it, so accepting another value would silently ignore the knob.
+func validateGSOMaxSize(gsoMaxSize uint32) error {
+	if gsoMaxSize != 0 && gsoMaxSize != 65536 {
+		return fmt.Errorf("gso-max-size %d is not supported: sing-tun uses a fixed 65536-byte GSO size", gsoMaxSize)
+	}
+	return nil
+}
+
 func uidToRange[T constraints.Integer](uidList []T) []ranges.Range[T] {
 	return common.Map(uidList, func(uid T) ranges.Range[T] {
 		return ranges.NewSingle(uid)
 	})
 }
 
-func parseRange[T constraints.Integer](uidRanges []ranges.Range[T], rangeList []string) ([]ranges.Range[T], error) {
+func parseRange[T constraints.Integer](uidRanges []ranges.Range[T], rangeList []string, bitSize int) ([]ranges.Range[T], error) {
 	for _, uidRange := range rangeList {
 		if !strings.Contains(uidRange, ":") {
 			return nil, E.New("missing ':' in range: ", uidRange)
@@ -958,13 +975,16 @@ func parseRange[T constraints.Integer](uidRanges []ranges.Range[T], rangeList []
 		}
 		var start, end uint64
 		var err error
-		start, err = strconv.ParseUint(uidRange[:subIndex], 0, 32)
+		start, err = strconv.ParseUint(uidRange[:subIndex], 0, bitSize)
 		if err != nil {
 			return nil, E.Cause(err, "parse range start")
 		}
-		end, err = strconv.ParseUint(uidRange[subIndex+1:], 0, 32)
+		end, err = strconv.ParseUint(uidRange[subIndex+1:], 0, bitSize)
 		if err != nil {
 			return nil, E.Cause(err, "parse range end")
+		}
+		if start > end {
+			return nil, E.New("range start is greater than range end: ", uidRange)
 		}
 		uidRanges = append(uidRanges, ranges.New(T(start), T(end)))
 	}

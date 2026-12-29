@@ -16,6 +16,8 @@ const (
 	maxSmuxVer = 2
 	// scavenger check period
 	scavengePeriod = 5
+	// upper bound for the number of client connections
+	maxConn = 65535
 )
 
 type Config struct {
@@ -56,8 +58,12 @@ func (config *Config) FillDefaults() {
 	if config.Mode == "" {
 		config.Mode = "fast"
 	}
-	if config.Conn == 0 {
+	if config.Conn <= 0 {
 		config.Conn = 1
+	}
+	if config.Conn > maxConn {
+		log.Warnln("conn %d is too large, capping to %d", config.Conn, maxConn)
+		config.Conn = maxConn
 	}
 	if config.ScavengeTTL == 0 {
 		config.ScavengeTTL = 600

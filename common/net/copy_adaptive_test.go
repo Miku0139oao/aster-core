@@ -13,6 +13,7 @@ import (
 	"github.com/Miku0139oao/aster-core/common/pool"
 
 	"github.com/metacubex/sing/common/buf"
+	"github.com/metacubex/sing/common/bufio"
 	"github.com/metacubex/sing/common/network"
 )
 
@@ -419,4 +420,47 @@ func TestCopySourceIsByteStreamClassification(t *testing.T) {
 		t.Fatal("protocol ReadBuffer must keep RelayBufferSize")
 	}
 	var _ network.ExtendedReader = &protocolChunkReader{}
+}
+
+// possiblyReplaceableWriter stays writer-possibly-replaceable forever, like a
+// VLESS Vision conn whose write filter is still active.
+type possiblyReplaceableWriter struct {
+	sizes []int
+}
+
+func (w *possiblyReplaceableWriter) Write(p []byte) (int, error) { return len(p), nil }
+
+func (w *possiblyReplaceableWriter) WriteBuffer(buffer *buf.Buffer) error {
+	w.sizes = append(w.sizes, buffer.Len())
+	buffer.Release()
+	return nil
+}
+
+func (w *possiblyReplaceableWriter) WriterPossiblyReplaceable() bool { return true }
+
+func (w *possiblyReplaceableWriter) WriterReplaceable() bool { return true }
+
+func TestCopyFeatureAwareCapsWriterPossiblyReplaceable(t *testing.T) {
+	chunk := buf.BufferSize
+	payload := bytes.Repeat([]byte("v"), (bufio.MaxCopyExtendedOnceTimes+2)*chunk)
+	writer := &possiblyReplaceableWriter{}
+	n, err := copyFeatureAware(writer, bytes.NewReader(payload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != int64(len(payload)) {
+		t.Fatalf("n=%d, want %d", n, len(payload))
+	}
+	if len(writer.sizes) <= bufio.MaxCopyExtendedOnceTimes {
+		t.Fatalf("copier never switched to the adaptive path: sizes=%v", writer.sizes)
+	}
+	for i := 0; i < bufio.MaxCopyExtendedOnceTimes; i++ {
+		if writer.sizes[i] != chunk {
+			t.Fatalf("one-shot write %d size %d, want %d", i, writer.sizes[i], chunk)
+		}
+	}
+	if got := writer.sizes[bufio.MaxCopyExtendedOnceTimes]; got != copyMinBuffer {
+		t.Fatalf("write after one-shot cap = %d, want adaptive start %d (sizes=%v)",
+			got, copyMinBuffer, writer.sizes)
+	}
 }

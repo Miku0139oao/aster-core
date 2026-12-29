@@ -101,7 +101,7 @@ func (l *Listener) Addr() net.Addr {
 
 const (
 	mekyaSessionIDSize     = 16
-	mekyaSessionIdle       = 5 * time.Minute
+	mekyaSessionIdle       = time.Minute
 	mekyaSessionReapPeriod = 30 * time.Second
 )
 
@@ -418,6 +418,9 @@ func (s *serverSession) Read(p []byte) (int, error) {
 		return 0, s.ctx.Err()
 	case packet := <-s.readerChan:
 		s.touch()
+		if len(packet) > len(p) {
+			return 0, io.ErrShortBuffer
+		}
 		return copy(p, packet), nil
 	}
 }

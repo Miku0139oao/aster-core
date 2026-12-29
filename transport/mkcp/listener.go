@@ -2,6 +2,7 @@ package mkcp
 
 import (
 	"context"
+	"io"
 	"net"
 	"sync"
 )
@@ -113,6 +114,9 @@ func (l *Listener) onReceive(payload []byte, addr net.Addr) {
 		writer := &packetConnWriter{pc: l.pc, addr: addr, remove: func() {
 			l.remove(id)
 		}}
+		if closer, ok := addr.(io.Closer); ok {
+			writer.closer = closer
+		}
 		conn = newConn(l.pc.LocalAddr(), addr, conv, l.securityWriter(writer), writer, l.cfg)
 		l.sessions[id] = conn
 		select {
@@ -168,6 +172,7 @@ type packetConnWriter struct {
 	pc     net.PacketConn
 	addr   net.Addr
 	remove func()
+	closer io.Closer
 }
 
 func (w *packetConnWriter) Write(b []byte) (int, error) {
@@ -177,6 +182,9 @@ func (w *packetConnWriter) Write(b []byte) (int, error) {
 func (w *packetConnWriter) Close() error {
 	if w.remove != nil {
 		w.remove()
+	}
+	if w.closer != nil {
+		return w.closer.Close()
 	}
 	return nil
 }

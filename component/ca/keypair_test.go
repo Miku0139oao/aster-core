@@ -68,6 +68,42 @@ func verifyTestKeyPair(cert *tls.Certificate, known map[string]bool) (string, er
 	return fingerprint, nil
 }
 
+func TestLoadCertificatesInvalidFile(t *testing.T) {
+	dir := t.TempDir()
+	oldHome := C.Path.HomeDir()
+	C.SetHomeDir(dir)
+	defer C.SetHomeDir(oldHome)
+
+	valid := newTestKeyPair(t)
+
+	certPath := filepath.Join(dir, "client-ca.pem")
+	if err := os.WriteFile(certPath, []byte(valid.certificate), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if pool, err := LoadCertificates(certPath); err != nil || pool == nil {
+		t.Fatalf("LoadCertificates(valid file) = %v, %v; want pool", pool, err)
+	}
+	if pool, err := LoadCertificates(valid.certificate); err != nil || pool == nil {
+		t.Fatalf("LoadCertificates(valid inline) = %v, %v; want pool", pool, err)
+	}
+
+	if err := os.WriteFile(certPath, []byte("not a certificate"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if pool, err := LoadCertificates(certPath); err == nil || pool != nil {
+		t.Fatalf("LoadCertificates(garbage file) = %v, %v; want error", pool, err)
+	}
+	if err := os.WriteFile(certPath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if pool, err := LoadCertificates(certPath); err == nil || pool != nil {
+		t.Fatalf("LoadCertificates(empty file) = %v, %v; want error", pool, err)
+	}
+	if pool, err := LoadCertificates(filepath.Join(dir, "missing.pem")); err == nil || pool != nil {
+		t.Fatalf("LoadCertificates(missing file) = %v, %v; want error", pool, err)
+	}
+}
+
 // TestTLSKeyPairLoaderHotReloadConcurrentReads covers the pointer race where
 // the file watcher replaced the captured tls.Certificate while callers read
 // the certificate returned by the loader. Readers keep loading the key pair

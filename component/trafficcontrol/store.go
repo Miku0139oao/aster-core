@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -36,6 +37,7 @@ var (
 	checkpointKey  = []byte("checkpoint")
 	crcTable       = crc32.MakeTable(crc32.Castagnoli)
 	ErrStoreLimit  = errors.New("traffic-control store size limit exceeded")
+	ErrStoreClosed = errors.New("traffic-control store is closed")
 )
 
 type Store struct {
@@ -120,6 +122,12 @@ func OpenStore(path string, maxSize int64) (*Store, error) {
 		return nil, errors.New("traffic-control store parent must be a regular directory")
 	}
 	if err := os.Chmod(filepath.Dir(path), 0o700); err != nil {
+		return nil, err
+	}
+	// Compact renames the primary away before moving the compacted copy into
+	// place. Recover a side copy when a crash left the primary missing so a
+	// surviving backup is never silently replaced by a brand-new empty store.
+	if err := recoverMissingStore(path); err != nil {
 		return nil, err
 	}
 	if info, statErr := os.Lstat(path); statErr == nil {
@@ -217,6 +225,11 @@ func (s *Store) Load() (map[string]*policyState, map[string]*reportSeries, int64
 	states := make(map[string]*policyState)
 	reports := make(map[string]*reportSeries)
 	var checkpoint int64
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return nil, nil, 0, ErrStoreClosed
+	}
 	err := s.db.View(func(tx *bbolt.Tx) error {
 		meta := tx.Bucket(metaBucket)
 		if value := meta.Get(checkpointKey); len(value) == 8 {
@@ -285,6 +298,9 @@ type dirtyReport struct {
 func (s *Store) Save(states map[string]*policyState, reports map[string]*reportSeries, checkpoint int64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.db == nil {
+		return ErrStoreClosed
+	}
 
 	stateKeys := make(map[string]struct{}, len(states))
 	var dirtyPolicies []dirtyPolicy
@@ -485,7 +501,7 @@ func (s *Store) Backup(path string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.db == nil {
-		return errors.New("traffic-control store is closed")
+		return ErrStoreClosed
 	}
 	return s.backupDB(s.db, path)
 }
@@ -546,6 +562,9 @@ func (s *Store) backupDB(db *bbolt.DB, path string) error {
 func (s *Store) Compact() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.db == nil {
+		return ErrStoreClosed
+	}
 	// Periodic backups use the current db on a snapshot read transaction;
 	// wait for them before closing/reopening the database below.
 	s.backupWG.Wait()
@@ -556,6 +575,10 @@ func (s *Store) Compact() error {
 		return err
 	}
 	err = bbolt.Compact(destination, s.db, 4<<20)
+	if err == nil {
+		// Make the compacted file durable before it is renamed over the primary.
+		err = destination.Sync()
+	}
 	closeDestinationErr := destination.Close()
 	if err == nil {
 		err = closeDestinationErr
@@ -569,28 +592,52 @@ func (s *Store) Compact() error {
 		return err
 	}
 	s.db = nil
+	// Keep the previous primary until the compacted copy has been reopened and
+	// verified; OpenStore can also restore it if power is lost between renames.
 	previous := s.path + ".precompact"
 	_ = os.Remove(previous)
 	if err = os.Rename(s.path, previous); err != nil {
 		reopenErr := s.reopenLocked()
 		return errors.Join(err, reopenErr)
 	}
+	syncDir(s.path)
 	if err = os.Rename(tmp, s.path); err != nil {
 		restoreErr := os.Rename(previous, s.path)
 		reopenErr := s.reopenLocked()
 		return errors.Join(err, restoreErr, reopenErr)
 	}
+	syncDir(s.path)
 	if err = s.reopenLocked(); err != nil {
+		// The compacted copy failed to open: put the previous primary back and
+		// reopen it, retrying once in case bbolt.Open only lost a lock race.
 		failed := s.path + ".failedcompact"
 		_ = os.Remove(failed)
 		moveFailedErr := os.Rename(s.path, failed)
 		restoreErr := os.Rename(previous, s.path)
+		if restoreErr == nil {
+			syncDir(s.path)
+		}
 		reopenErr := s.reopenLocked()
+		if reopenErr != nil {
+			reopenErr = s.reopenLocked()
+		}
 		return errors.Join(err, moveFailedErr, restoreErr, reopenErr)
 	}
 	_ = os.Remove(previous)
 	s.size.Store(statStoreFile(s.path))
 	return nil
+}
+
+// syncDir flushes a directory entry update (such as a rename) to disk where the
+// platform supports syncing directory handles. Failures are ignored because not
+// every filesystem allows it.
+func syncDir(path string) {
+	dir, err := os.Open(filepath.Dir(path))
+	if err != nil {
+		return
+	}
+	_ = dir.Sync()
+	_ = dir.Close()
 }
 
 // Size returns the cached committed store file size updated by Open, Save and
@@ -606,11 +653,22 @@ func statStoreFile(path string) int64 {
 }
 
 func (s *Store) reopenLocked() error {
-	db, err := bbolt.Open(s.path, 0o600, &bbolt.Options{Timeout: time.Second, NoStatistics: true})
-	if err == nil {
-		s.db = db
+	// bbolt.Open creates a fresh database when the path is missing. Refuse to
+	// do that here: reopening must never replace an unexpected missing or empty
+	// store with a new empty database.
+	info, err := os.Lstat(s.path)
+	if err != nil {
+		return err
 	}
-	return err
+	if !info.Mode().IsRegular() || info.Size() == 0 {
+		return fmt.Errorf("traffic-control store %q is not a valid database file", s.path)
+	}
+	db, err := bbolt.Open(s.path, 0o600, &bbolt.Options{Timeout: time.Second, NoStatistics: true})
+	if err != nil {
+		return err
+	}
+	s.db = db
+	return nil
 }
 
 func (s *Store) UncompressedBytes() int64 { return s.uncompressed.Load() }
@@ -661,6 +719,77 @@ func compactBolt(source *bbolt.DB, destination string) error {
 		return err
 	}
 	return os.WriteFile(destination, buffer.Bytes(), 0o600)
+}
+
+// storeRecoverySuffixes lists the side copies that may exist next to the
+// primary store file, ordered by preference when their timestamps tie:
+// .precompact is the previous primary kept by Compact, .compact the newly
+// compacted copy, and .bak/.bak.old the periodic backups.
+var storeRecoverySuffixes = []string{".precompact", ".compact", ".bak", ".bak.old"}
+
+// recoverMissingStore restores the newest valid side copy when the primary
+// store file is absent but a compaction or backup copy survives, for example
+// after a crash between the two renames in Compact. A missing primary with no
+// side copies is a fresh store and is left for bbolt to initialize. A missing
+// primary with only invalid side copies fails closed instead of silently
+// starting from an empty database.
+func recoverMissingStore(path string) error {
+	if _, err := os.Lstat(path); err == nil {
+		return nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	type candidate struct {
+		path    string
+		modTime time.Time
+		order   int
+	}
+	var candidates []candidate
+	for order, suffix := range storeRecoverySuffixes {
+		candidatePath := path + suffix
+		info, err := os.Lstat(candidatePath)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() {
+			continue
+		}
+		candidates = append(candidates, candidate{path: candidatePath, modTime: info.ModTime(), order: order})
+	}
+	if len(candidates) == 0 {
+		return nil
+	}
+	sort.Slice(candidates, func(i, j int) bool {
+		if !candidates[i].modTime.Equal(candidates[j].modTime) {
+			return candidates[i].modTime.After(candidates[j].modTime)
+		}
+		return candidates[i].order < candidates[j].order
+	})
+	var lastErr error
+	for _, item := range candidates {
+		if err := validateBoltFile(item.path); err != nil {
+			lastErr = err
+			continue
+		}
+		if err := copyStoreFile(item.path, path); err != nil {
+			return fmt.Errorf("restore traffic-control store from %q: %w", item.path, err)
+		}
+		return nil
+	}
+	return fmt.Errorf("traffic-control store %q is missing and no valid side copy could be restored: %w", path, lastErr)
+}
+
+// validateBoltFile checks that path can be opened as a bbolt database without
+// modifying it.
+func validateBoltFile(path string) error {
+	db, err := bbolt.Open(path, 0o600, &bbolt.Options{Timeout: time.Second, NoStatistics: true, ReadOnly: true})
+	if err != nil {
+		return err
+	}
+	return db.Close()
 }
 
 func openBoltWithRecovery(path string) (*bbolt.DB, error) {

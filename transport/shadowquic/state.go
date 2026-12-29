@@ -2,6 +2,7 @@ package shadowquic
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"sync"
@@ -11,7 +12,18 @@ import (
 	"github.com/metacubex/jls-quic-go"
 )
 
-const maxPendingPacketsPerID = 32
+const (
+	maxPendingPacketsPerID = 32
+	// Bound the state buffered for UDP ids that have not yet been mapped by a
+	// control-stream message, so a peer cannot pin memory with orphan ids.
+	maxPendingRecvSlots = 256
+	maxPendingRecvBytes = 1 << 20
+)
+
+var (
+	errPendingRecvClosed       = errors.New("shadowquic: pending udp receive slot closed")
+	errTooManyPendingRecvSlots = errors.New("shadowquic: too many pending udp receive slots")
+)
 
 type udpMode uint8
 
@@ -31,16 +43,20 @@ type connState struct {
 	ctx      context.Context
 	cancel   context.CancelFunc
 
-	mu         sync.Mutex
-	nextID     uint16
-	activeSend map[uint16]struct{}
-	recv       map[uint16]*recvSlot
+	mu               sync.Mutex
+	nextID           uint16
+	activeSend       map[uint16]struct{}
+	recv             map[uint16]*recvSlot
+	nextRecvSeq      uint64
+	pendingRecvSlots int
+	pendingRecvBytes int
 }
 
 type recvSlot struct {
 	ready   chan struct{}
 	target  *recvTarget
 	pending [][]byte
+	seq     uint64
 }
 
 type recvTarget struct {
@@ -149,40 +165,95 @@ func (s *connState) feedDatagram(id uint16, payload []byte) {
 		})
 		return
 	}
+	if len(payload) > maxPendingRecvBytes || s.pendingRecvBytes+len(payload) > maxPendingRecvBytes {
+		s.mu.Unlock()
+		return
+	}
 	if slot == nil {
-		slot = &recvSlot{ready: make(chan struct{})}
+		if s.pendingRecvSlots >= maxPendingRecvSlots && !s.evictOldestPendingSlotLocked() {
+			s.mu.Unlock()
+			return
+		}
+		slot = s.newPendingRecvSlotLocked()
 		s.recv[id] = slot
 	}
 	if len(slot.pending) < maxPendingPacketsPerID {
 		packet := make([]byte, len(payload))
 		copy(packet, payload)
 		slot.pending = append(slot.pending, packet)
+		s.pendingRecvBytes += len(packet)
 	}
 	s.mu.Unlock()
 }
 
-func (s *connState) waitRecvTarget(id uint16) (*recvTarget, error) {
-	for {
-		s.mu.Lock()
-		slot := s.recv[id]
-		if slot == nil {
-			slot = &recvSlot{ready: make(chan struct{})}
-			s.recv[id] = slot
-		}
-		if slot.target != nil {
-			target := slot.target
-			s.mu.Unlock()
-			return target, nil
-		}
-		ready := slot.ready
-		s.mu.Unlock()
+func (s *connState) newPendingRecvSlotLocked() *recvSlot {
+	s.nextRecvSeq++
+	slot := &recvSlot{ready: make(chan struct{}), seq: s.nextRecvSeq}
+	s.pendingRecvSlots++
+	return slot
+}
 
-		select {
-		case <-ready:
-		case <-s.ctx.Done():
-			return nil, net.ErrClosed
+func (s *connState) dropPendingPacketsLocked(slot *recvSlot) {
+	for _, packet := range slot.pending {
+		s.pendingRecvBytes -= len(packet)
+	}
+	slot.pending = nil
+}
+
+// evictOldestPendingSlotLocked drops the oldest unassigned slot together with
+// its buffered packets. A stream reader waiting on that slot is woken and sees
+// that the slot disappeared.
+func (s *connState) evictOldestPendingSlotLocked() bool {
+	var oldestID uint16
+	var oldest *recvSlot
+	for id, slot := range s.recv {
+		if slot.target == nil && (oldest == nil || slot.seq < oldest.seq) {
+			oldest = slot
+			oldestID = id
 		}
 	}
+	if oldest == nil {
+		return false
+	}
+	delete(s.recv, oldestID)
+	s.pendingRecvSlots--
+	s.dropPendingPacketsLocked(oldest)
+	close(oldest.ready)
+	return true
+}
+
+func (s *connState) waitRecvTarget(id uint16) (*recvTarget, error) {
+	s.mu.Lock()
+	slot := s.recv[id]
+	if slot != nil && slot.target != nil {
+		target := slot.target
+		s.mu.Unlock()
+		return target, nil
+	}
+	if slot == nil {
+		if s.pendingRecvSlots >= maxPendingRecvSlots {
+			s.mu.Unlock()
+			return nil, errTooManyPendingRecvSlots
+		}
+		slot = s.newPendingRecvSlotLocked()
+		s.recv[id] = slot
+	}
+	ready := slot.ready
+	s.mu.Unlock()
+
+	select {
+	case <-ready:
+	case <-s.ctx.Done():
+		return nil, net.ErrClosed
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.recv[id] != slot || slot.target == nil {
+		// The slot was removed while waking up; do not recreate it and block forever.
+		return nil, errPendingRecvClosed
+	}
+	return slot.target, nil
 }
 
 func (s *connState) storeRecv(id uint16, assoc *association, addr socks5.Addr) {
@@ -190,15 +261,18 @@ func (s *connState) storeRecv(id uint16, assoc *association, addr socks5.Addr) {
 
 	s.mu.Lock()
 	slot := s.recv[id]
-	if slot == nil {
+	created := slot == nil
+	if created {
 		slot = &recvSlot{ready: make(chan struct{})}
 		s.recv[id] = slot
 	}
-	wasPending := slot.target == nil
+	wasPending := !created && slot.target == nil
 	slot.target = &recvTarget{assoc: assoc, addr: addr, net: netAddr}
 	pending := slot.pending
 	slot.pending = nil
 	if wasPending {
+		s.pendingRecvSlots--
+		s.pendingRecvBytes -= pendingPacketsLen(pending)
 		close(slot.ready)
 	}
 	s.mu.Unlock()
@@ -212,6 +286,14 @@ func (s *connState) storeRecv(id uint16, assoc *association, addr socks5.Addr) {
 	}
 }
 
+func pendingPacketsLen(packets [][]byte) int {
+	total := 0
+	for _, packet := range packets {
+		total += len(packet)
+	}
+	return total
+}
+
 func (s *connState) removeRecvIDs(assoc *association, ids map[uint16]struct{}) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -219,6 +301,7 @@ func (s *connState) removeRecvIDs(assoc *association, ids map[uint16]struct{}) {
 	for id := range ids {
 		slot := s.recv[id]
 		if slot != nil && slot.target != nil && slot.target.assoc == assoc {
+			s.dropPendingPacketsLocked(slot)
 			delete(s.recv, id)
 		}
 	}

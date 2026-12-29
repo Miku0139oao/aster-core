@@ -2,6 +2,7 @@ package sing_vless
 
 import (
 	"context"
+	"io"
 	"net"
 	"sync"
 	"testing"
@@ -13,6 +14,7 @@ import (
 	vmess "github.com/metacubex/sing-vmess"
 	"github.com/metacubex/sing/common/auth"
 	"github.com/metacubex/sing/common/buf"
+	"github.com/metacubex/sing/common/bufio"
 	M "github.com/metacubex/sing/common/metadata"
 	N "github.com/metacubex/sing/common/network"
 	"github.com/stretchr/testify/require"
@@ -268,6 +270,69 @@ func TestListenerRevokesPendingConnections(t *testing.T) {
 			require.Error(t, err)
 		})
 	}
+}
+
+type replyPacketHandler struct {
+	reply []byte
+	err   chan error
+}
+
+func (h *replyPacketHandler) NewConnection(ctx context.Context, conn net.Conn, metadata M.Metadata) error {
+	return nil
+}
+
+func (h *replyPacketHandler) NewPacketConnection(ctx context.Context, conn N.PacketConn, metadata M.Metadata) error {
+	_, err := bufio.NewNetPacketWriter(conn).WriteTo(h.reply, nil)
+	h.err <- err
+	return err
+}
+
+func (h *replyPacketHandler) NewError(ctx context.Context, err error) {}
+
+type captureRequestConn struct {
+	net.Conn
+	request []byte
+	offset  int
+	written []byte
+}
+
+func (c *captureRequestConn) Read(p []byte) (int, error) {
+	if c.offset >= len(c.request) {
+		return 0, io.EOF
+	}
+	n := copy(p, c.request[c.offset:])
+	c.offset += n
+	return n, nil
+}
+
+func (c *captureRequestConn) Write(p []byte) (int, error) {
+	c.written = append(c.written, p...)
+	return len(p), nil
+}
+
+func (c *captureRequestConn) Close() error { return nil }
+
+func TestServiceCommandUDPReplyWritesResponseHeader(t *testing.T) {
+	const userUUID = "b831381d-6324-4d53-ad4f-8cda48b30811"
+	handler := &replyPacketHandler{reply: []byte("reply"), err: make(chan error, 1)}
+	service := NewService[string](handler)
+	require.NoError(t, service.UpdateUsers([]string{"principal"}, []string{userUUID}, []string{""}))
+
+	request := buf.New()
+	defer request.Release()
+	request.WriteByte(vless.Version)
+	userID := utils.UUIDMap(userUUID)
+	request.Write(userID[:])
+	request.WriteByte(0)
+	request.WriteByte(vless.CommandUDP)
+	require.NoError(t, vmess.AddressSerializer.WriteAddrPort(request, M.ParseSocksaddr("example.com:53")))
+
+	conn := &captureRequestConn{request: append([]byte(nil), request.Bytes()...)}
+	require.NoError(t, service.NewConnection(context.Background(), conn, M.Metadata{}))
+	require.NoError(t, <-handler.err)
+
+	want := append([]byte{vless.Version, 0, 0, byte(len(handler.reply))}, handler.reply...)
+	require.Equal(t, want, conn.written)
 }
 
 func authenticate(service *Service[string], userUUID string) error {

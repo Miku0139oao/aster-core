@@ -386,9 +386,11 @@ func TestClientClosesOnSoftReset(t *testing.T) {
 			var serverID SessionID
 			copy(serverID[:], []byte("server01"))
 			client.control.SetRemoteSessionID(serverID)
+			client.control.clock = func() time.Time { return time.Unix(1714567890, 0) }
 			go client.watchControl()
 			serverControl := NewControlChannel(serverIO, serverCrypt, serverID)
 			serverControl.SetRemoteSessionID(client.control.LocalSessionID())
+			serverControl.clock = func() time.Time { return time.Unix(1714567890, 0) }
 
 			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 			defer cancel()
@@ -575,5 +577,257 @@ func TestTCPPacketIOFraming(t *testing.T) {
 	}
 	if err := <-errCh; err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestClientControlRetransmitDriverResendsPendingUDP(t *testing.T) {
+	clientIO, serverIO := newMemoryPacketPair()
+	var clientID SessionID
+	copy(clientID[:], []byte("client01"))
+	control := NewControlChannel(clientIO, nil, clientID)
+	client := &Client{
+		config:  &ClientConfig{Proto: ProtoUDP},
+		control: control,
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	stop := client.startControlRetransmit(ctx)
+	defer stop()
+
+	if _, err := control.Send(ctx, PControlV1, []byte("hello")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := serverIO.ReadPacket(ctx); err != nil {
+		t.Fatalf("read original packet: %v", err)
+	}
+	resent, err := serverIO.ReadPacket(ctx)
+	if err != nil {
+		t.Fatalf("read retransmitted packet: %v", err)
+	}
+	packet, _, _, err := DecodeControlPacket(nil, resent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if packet.MessageID != 0 || string(packet.Payload) != "hello" {
+		t.Fatalf("unexpected retransmission: messageID=%d payload=%q", packet.MessageID, packet.Payload)
+	}
+}
+
+func TestControlChannelRejectsReplayedControlPackets(t *testing.T) {
+	packets := make(chan []byte, 8)
+	acks := make(chan []byte, 8)
+	io := &memoryPacketIO{in: packets, out: acks, closed: make(chan struct{})}
+	clientCrypt, err := NewTLSCrypt(testStaticKey(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverCrypt, err := NewTLSCrypt(testStaticKey(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var clientID, serverID SessionID
+	copy(clientID[:], []byte("client01"))
+	copy(serverID[:], []byte("server01"))
+	server := NewControlChannel(io, serverCrypt, serverID)
+	server.SetRemoteSessionID(clientID)
+	const packetTime = int64(1714567890)
+	server.clock = func() time.Time { return time.Unix(packetTime, 0) }
+
+	encode := func(t *testing.T, messageID uint32, payload string, packetID, unixTime uint32) []byte {
+		t.Helper()
+		raw, err := (ControlPacket{
+			Opcode:       PControlV1,
+			LocalSession: clientID,
+			MessageID:    messageID,
+			Payload:      []byte(payload),
+		}).Encode(clientCrypt, packetID, unixTime)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+
+	first := encode(t, 0, "first", 1, uint32(packetTime))
+	packets <- first
+	packets <- first // exact replay
+	// Timestamp moves backwards relative to the accepted sequence.
+	packets <- encode(t, 2, "backtrack", 3, uint32(packetTime-1))
+	// Timestamp is older than the accepted session timestamp.
+	packets <- encode(t, 2, "stale", 4, uint32(packetTime-int64(controlReplayTimeTolerance/time.Second)-1))
+	packets <- encode(t, 1, "second", 2, uint32(packetTime))
+	packets <- encode(t, 2, "third", 5, uint32(packetTime+1))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	for _, want := range []struct {
+		id      uint32
+		payload string
+	}{
+		{0, "first"},
+		{1, "second"},
+		{2, "third"},
+	} {
+		packet, err := server.Read(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if packet.MessageID != want.id || string(packet.Payload) != want.payload {
+			t.Fatalf("delivered messageID=%d payload=%q, want %d/%q", packet.MessageID, packet.Payload, want.id, want.payload)
+		}
+	}
+}
+
+func TestControlChannelRejectsStaleInitialControlPacket(t *testing.T) {
+	packets := make(chan []byte, 2)
+	acks := make(chan []byte, 2)
+	io := &memoryPacketIO{in: packets, out: acks, closed: make(chan struct{})}
+	clientCrypt, err := NewTLSCrypt(testStaticKey(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverCrypt, err := NewTLSCrypt(testStaticKey(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var clientID, serverID SessionID
+	copy(clientID[:], []byte("client01"))
+	copy(serverID[:], []byte("server01"))
+	server := NewControlChannel(io, serverCrypt, serverID)
+	server.SetRemoteSessionID(clientID)
+	const packetTime = int64(1714567890)
+	server.clock = func() time.Time {
+		return time.Unix(packetTime+int64(controlReplayTimeTolerance/time.Second)+1, 0)
+	}
+
+	raw, err := (ControlPacket{
+		Opcode:       PControlHardResetServerV2,
+		LocalSession: clientID,
+		MessageID:    0,
+	}).Encode(clientCrypt, 1, uint32(packetTime))
+	if err != nil {
+		t.Fatal(err)
+	}
+	packets <- raw
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	if _, err := server.Read(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected stale initial packet to be dropped, got %v", err)
+	}
+}
+
+func TestControlChannelAcceptsLaterInitialControlPacket(t *testing.T) {
+	const packetTime = int64(1714567890)
+	tolerance := int64(controlReplayTimeTolerance / time.Second)
+	for _, tc := range []struct {
+		name       string
+		sendTime   uint32
+		packetTime int64
+	}{
+		{"peer session starts after outage", 0, packetTime + tolerance + 3600},
+		{"peer clock runs ahead", uint32(packetTime), packetTime + tolerance + 3600},
+		{"peer timestamp just inside tolerance behind send", uint32(packetTime), packetTime - tolerance + 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			packets := make(chan []byte, 2)
+			acks := make(chan []byte, 2)
+			io := &memoryPacketIO{in: packets, out: acks, closed: make(chan struct{})}
+			clientCrypt, err := NewTLSCrypt(testStaticKey(), true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			serverCrypt, err := NewTLSCrypt(testStaticKey(), false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var clientID, serverID SessionID
+			copy(clientID[:], []byte("client01"))
+			copy(serverID[:], []byte("server01"))
+			server := NewControlChannel(io, serverCrypt, serverID)
+			server.SetRemoteSessionID(clientID)
+			server.clock = func() time.Time { return time.Unix(packetTime, 0) }
+			server.mu.Lock()
+			server.sendTime = tc.sendTime
+			server.mu.Unlock()
+
+			raw, err := (ControlPacket{
+				Opcode:       PControlV1,
+				LocalSession: clientID,
+				MessageID:    0,
+				Payload:      []byte("hello"),
+			}).Encode(clientCrypt, 1, uint32(tc.packetTime))
+			if err != nil {
+				t.Fatal(err)
+			}
+			packets <- raw
+
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			packet, err := server.Read(ctx)
+			if err != nil {
+				t.Fatalf("expected later initial packet to be accepted, got %v", err)
+			}
+			if packet.MessageID != 0 || string(packet.Payload) != "hello" {
+				t.Fatalf("delivered messageID=%d payload=%q", packet.MessageID, packet.Payload)
+			}
+		})
+	}
+}
+
+func TestControlChannelIgnoresAcksForOtherSession(t *testing.T) {
+	packets := make(chan []byte, 8)
+	acks := make(chan []byte, 8)
+	io := &memoryPacketIO{in: packets, out: acks, closed: make(chan struct{})}
+	var clientID, serverID, otherID SessionID
+	copy(clientID[:], []byte("client01"))
+	copy(serverID[:], []byte("server01"))
+	copy(otherID[:], []byte("server02"))
+	server := NewControlChannel(io, nil, serverID)
+	server.SetRemoteSessionID(clientID)
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if _, err := server.Send(ctx, PControlV1, []byte("out")); err != nil {
+		t.Fatal(err)
+	}
+	if server.PendingMessages() != 1 {
+		t.Fatalf("pending = %d, want 1", server.PendingMessages())
+	}
+
+	encode := func(t *testing.T, p ControlPacket) []byte {
+		t.Helper()
+		raw, err := p.Encode(nil, 0, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	// An ACK whose acknowledgement target is a different session must not
+	// clear our pending messages.
+	packets <- encode(t, ControlPacket{Opcode: PAckV1, LocalSession: clientID, AckIDs: []uint32{0}, AckRemoteSession: otherID})
+	packets <- encode(t, ControlPacket{Opcode: PControlV1, LocalSession: clientID, MessageID: 0, Payload: []byte("one")})
+	packet, err := server.Read(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(packet.Payload) != "one" {
+		t.Fatalf("unexpected payload %q", packet.Payload)
+	}
+	if server.PendingMessages() != 1 {
+		t.Fatalf("foreign-session ack cleared pending: %d", server.PendingMessages())
+	}
+
+	packets <- encode(t, ControlPacket{Opcode: PAckV1, LocalSession: clientID, AckIDs: []uint32{0}, AckRemoteSession: serverID})
+	packets <- encode(t, ControlPacket{Opcode: PControlV1, LocalSession: clientID, MessageID: 1, Payload: []byte("two")})
+	packet, err = server.Read(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(packet.Payload) != "two" {
+		t.Fatalf("unexpected payload %q", packet.Payload)
+	}
+	if server.PendingMessages() != 0 {
+		t.Fatalf("matching ack did not clear pending: %d", server.PendingMessages())
 	}
 }

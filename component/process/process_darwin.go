@@ -14,8 +14,36 @@ import (
 const (
 	procpidpathinfo     = 0xb
 	procpidpathinfosize = 1024
+	procpidbsdinfo      = 0x3
 	proccallnumpidinfo  = 0x2
 )
+
+// procBsdInfo mirrors the leading fields of struct proc_bsdinfo from
+// bsd/sys/proc_info.h used to identify a process instance.
+type procBsdInfo struct {
+	Flags     uint32
+	Status    uint32
+	Xstatus   uint32
+	Pid       uint32
+	Ppid      uint32
+	Uid       uint32
+	Gid       uint32
+	Ruid      uint32
+	Rgid      uint32
+	Svuid     uint32
+	Svgid     uint32
+	Rfu1      uint32
+	Comm      [16]byte
+	Name      [32]byte
+	Nfiles    uint32
+	Pgid      uint32
+	Pjobc     uint32
+	Tdev      uint32
+	Tpgid     uint32
+	Nice      int32
+	StartSec  uint64
+	StartUsec uint64
+}
 
 var structSize = func() int {
 	value, _ := syscall.Sysctl("kern.osrelease")
@@ -110,7 +138,8 @@ func findProcessName(network string, ip netip.Addr, port int) (uint32, string, e
 }
 
 func getExecPathFromPID(pid uint32) (string, error) {
-	if path, ok := lookupPidPath(pid); ok {
+	start := processStartTime(pid)
+	if path, ok := lookupPidPath(pid, start); ok {
 		return path, nil
 	}
 	buf := make([]byte, procpidpathinfosize)
@@ -127,8 +156,26 @@ func getExecPathFromPID(pid uint32) (string, error) {
 	}
 
 	path := unix.ByteSliceToString(buf)
-	storePidPath(pid, path)
+	storePidPath(pid, path, start)
 	return path, nil
+}
+
+// processStartTime returns the process start time as a unique per-instance
+// identity, or 0 when it cannot be queried.
+func processStartTime(pid uint32) uint64 {
+	var info procBsdInfo
+	_, _, errno := syscall.Syscall6(
+		syscall.SYS_PROC_INFO,
+		proccallnumpidinfo,
+		uintptr(pid),
+		procpidbsdinfo,
+		0,
+		uintptr(unsafe.Pointer(&info)),
+		unsafe.Sizeof(info))
+	if errno != 0 || info.Pid != pid || info.StartSec == 0 || info.StartUsec >= 1_000_000 {
+		return 0
+	}
+	return info.StartSec*1_000_000 + info.StartUsec
 }
 
 func readNativeUint32(b []byte) uint32 {

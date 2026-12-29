@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"sync"
 	"time"
 
 	"github.com/Miku0139oao/aster-core/common/atomic"
@@ -26,8 +27,12 @@ type URLTest struct {
 	expectedStatus string
 	tolerance      uint16
 	disableUDP     bool
-	fastNode       C.Proxy
-	fastSingle     *singledo.Single[C.Proxy]
+	// fastMu serialises fastSingle.Do closures: Reset clears the in-flight call
+	// while an earlier closure may still be running, so without it two closures
+	// could read and write fastNode concurrently.
+	fastMu     sync.Mutex
+	fastNode   C.Proxy
+	fastSingle *singledo.Single[C.Proxy]
 }
 
 func (u *URLTest) Now() string {
@@ -102,6 +107,18 @@ func (u *URLTest) healthCheck() {
 }
 
 func (u *URLTest) fast(touch bool) C.Proxy {
+	elm, shared := u.doFast(touch)
+	if shared && touch { // a shared fastSingle.Do() may cause providers untouched, so we touch them again
+		u.Touch()
+	}
+
+	return elm
+}
+
+func (u *URLTest) doFast(touch bool) (C.Proxy, bool) {
+	u.fastMu.Lock()
+	defer u.fastMu.Unlock()
+
 	elm, _, shared := u.fastSingle.Do(func() (C.Proxy, error) {
 		proxies := u.GetProxies(touch)
 		if selected := u.selected.Load(); selected != "" {
@@ -145,11 +162,7 @@ func (u *URLTest) fast(touch bool) C.Proxy {
 		}
 		return u.fastNode, nil
 	})
-	if shared && touch { // a shared fastSingle.Do() may cause providers untouched, so we touch them again
-		u.Touch()
-	}
-
-	return elm
+	return elm, shared
 }
 
 // SupportUDP implements C.ProxyAdapter

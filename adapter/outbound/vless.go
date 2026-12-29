@@ -182,7 +182,7 @@ func (v *Vless) StreamConnContext(ctx context.Context, c net.Conn, metadata *C.M
 				serverName = host
 			}
 
-			if v.shadowTLSConfig != nil || v.restlsConfig != nil || v.jlsConfig != nil {
+			if v.shadowTLSConfig != nil || v.restlsConfig != nil || v.jlsConfig != nil || v.realityConfig != nil {
 				c, err = vmess.StreamTLSConn(ctx, c, &vmess.TLSConfig{
 					Host:              serverName,
 					SkipCertVerify:    v.option.SkipCertVerify,
@@ -195,6 +195,7 @@ func (v *Vless) StreamConnContext(ctx context.Context, c net.Conn, metadata *C.M
 					ShadowTLS:         v.shadowTLSConfig,
 					Restls:            v.restlsConfig,
 					JLS:               v.jlsConfig,
+					Reality:           v.realityConfig,
 				})
 				if err != nil {
 					return nil, err

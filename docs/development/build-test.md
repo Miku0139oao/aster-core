@@ -2,7 +2,7 @@
 
 ## Go 版本
 
-`go.mod` 宣告最低 Go 1.27.3。CI 在 Linux、Windows、macOS 上皆使用 Go 1.27.3。
+`go.mod` 宣告最低 Go 1.27.4。CI 在 Linux、Windows、macOS 上皆使用 Go 1.27.4。
 
 ```sh
 go version

@@ -27,3 +27,17 @@ func kernelDirectBackendError(goos string, options LC.Tun, nftablesProbe func() 
 	}
 	return nil
 }
+
+// kernelDirectEBPFFallbackError reports whether the nftables backend assumed
+// when an optional TC eBPF classifier fails to initialize is usable on goos.
+// kernelDirectBackendError accepts eBPF as authoritative and skips the nftables
+// probe, so the fallback branch must re-validate nftables availability after
+// NewFastPath fails instead of silently discarding every learned DIRECT address.
+func kernelDirectEBPFFallbackError(goos string, options LC.Tun, nftablesProbe func() bool) error {
+	if !options.KernelDirect || !options.KernelDirectEBPF {
+		return nil
+	}
+	fallback := options
+	fallback.KernelDirectEBPF = false
+	return kernelDirectBackendError(goos, fallback, nftablesProbe)
+}

@@ -42,6 +42,18 @@ func optSetTestHomeDir(t *testing.T, dir string) {
 	t.Cleanup(func() { C.SetHomeDir(old) })
 }
 
+func TestLookupWithoutDatabaseReturnsEmpty(t *testing.T) {
+	optResetMMDBState(t)
+	optSetTestHomeDir(t, t.TempDir())
+
+	if got := IPInstance().LookupCode(net.ParseIP("1.2.3.4")); len(got) != 0 {
+		t.Fatalf("LookupCode without MMDB = %#v, want empty", got)
+	}
+	if asn, name := ASNInstance().LookupASN(net.ParseIP("1.2.3.4")); asn != "" || name != "" {
+		t.Fatalf("LookupASN without MMDB = (%q, %q), want empty", asn, name)
+	}
+}
+
 func TestLookupASNIPInfoHitAndMiss(t *testing.T) {
 	optResetMMDBState(t)
 	dir := t.TempDir()

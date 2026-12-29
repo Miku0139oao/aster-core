@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strconv"
 	"sync"
+	"time"
 
 	"github.com/Miku0139oao/aster-core/adapter/inbound"
 	"github.com/Miku0139oao/aster-core/common/utils"
@@ -17,10 +18,15 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+// mieruAcceptWorkers bounds the number of concurrent SOCKS5 request reads so a
+// single stalled client cannot block other incoming connections.
+const mieruAcceptWorkers = 8
+
 type Mieru struct {
 	*Base
 	option *MieruOption
-	server mieruserver.Server
+	server *mieruServer
+	stop   chan struct{}
 	mu     sync.Mutex
 }
 
@@ -43,8 +49,8 @@ func NewMieru(option *MieruOption) (*Mieru, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to build mieru server config: %w", err)
 	}
-	s := mieruserver.NewServer()
-	if err := s.Store(config); err != nil {
+	s, err := newMieruServer(config)
+	if err != nil {
 		return nil, fmt.Errorf("failed to store mieru server config: %w", err)
 	}
 	// Server is started lazily when Listen() is called for the first time.
@@ -77,27 +83,51 @@ func (m *Mieru) Listen(tunnel C.Tunnel) error {
 		}
 	}
 
-	go func() {
-		for {
-			c, req, err := m.server.Accept()
-			if err != nil {
-				if !m.server.IsRunning() {
-					break
-				} else {
-					continue
-				}
-			}
-			go mieru.Handle(c, tunnel, req, additions...)
+	if m.stop == nil {
+		stop := make(chan struct{})
+		m.stop = stop
+		for i := 0; i < mieruAcceptWorkers; i++ {
+			go m.acceptLoop(stop, tunnel, additions)
 		}
-	}()
+	}
 	log.Infoln("Mieru[%s] proxy listening at: %s", m.Name(), m.Address())
 	return nil
+}
+
+func (m *Mieru) acceptLoop(stop <-chan struct{}, tunnel C.Tunnel, additions []inbound.Addition) {
+	for {
+		select {
+		case <-stop:
+			return
+		default:
+		}
+		c, req, err := m.server.Accept()
+		if err != nil {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			if !m.server.IsRunning() {
+				return
+			}
+			// Avoid a hot loop if the mux is persistently failing while the
+			// server still reports as running.
+			time.Sleep(10 * time.Millisecond)
+			continue
+		}
+		go mieru.Handle(c, tunnel, req, additions...)
+	}
 }
 
 func (m *Mieru) Close() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	if m.stop != nil {
+		close(m.stop)
+		m.stop = nil
+	}
 	if m.server.IsRunning() {
 		return m.server.Stop()
 	}

@@ -51,9 +51,10 @@ type TunnelServer struct {
 	// auth is used only by the WebSocket transport.
 	auth *tunnelAuth
 
-	pullReadTimeout time.Duration
-	sessionTTL      time.Duration
-	earlyHandshake  *TunnelServerEarlyHandshake
+	pullReadTimeout   time.Duration
+	sessionTTL        time.Duration
+	uploadReadTimeout time.Duration
+	earlyHandshake    *TunnelServerEarlyHandshake
 
 	mu       sync.Mutex
 	sessions map[string]*tunnelSession
@@ -61,6 +62,11 @@ type TunnelServer struct {
 
 const (
 	tunnelHeaderReadTimeout = 15 * time.Second
+	// tunnelUploadReadTimeout bounds how long an upload request may hold its connection while sending
+	// its body, so a stalled peer cannot pin a handler goroutine and buffer indefinitely. It stays
+	// above the client's per-request timeout (splitRequestTimeout) so a slow but live upload is not
+	// answered with a non-retryable 400 mid-transfer.
+	tunnelUploadReadTimeout = 75 * time.Second
 	minReapInterval         = 50 * time.Millisecond
 )
 
@@ -74,9 +80,8 @@ type tunnelSession struct {
 	uploadMu      sync.Mutex
 	nextUploadSeq uint64
 	// Lock order: pullMu before TunnelServer.mu.
-	pullMu          sync.Mutex
-	pull            *sessionPullLease
-	pendingDownlink []byte // owned by the current pull lease holder
+	pullMu sync.Mutex
+	pull   *sessionPullLease
 }
 
 type sessionPullLease struct {
@@ -84,6 +89,10 @@ type sessionPullLease struct {
 	done     chan struct{}
 	stopOnce sync.Once
 	rawConn  net.Conn
+
+	// Written only by the pull handler goroutine; a successor reads them after done closes.
+	delivered bool // wrote at least one downlink payload to the response
+	cleanEnd  bool // wrote the response terminator cleanly
 }
 
 func newSessionPullLease(rawConn net.Conn) *sessionPullLease {
@@ -136,6 +145,7 @@ func NewTunnelServer(opts TunnelServerOptions) *TunnelServer {
 		auth:                auth,
 		pullReadTimeout:     timeout,
 		sessionTTL:          ttl,
+		uploadReadTimeout:   tunnelUploadReadTimeout,
 		earlyHandshake:      opts.EarlyHandshake,
 		sessions:            make(map[string]*tunnelSession),
 	}
@@ -363,10 +373,11 @@ func readHTTPRequest(conn net.Conn, br *bufio.Reader, first []byte) (*tunnelRequ
 	readLine := func() ([]byte, error) {
 		line, err := br.ReadSlice('\n')
 		if len(line) > 0 {
-			if len(consumed)+len(line) > maxHTTPHeaderBytes {
+			// Keep the consumed line in the replay prefix even when it trips the limit.
+			consumed = append(consumed, line...)
+			if len(consumed) > maxHTTPHeaderBytes {
 				return line, fmt.Errorf("http header too large")
 			}
-			consumed = append(consumed, line...)
 		}
 		return line, err
 	}
@@ -477,18 +488,46 @@ func (p *preBufferedConn) Read(b []byte) (int, error) {
 type bodyConn struct {
 	net.Conn
 	reader io.Reader
-	writer io.WriteCloser
 	tail   io.Writer
 	flush  func() error
+
+	mu     sync.Mutex
+	writer io.WriteCloser // nil after CloseWrite or Close
 }
 
 func (c *bodyConn) Read(p []byte) (int, error) { return c.reader.Read(p) }
 func (c *bodyConn) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.writer == nil {
+		return 0, io.ErrClosedPipe
+	}
 	n, err := c.writer.Write(p)
+	if err == nil && c.flush != nil {
+		err = c.flush()
+	}
+	return n, err
+}
+
+// closeWriter closes the chunked body writer and terminates the chunked encoding.
+func (c *bodyConn) closeWriter() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.writer == nil {
+		return nil
+	}
+	err := c.writer.Close()
+	c.writer = nil
+	// NewChunkedWriter does not write the final CRLF. Ensure a clean terminator.
+	if c.tail != nil {
+		_, _ = c.tail.Write([]byte("\r\n"))
+	} else if c.Conn != nil {
+		_, _ = c.Conn.Write([]byte("\r\n"))
+	}
 	if c.flush != nil {
 		_ = c.flush()
 	}
-	return n, err
+	return err
 }
 
 func (c *bodyConn) CloseWrite() error {
@@ -496,23 +535,7 @@ func (c *bodyConn) CloseWrite() error {
 		return nil
 	}
 
-	var firstErr error
-	if c.writer != nil {
-		if err := c.writer.Close(); err != nil && firstErr == nil {
-			firstErr = err
-		}
-		// NewChunkedWriter does not write the final CRLF. Ensure a clean terminator.
-		if c.tail != nil {
-			_, _ = c.tail.Write([]byte("\r\n"))
-		} else if c.Conn != nil {
-			_, _ = c.Conn.Write([]byte("\r\n"))
-		}
-		if c.flush != nil {
-			_ = c.flush()
-		}
-		c.writer = nil
-	}
-
+	firstErr := c.closeWriter()
 	if c.Conn != nil {
 		if cw, ok := c.Conn.(interface{ CloseWrite() error }); ok {
 			if err := cw.CloseWrite(); err != nil && firstErr == nil {
@@ -534,20 +557,9 @@ func (c *bodyConn) CloseRead() error {
 }
 
 func (c *bodyConn) Close() error {
-	var firstErr error
-	if c.writer != nil {
-		if err := c.writer.Close(); err != nil && firstErr == nil {
-			firstErr = err
-		}
-		// NewChunkedWriter does not write the final CRLF. Ensure a clean terminator.
-		if c.tail != nil {
-			_, _ = c.tail.Write([]byte("\r\n"))
-		} else {
-			_, _ = c.Conn.Write([]byte("\r\n"))
-		}
-		if c.flush != nil {
-			_ = c.flush()
-		}
+	firstErr := c.closeWriter()
+	if c.Conn == nil {
+		return firstErr
 	}
 	if err := c.Conn.Close(); err != nil && firstErr == nil {
 		firstErr = err
@@ -1083,7 +1095,14 @@ func (s *TunnelServer) push(rawConn net.Conn, token string, sequence uint64, bod
 		return replyDone(rawConn, http.StatusForbidden, "forbidden")
 	}
 
+	timeout := s.uploadReadTimeout
+	if timeout <= 0 {
+		timeout = tunnelUploadReadTimeout
+	}
+	// Bound the body read: a stalled peer must not pin this goroutine and its upload buffer forever.
+	_ = rawConn.SetReadDeadline(time.Now().Add(timeout))
 	payload, err := codec.readUpload(body, length)
+	_ = rawConn.SetReadDeadline(time.Time{})
 	defer func() { _ = pool.Put(payload) }()
 	if errors.Is(err, errUploadTooLarge) {
 		return replyDone(rawConn, http.StatusRequestEntityTooLarge, "too large")
@@ -1122,6 +1141,14 @@ func (s *TunnelServer) beginSessionPull(token string, sess *tunnelSession, rawCo
 		// stale CDN response by waking its pending read before it starts.
 		_ = sess.conn.SetReadDeadline(time.Now())
 		<-previous.done
+
+		// A superseded response that delivered payload bytes without a clean terminator leaves
+		// the client with an unknown suffix: resending would duplicate bytes and skipping them
+		// would lose bytes. Tear the session down so the client reconnects instead.
+		if previous.delivered && !previous.cleanEnd {
+			s.sessionClose(token)
+			return nil, false
+		}
 	}
 }
 
@@ -1160,7 +1187,9 @@ func (s *TunnelServer) pull(rawConn net.Conn, token string, codec sessionCodec) 
 	end := pullEnd
 	defer func() {
 		if end != nil {
-			_, _ = rawConn.Write(end)
+			if _, err := rawConn.Write(end); err == nil {
+				lease.cleanEnd = true
+			}
 		}
 		_ = rawConn.Close()
 	}()
@@ -1173,17 +1202,24 @@ func (s *TunnelServer) pull(rawConn net.Conn, token string, codec sessionCodec) 
 		}
 
 		// An idle pull waits for the tunnel without holding a buffer; one is taken only once bytes arrive.
-		payload := sess.pendingDownlink
+		_ = sess.conn.SetReadDeadline(time.Now().Add(s.pullReadTimeout))
+		// A takeover may have stopped this lease before the deadline was armed; re-check so a
+		// superseded pull does not sleep here and hold the replacement pull behind previous.done
+		// for a full read timeout.
+		select {
+		case <-lease.cancel:
+			return HandleDone, nil, nil
+		default:
+		}
+
+		readErr := sess.conn.awaitReadable()
 		var read []byte
-		var readErr error
-		if len(payload) == 0 {
-			_ = sess.conn.SetReadDeadline(time.Now().Add(s.pullReadTimeout))
-			if readErr = sess.conn.awaitReadable(); readErr == nil {
-				read = pool.Get(downlinkReadBytes)
-				var n int
-				n, readErr = sess.conn.Read(read)
-				payload = read[:n]
-			}
+		var payload []byte
+		if readErr == nil {
+			read = pool.Get(downlinkReadBytes)
+			var n int
+			n, readErr = sess.conn.Read(read)
+			payload = read[:n]
 		}
 		if len(payload) > 0 {
 			if !s.sessionTouch(token, sess) {
@@ -1195,17 +1231,17 @@ func (s *TunnelServer) pull(rawConn net.Conn, token string, codec sessionCodec) 
 			err := writeFull(rawConn, frame)
 			_ = pool.Put(frame)
 			if err != nil {
-				// The HTTP response may be reset by a CDN while the backing
-				// tunnel is still healthy. The client will establish a fresh
-				// pull request, so never destroy the session for this request's
-				// downstream socket failure; its next pull resends the payload.
-				sess.pendingDownlink = append(sess.pendingDownlink[:0], payload...)
+				// A failed response write may already have delivered a prefix of the payload to
+				// the client. Resending the whole payload would duplicate bytes and dropping it
+				// would lose bytes, so the session cannot be resumed: close it and let the
+				// client reconnect instead of corrupting the encrypted stream.
 				_ = pool.Put(read)
 				end = nil
+				s.sessionClose(token)
 				return HandleDone, nil, nil
 			}
 			_ = rawConn.SetWriteDeadline(time.Time{})
-			sess.pendingDownlink = nil
+			lease.delivered = true
 		}
 		_ = pool.Put(read)
 		if readErr == nil {

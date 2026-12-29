@@ -144,7 +144,13 @@ func (u *CoreUpdater) Update(currentExePath string, channel string, force bool) 
 
 	workDir := filepath.Dir(currentExePath)
 	backupDir := filepath.Join(workDir, "aster-backup")
-	updateDir := filepath.Join(workDir, "aster-update")
+	// Use a unique directory per run so a leftover directory from a crashed
+	// update can never block subsequent attempts.
+	updateDir, err := os.MkdirTemp(workDir, "aster-update-")
+	if err != nil {
+		return fmt.Errorf("prepare update dir: %w", err)
+	}
+	defer u.clean(updateDir)
 	packagePath := filepath.Join(updateDir, packageName)
 	// log.Infoln(packagePath)
 
@@ -156,9 +162,7 @@ func (u *CoreUpdater) Update(currentExePath string, channel string, force bool) 
 	updateExePath := filepath.Join(updateDir, updateExeName)
 	backupExePath := filepath.Join(backupDir, filepath.Base(currentExePath))
 
-	defer u.clean(updateDir)
-
-	err = u.download(updateDir, packagePath, packageURL)
+	err = u.download(packagePath, packageURL)
 	if err != nil {
 		return fmt.Errorf("downloading: %w", err)
 	}
@@ -302,7 +306,7 @@ func equalBytes(first, second []byte) bool {
 }
 
 // download package file and save it to disk
-func (u *CoreUpdater) download(updateDir, packagePath, packageURL string) (err error) {
+func (u *CoreUpdater) download(packagePath, packageURL string) (err error) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second*90)
 	defer cancel()
 	resp, err := mihomoHttp.HttpRequest(ctx, packageURL, http.MethodGet, nil, nil, mihomoHttp.WithCAOption(ca.Option{ZeroTrust: true}))
@@ -321,12 +325,6 @@ func (u *CoreUpdater) download(updateDir, packagePath, packageURL string) (err e
 	}
 	if resp.ContentLength > MaxPackageFileSize {
 		return fmt.Errorf("package exceeds %d bytes", MaxPackageFileSize)
-	}
-
-	log.Debugln("updateDir %s", updateDir)
-	err = os.Mkdir(updateDir, 0o755)
-	if err != nil {
-		return fmt.Errorf("mkdir error: %w", err)
 	}
 
 	log.Debugln("updater: saving package to file %s", packagePath)

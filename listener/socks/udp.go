@@ -72,16 +72,15 @@ func NewUDPWithConfig(config LC.AuthServer, lc C.InboundListenConfig, tunnel C.T
 		log.Warnln("Failed to Reuse UDP Address: %s", err)
 	}
 
-	dropAuthenticatedUDP := socksUDPRequiresAuthentication(config.AuthStore)
-	if dropAuthenticatedUDP {
-		log.Warnln("SOCKS5 UDP[%s] relay disabled: authentication is configured, so unauthenticated SOCKS5 UDP datagrams are dropped", config.Listen)
-	}
-
 	sl := &UDPListener{
 		packetConn: l,
 		addr:       config.Listen,
 	}
 	conn := N.NewEnhancePacketConn(l)
+	warnedDrop := socksUDPRequiresAuthentication(config.AuthStore)
+	if warnedDrop {
+		log.Warnln("SOCKS5 UDP[%s] relay disabled: authentication is configured, so unauthenticated SOCKS5 UDP datagrams are dropped", config.Listen)
+	}
 	go func() {
 		for {
 			data, put, remoteAddr, err := conn.WaitReadFrom()
@@ -94,11 +93,21 @@ func NewUDPWithConfig(config LC.AuthServer, lc C.InboundListenConfig, tunnel C.T
 				}
 				continue
 			}
-			if dropAuthenticatedUDP {
+			// The default AuthStore's authenticator is replaced on every config
+			// reload, so re-evaluate per datagram instead of at construction.
+			if socksUDPRequiresAuthentication(config.AuthStore) {
 				if put != nil {
 					put()
 				}
+				if !warnedDrop {
+					warnedDrop = true
+					log.Warnln("SOCKS5 UDP[%s] relay disabled: authentication is configured, so unauthenticated SOCKS5 UDP datagrams are dropped", config.Listen)
+				}
 				continue
+			}
+			if warnedDrop {
+				warnedDrop = false
+				log.Infoln("SOCKS5 UDP[%s] relay enabled: authentication is no longer configured", config.Listen)
 			}
 			handleSocksUDP(l, tunnel, data, put, remoteAddr, additions...)
 		}

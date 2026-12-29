@@ -220,7 +220,6 @@ func (t *Tailscale) watchBackendState() {
 	}
 	defer watcher.Close()
 
-	backendInitialized := false
 	exitNodeNeedsStatus := tailscaleExitNodeNeedsStatus(t.option)
 	for {
 		n, err := watcher.Next()
@@ -231,20 +230,29 @@ func (t *Tailscale) watchBackendState() {
 		if n.State == nil {
 			continue
 		}
+		state := *n.State
 
-		if *n.State != ipn.NoState && !backendInitialized {
-			t.setBackendInitialized(nil)
-			backendInitialized = true
-			if !exitNodeNeedsStatus {
+		if !exitNodeNeedsStatus {
+			if state != ipn.NoState {
+				t.setBackendInitialized(nil)
 				return
 			}
+			continue
 		}
-		if exitNodeNeedsStatus && *n.State == ipn.Running {
+
+		if state == ipn.Running {
 			if err := t.applyExitNodePrefs(t.ctx); err != nil {
 				log.Warnln("[Tailscale](%s) set exit node failed: %v", t.Name(), err)
 			}
+			t.setBackendInitialized(nil)
 			return
 		}
+		// Not Running yet: keep waiting so dials do not start before the exit
+		// node preferences are applied. Transient states such as Starting,
+		// NeedsLogin, NeedsMachineAuth or InUseOtherUser can later transition
+		// to Running; caching an error for them would permanently fail
+		// ensureStarted because backendInitOnce only runs once. Callers bound
+		// the wait with their own context.
 	}
 }
 
@@ -384,6 +392,11 @@ func (t *Tailscale) ListenPacketContext(ctx context.Context, metadata *C.Metadat
 	if err = t.ensureStarted(ctx); err != nil {
 		return nil, err
 	}
+	// Wait for Running before ResolveUDP and TailscaleIPs: until the netmap is
+	// available the local Tailscale addresses are not set yet.
+	if _, err = t.server.Netstack(ctx); err != nil {
+		return nil, err
+	}
 	if err = t.ResolveUDP(ctx, metadata); err != nil {
 		return nil, err
 	}
@@ -428,6 +441,9 @@ func (t tailscaleDNSTransport) ExchangeContext(ctx context.Context, msg *D.Msg) 
 		return nil, errors.New("should have one question at least")
 	}
 	if err := t.tailscale.ensureStarted(ctx); err != nil {
+		return nil, err
+	}
+	if _, err := t.tailscale.server.Netstack(ctx); err != nil {
 		return nil, err
 	}
 	q := msg.Question[0]

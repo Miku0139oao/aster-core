@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"strings"
 	"testing"
 
 	N "github.com/Miku0139oao/aster-core/common/net"
@@ -166,4 +167,41 @@ func TestExtraDelayHistoriesRemainBounded(t *testing.T) {
 	assert.True(t, kept)
 	_, evicted := histories["://url-42"]
 	assert.False(t, evicted)
+}
+
+func TestPinnedTestUrlsSurviveLRUEviction(t *testing.T) {
+	proxy := NewProxy(&jsonTestAdapter{name: "pinned"})
+
+	pinnedURLs := make([]string, 0, maxExtraHistories+2)
+	for i := 0; i < maxExtraHistories+2; i++ {
+		u := fmt.Sprintf("://pinned-url-%d", i)
+		RegisterTestURL(u)
+		pinnedURLs = append(pinnedURLs, u)
+		_, _ = proxy.URLTest(context.Background(), u, nil)
+	}
+	// Give the first pinned URL its own alive state while the base alive flag
+	// is overwritten by every later failing probe.
+	proxy.extra.loadOrStore(pinnedURLs[0]).alive.Store(true)
+
+	for i := 0; i < maxExtraHistories*2; i++ {
+		_, _ = proxy.URLTest(context.Background(), fmt.Sprintf("://adhoc-url-%d", i), nil)
+	}
+
+	histories := proxy.ExtraDelayHistories()
+	for _, u := range pinnedURLs {
+		assert.Contains(t, histories, u, "pinned test URL must not be evicted")
+	}
+	adhocCount := 0
+	for u := range histories {
+		if strings.HasPrefix(u, "://adhoc-url-") {
+			adhocCount++
+		}
+	}
+	assert.Equal(t, maxExtraHistories, adhocCount, "ad-hoc probes must stay bounded by the LRU")
+
+	// A pinned URL must report its own state, not the unrelated base alive
+	// flag left behind by the last ad-hoc probe.
+	assert.False(t, proxy.alive.Load())
+	assert.True(t, proxy.AliveForTestUrl(pinnedURLs[0]))
+	assert.False(t, proxy.AliveForTestUrl(pinnedURLs[1]))
 }

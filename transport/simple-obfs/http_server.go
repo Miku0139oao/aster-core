@@ -47,9 +47,18 @@ func (hos *HTTPObfsServer) Read(b []byte) (int, error) {
 			return 0, io.EOF
 		}
 
-		buf, err := io.ReadAll(req.Body)
+		// Do not Close req.Body on the error paths below: net/http's
+		// request-body Close drains the remaining body, which is unbounded
+		// here. Returning an error makes the caller close the connection.
+		if req.ContentLength > maxHTTPObfsHeader {
+			return 0, errHTTPObfsBodyTooLarge
+		}
+		buf, err := io.ReadAll(io.LimitReader(req.Body, maxHTTPObfsHeader+1))
 		if err != nil {
 			return 0, err
+		}
+		if len(buf) > maxHTTPObfsHeader {
+			return 0, errHTTPObfsBodyTooLarge
 		}
 		n := copy(b, buf)
 		if n < len(buf) {

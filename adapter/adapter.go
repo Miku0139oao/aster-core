@@ -49,10 +49,35 @@ type extraDelayEntry struct {
 	state *internalProxyState
 }
 
+// pinnedTestUrls holds configured health-check URLs (group test URLs and
+// provider health-check URLs). Their per-URL delay state is retained outside
+// the evictable LRU so periodic checks of many distinct URLs sharing one
+// proxy cannot evict each other's state.
+var pinnedTestUrls sync.Map
+
+// RegisterTestURL records url as a configured health-check URL. Per-URL delay
+// state for registered URLs is pinned and never evicted from the bounded
+// extraDelayStore LRU.
+func RegisterTestURL(url string) {
+	url = strings.TrimSpace(url)
+	if url == "" {
+		return
+	}
+	pinnedTestUrls.Store(url, struct{}{})
+}
+
+func isPinnedTestURL(url string) bool {
+	_, ok := pinnedTestUrls.Load(url)
+	return ok
+}
+
 // extraDelayStore is a tiny mutex-guarded LRU of per-URL delay states.
+// Configured test URLs registered through RegisterTestURL are kept in a
+// separate pinned map that is never evicted.
 type extraDelayStore struct {
 	mu      sync.Mutex
 	entries []extraDelayEntry // least recently used first
+	pinned  map[string]*internalProxyState
 }
 
 func newInternalProxyState() *internalProxyState {
@@ -65,9 +90,20 @@ func newInternalProxyState() *internalProxyState {
 func (s *extraDelayStore) load(url string) (*internalProxyState, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if state, ok := s.pinned[url]; ok {
+		return state, true
+	}
 	for i := range s.entries {
 		if s.entries[i].url != url {
 			continue
+		}
+		state := s.entries[i].state
+		if isPinnedTestURL(url) {
+			// The URL was registered after its first test; move it out of the
+			// evictable LRU so it cannot be dropped later.
+			s.removeLocked(i)
+			s.pinLocked(url, state)
+			return state, true
 		}
 		entry := s.entries[i]
 		copy(s.entries[i:], s.entries[i+1:])
@@ -86,8 +122,20 @@ func (s *extraDelayStore) loadOrStore(url string) *internalProxyState {
 	defer s.mu.Unlock()
 	for i := range s.entries {
 		if s.entries[i].url == url {
-			return s.entries[i].state
+			state := s.entries[i].state
+			if isPinnedTestURL(url) {
+				s.removeLocked(i)
+				s.pinLocked(url, state)
+			}
+			return state
 		}
+	}
+	if state, ok := s.pinned[url]; ok {
+		return state
+	}
+	if isPinnedTestURL(url) {
+		s.pinLocked(url, state)
+		return state
 	}
 	if len(s.entries) >= maxExtraHistories {
 		copy(s.entries, s.entries[1:])
@@ -97,13 +145,30 @@ func (s *extraDelayStore) loadOrStore(url string) *internalProxyState {
 	return state
 }
 
+func (s *extraDelayStore) removeLocked(i int) {
+	copy(s.entries[i:], s.entries[i+1:])
+	s.entries[len(s.entries)-1] = extraDelayEntry{}
+	s.entries = s.entries[:len(s.entries)-1]
+}
+
+func (s *extraDelayStore) pinLocked(url string, state *internalProxyState) {
+	if s.pinned == nil {
+		s.pinned = make(map[string]*internalProxyState)
+	}
+	s.pinned[url] = state
+}
+
 func (s *extraDelayStore) snapshot() map[string]C.ProxyState {
 	s.mu.Lock()
-	if len(s.entries) == 0 {
+	n := len(s.entries) + len(s.pinned)
+	if n == 0 {
 		s.mu.Unlock()
 		return emptyExtraDelayStates
 	}
 	entries := append([]extraDelayEntry(nil), s.entries...)
+	for url, state := range s.pinned {
+		entries = append(entries, extraDelayEntry{url: url, state: state})
+	}
 	s.mu.Unlock()
 	histories := make(map[string]C.ProxyState, len(entries))
 	for _, entry := range entries {

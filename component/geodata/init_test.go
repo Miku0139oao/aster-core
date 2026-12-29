@@ -94,6 +94,7 @@ func setupOptInitTest(t *testing.T) {
 	oldLoader := LoaderName()
 	oldGeoIPUrl, oldGeoSiteUrl, oldMmdbUrl, oldASNUrl := GeoIpUrl(), GeoSiteUrl(), MmdbUrl(), ASNUrl()
 	oldGeoipName, oldGeositeName, oldASNName := C.GeoipName, C.GeositeName, C.ASNName
+	oldGeoIPAsset, oldGeoSiteAsset := geoIPAssetName.Load(), geoSiteAssetName.Load()
 
 	RegisterGeoDataLoaderImplementationCreator(optInitLoaderName, func() LoaderImplementation {
 		return optVerifyLoader{}
@@ -116,6 +117,8 @@ func setupOptInitTest(t *testing.T) {
 		SetMmdbUrl(oldMmdbUrl)
 		SetASNUrl(oldASNUrl)
 		C.GeoipName, C.GeositeName, C.ASNName = oldGeoipName, oldGeositeName, oldASNName
+		geoIPAssetName.Store(oldGeoIPAsset)
+		geoSiteAssetName.Store(oldGeoSiteAsset)
 	})
 }
 
@@ -213,6 +216,70 @@ func setupOptInitTarget(t *testing.T, target optInitTarget) {
 	SetGeodataMode(target.geodataMode)
 }
 
+func TestInitUnknownLoaderKeepsExistingDatabase(t *testing.T) {
+	for _, target := range optInitTargets() {
+		if target.name != "geosite" && target.name != "geoip-dat" {
+			continue // only the loader-backed geodata targets validate the loader name
+		}
+		t.Run(target.name, func(t *testing.T) {
+			setupOptInitTarget(t, target)
+			path := target.path()
+			valid := target.validBody()
+			if err := os.WriteFile(path, valid, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			srv := newOptInitServer(t, optInitResponse{status: http.StatusOK, body: valid})
+			target.setURL(srv.URL + "/db")
+			SetLoader("no-such-geodata-loader")
+
+			if err := target.init(); err == nil {
+				t.Fatal("Init succeeded with an unknown geodata loader")
+			}
+			got, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatalf("unknown loader removed existing file: %v", err)
+			}
+			if !bytes.Equal(got, valid) {
+				t.Fatalf("unknown loader changed existing file: %q", got)
+			}
+			if srv.requestCount() != 0 {
+				t.Fatalf("unknown loader triggered %d downloads, want 0", srv.requestCount())
+			}
+		})
+	}
+}
+
+func TestInitUsesResolvedAssetNameAfterDownload(t *testing.T) {
+	t.Run("geosite", func(t *testing.T) {
+		target := optInitTargets()[0]
+		setupOptInitTarget(t, target)
+		// Simulate a stale name left by another database selection.
+		C.GeositeName = "stale-geosite.dat"
+		srv := newOptInitServer(t, optInitResponse{status: http.StatusOK, body: target.validBody()})
+		target.setURL(srv.URL + "/db")
+		if err := target.init(); err != nil {
+			t.Fatalf("InitGeoSite: %v", err)
+		}
+		if _, err := LoadGeoSiteMatcher("CN"); err != nil {
+			t.Fatalf("LoadGeoSiteMatcher after download: %v", err)
+		}
+	})
+	t.Run("geoip-dat", func(t *testing.T) {
+		target := optInitTargets()[1]
+		setupOptInitTarget(t, target)
+		// Path.MMDB leaves C.GeoipName pointing at the MMDB basename.
+		C.GeoipName = "geoip.metadb"
+		srv := newOptInitServer(t, optInitResponse{status: http.StatusOK, body: target.validBody()})
+		target.setURL(srv.URL + "/db")
+		if err := target.init(); err != nil {
+			t.Fatalf("InitGeoIP: %v", err)
+		}
+		if _, err := LoadGeoIPMatcher("CN"); err != nil {
+			t.Fatalf("LoadGeoIPMatcher after download: %v", err)
+		}
+	})
+}
+
 func TestInitRejectsNon2xxAndInvalidDownloads(t *testing.T) {
 	errBody := []byte("<html><body>error page</body></html>")
 	cases := []struct {
@@ -277,9 +344,10 @@ func TestInitVerifiesRetriedDownload(t *testing.T) {
 			if path == "" {
 				t.Fatal("empty geodata path")
 			}
-			// Pre-create a corrupt file so Init removes it and retries the
-			// download. The first download returns an error page; the second
-			// returns a valid fixture that must be verified before success.
+			// Pre-create a corrupt file so Init retries the download. The first
+			// download returns an error page; the second returns a valid fixture
+			// that must be verified before success. A failed download must keep
+			// the existing file in place.
 			if err := os.WriteFile(path, []byte("corrupt old file"), 0o644); err != nil {
 				t.Fatal(err)
 			}
@@ -292,8 +360,12 @@ func TestInitVerifiesRetriedDownload(t *testing.T) {
 			if err := target.init(); err == nil {
 				t.Fatal("Init accepted an invalid retried download")
 			}
-			if _, err := os.Stat(path); !os.IsNotExist(err) {
-				t.Fatalf("invalid retried download left a file at %s", path)
+			got, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatalf("failed download removed existing file at %s: %v", path, err)
+			}
+			if string(got) != "corrupt old file" {
+				t.Fatalf("existing file changed after failed download: %q", got)
 			}
 			if target.flagSet() {
 				t.Fatal("init flag was set after invalid retried download")
@@ -302,7 +374,7 @@ func TestInitVerifiesRetriedDownload(t *testing.T) {
 			if err := target.init(); err != nil {
 				t.Fatalf("Init retry with valid fixture: %v", err)
 			}
-			got, err := os.ReadFile(path)
+			got, err = os.ReadFile(path)
 			if err != nil {
 				t.Fatalf("read installed file: %v", err)
 			}

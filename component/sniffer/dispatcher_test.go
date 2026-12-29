@@ -251,6 +251,32 @@ func TestDispatcherFeedLoop(t *testing.T) {
 	}
 }
 
+func TestDispatcherSniffRoundBudget(t *testing.T) {
+	// A peer that dribbles one byte at a time makes a sniffer ask for one more
+	// byte on every round, re-parsing the whole growing prefix each time. The
+	// retry loop must stop at the round budget rather than keep scanning.
+	chunks := make([][]byte, maxSniffRounds+10)
+	for i := range chunks {
+		chunks[i] = []byte("x")
+	}
+	waiting := &stubSniffer{reply: func(data []byte) (string, error) {
+		return "", needAtLeast(len(data) + 1)
+	}}
+	sd := &Dispatcher{enable: true, sniffers: []configuredSniffer{{Sniffer: waiting}}}
+	raw := &chunkedConn{t: t, chunks: chunks}
+	t.Cleanup(raw.stopTimer)
+
+	host, _, err := sd.sniffDomain(N.NewBufferedConn(raw), &C.Metadata{NetWork: C.TCP, DstPort: 80})
+
+	assert.ErrorIs(t, err, ErrorSniffFailed)
+	assert.Empty(t, host)
+	assert.Len(t, waiting.seen, maxSniffRounds)
+	assert.Equal(t, 1, waiting.seen[0])
+	assert.Equal(t, maxSniffRounds, waiting.seen[maxSniffRounds-1])
+	assert.Len(t, raw.chunks, 10)
+	assert.True(t, raw.deadline.IsZero(), "read deadline was not cleared")
+}
+
 func TestDispatcherMultipleSniffers(t *testing.T) {
 	segment := []byte("0123456789")
 

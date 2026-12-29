@@ -5,7 +5,6 @@ import (
 	"archive/zip"
 	"bytes"
 	"compress/gzip"
-	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -13,7 +12,6 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"syscall"
 
 	C "github.com/Miku0139oao/aster-core/constant"
 	"github.com/Miku0139oao/aster-core/log"
@@ -46,52 +44,100 @@ func (t compressionType) String() string {
 	}
 }
 
+// DefaultUiUpdater is the process-wide UI updater. Configuration reloads must
+// call Reconfigure instead of replacing this pointer so HTTP handlers reading
+// it stay race-free.
 var DefaultUiUpdater = &UIUpdater{}
 
-func NewUiUpdater(externalUI, externalUIURL, externalUIName string) *UIUpdater {
-	updater := &UIUpdater{}
+// downloadUIMutex serializes UI downloads process-wide: every download uses the
+// same temporary directory (C.Path.Resolve("downloadUI.tmp")) and may replace
+// the same UI directory even when different UIUpdater instances are configured.
+var downloadUIMutex sync.Mutex
+
+type uiUpdaterConfig struct {
+	externalUIURL  string
+	externalUIPath string
+	autoDownloadUI bool
+}
+
+func resolveUIUpdaterConfig(externalUI, externalUIURL, externalUIName string) uiUpdaterConfig {
+	cfg := uiUpdaterConfig{}
 	// checkout externalUI exist
 	if externalUI != "" {
-		updater.autoDownloadUI = true
-		updater.externalUIPath = C.Path.Resolve(externalUI)
+		cfg.autoDownloadUI = true
+		cfg.externalUIPath = C.Path.Resolve(externalUI)
 	} else {
 		// default externalUI path
-		updater.externalUIPath = path.Join(C.Path.HomeDir(), "ui")
+		cfg.externalUIPath = path.Join(C.Path.HomeDir(), "ui")
 	}
 
 	// checkout UIpath/name exist
 	if externalUIName != "" {
-		updater.autoDownloadUI = true
-		updater.externalUIPath = path.Join(updater.externalUIPath, externalUIName)
+		cfg.autoDownloadUI = true
+		cfg.externalUIPath = path.Join(cfg.externalUIPath, externalUIName)
 	}
 
 	if externalUIURL != "" {
-		updater.externalUIURL = externalUIURL
+		cfg.externalUIURL = externalUIURL
 	}
-	return updater
+	return cfg
+}
+
+func NewUiUpdater(externalUI, externalUIURL, externalUIName string) *UIUpdater {
+	cfg := resolveUIUpdaterConfig(externalUI, externalUIURL, externalUIName)
+	return &UIUpdater{
+		externalUIURL:  cfg.externalUIURL,
+		externalUIPath: cfg.externalUIPath,
+		autoDownloadUI: cfg.autoDownloadUI,
+	}
+}
+
+// Reconfigure replaces the download settings in place under the instance lock.
+// Configuration reloads use it instead of replacing DefaultUiUpdater so HTTP
+// handlers calling DownloadUI cannot race with the pointer swap, and the shared
+// download serialization keeps covering the same instance.
+func (u *UIUpdater) Reconfigure(externalUI, externalUIURL, externalUIName string) {
+	cfg := resolveUIUpdaterConfig(externalUI, externalUIURL, externalUIName)
+	u.mutex.Lock()
+	u.externalUIURL = cfg.externalUIURL
+	u.externalUIPath = cfg.externalUIPath
+	u.autoDownloadUI = cfg.autoDownloadUI
+	u.mutex.Unlock()
+}
+
+// snapshot returns the current download settings. The instance lock is not held
+// during the download itself so a configuration reload can reconfigure the
+// updater while a download is in flight; downloadUIMutex still serializes the
+// downloads themselves.
+func (u *UIUpdater) snapshot() (externalUIURL, externalUIPath string, autoDownloadUI bool) {
+	u.mutex.Lock()
+	defer u.mutex.Unlock()
+	return u.externalUIURL, u.externalUIPath, u.autoDownloadUI
 }
 
 func (u *UIUpdater) AutoDownloadUI() {
-	u.mutex.Lock()
-	defer u.mutex.Unlock()
-	if u.autoDownloadUI {
-		dirEntries, _ := os.ReadDir(u.externalUIPath)
-		if len(dirEntries) > 0 {
-			log.Infoln("UI already exists, skip downloading")
-		} else {
-			log.Infoln("External UI downloading ...")
-			err := u.downloadUI()
-			if err != nil {
-				log.Errorln("Error downloading UI: %s", err)
-			}
-		}
+	downloadUIMutex.Lock()
+	defer downloadUIMutex.Unlock()
+	externalUIURL, externalUIPath, autoDownloadUI := u.snapshot()
+	if !autoDownloadUI {
+		return
+	}
+	dirEntries, _ := os.ReadDir(externalUIPath)
+	if len(dirEntries) > 0 {
+		log.Infoln("UI already exists, skip downloading")
+		return
+	}
+	log.Infoln("External UI downloading ...")
+	if err := downloadUISnapshot(externalUIURL, externalUIPath); err != nil {
+		log.Errorln("Error downloading UI: %s", err)
 	}
 }
 
 func (u *UIUpdater) DownloadUI() error {
-	u.mutex.Lock()
-	defer u.mutex.Unlock()
-	return u.downloadUI()
+	downloadUIMutex.Lock()
+	defer downloadUIMutex.Unlock()
+	externalUIURL, externalUIPath, _ := u.snapshot()
+	return downloadUISnapshot(externalUIURL, externalUIPath)
 }
 
 func detectFileType(data []byte) compressionType {
@@ -112,8 +158,8 @@ func detectFileType(data []byte) compressionType {
 	return typeUnknown
 }
 
-func (u *UIUpdater) downloadUI() error {
-	data, err := downloadForBytes(u.externalUIURL)
+func downloadUISnapshot(externalUIURL, externalUIPath string) error {
+	data, err := downloadForBytes(externalUIURL)
 	if err != nil {
 		return fmt.Errorf("can't download file: %w", err)
 	}
@@ -128,33 +174,60 @@ func (u *UIUpdater) downloadUI() error {
 		return fmt.Errorf("can't extract compressed file: %w", err)
 	}
 
-	log.Debugln("cleanupFolder: %s", u.externalUIPath)
-	err = cleanup(u.externalUIPath) // cleanup files in dir don't remove dir itself
-	if err != nil {
-		if !os.IsNotExist(err) {
-			return fmt.Errorf("cleanup exist file error: %w", err)
-		}
-	}
-
-	err = u.prepareUIPath()
-	if err != nil {
-		return fmt.Errorf("prepare UI path failed: %w", err)
-	}
-
-	log.Debugln("moveFolder from %s to %s", tmpDir, u.externalUIPath)
-	err = moveDir(tmpDir, u.externalUIPath) // move files from tmp to target
-	if err != nil {
-		return fmt.Errorf("move UI folder failed: %w", err)
+	if err = replaceUIAt(tmpDir, externalUIPath); err != nil {
+		return err
 	}
 	return nil
 }
 
-func (u *UIUpdater) prepareUIPath() error {
-	if _, err := os.Stat(u.externalUIPath); os.IsNotExist(err) {
-		log.Infoln("dir %s does not exist, creating", u.externalUIPath)
-		if err := os.MkdirAll(u.externalUIPath, os.ModePerm); err != nil {
-			log.Warnln("create dir %s error: %s", u.externalUIPath, err)
+// replaceUI stages the extracted UI next to the target directory and swaps it
+// into place, so the existing UI stays intact if staging the new files fails.
+func (u *UIUpdater) replaceUI(srcDir string) error {
+	_, target, _ := u.snapshot()
+	return replaceUIAt(srcDir, target)
+}
+
+func replaceUIAt(srcDir, target string) error {
+	parent := filepath.Dir(target)
+	if err := os.MkdirAll(parent, os.ModePerm); err != nil {
+		return fmt.Errorf("prepare UI path failed: %w", err)
+	}
+
+	stagingDir, err := os.MkdirTemp(parent, ".aster-ui-*")
+	if err != nil {
+		return fmt.Errorf("prepare UI path failed: %w", err)
+	}
+	defer os.RemoveAll(stagingDir)
+
+	log.Debugln("moveFolder from %s to %s", srcDir, stagingDir)
+	if err = moveDir(srcDir, stagingDir); err != nil {
+		return fmt.Errorf("move UI folder failed: %w", err)
+	}
+	dirEntries, err := os.ReadDir(stagingDir)
+	if err != nil {
+		return fmt.Errorf("move UI folder failed: %w", err)
+	}
+	if len(dirEntries) == 0 {
+		return fmt.Errorf("move UI folder failed: no UI files found in archive")
+	}
+
+	log.Debugln("cleanupFolder: %s", target)
+	backupDir := stagingDir + ".old"
+	hasOld := false
+	if _, err = os.Stat(target); err == nil {
+		hasOld = true
+		if err = os.Rename(target, backupDir); err != nil {
+			return fmt.Errorf("cleanup exist file error: %w", err)
 		}
+	}
+	if err = os.Rename(stagingDir, target); err != nil {
+		if hasOld {
+			_ = os.Rename(backupDir, target)
+		}
+		return fmt.Errorf("move UI folder failed: %w", err)
+	}
+	if hasOld {
+		_ = os.RemoveAll(backupDir)
 	}
 	return nil
 }
@@ -279,21 +352,6 @@ func cleanTarPath(path string) string {
 	return path
 }
 
-func cleanup(root string) error {
-	dirEntryList, err := os.ReadDir(root)
-	if err != nil {
-		return err
-	}
-
-	for _, dirEntry := range dirEntryList {
-		err = os.RemoveAll(filepath.Join(root, dirEntry.Name()))
-		if err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 func moveDir(src string, dst string) error {
 	dirEntryList, err := os.ReadDir(src)
 	if err != nil {
@@ -314,10 +372,12 @@ func moveDir(src string, dst string) error {
 		dstPath := filepath.Join(dst, dirEntry.Name())
 		err = os.Rename(srcPath, dstPath)
 		if err != nil {
-			// Fallback for invalid cross-device link (errno:18).
-			if errors.Is(err, syscall.Errno(18)) {
+			// Fallback for a cross-device rename.
+			if isCrossDevice(err) {
 				err = copyAll(srcPath, dstPath)
-				_ = os.RemoveAll(srcPath)
+				if err == nil {
+					_ = os.RemoveAll(srcPath)
+				}
 			}
 		}
 		if err != nil {

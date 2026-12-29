@@ -418,14 +418,31 @@ func (b *bbrSender) OnPacketSent(
 ) {
 	b.pacer.SentPacket(sentTime, bytes)
 
+	// quic-go passes the bytes in flight after adding this packet when it is
+	// ack-eliciting, while the quiescence checks below and the bandwidth sampler
+	// expect the pre-send value (as in quiche).
+	priorInFlight := bytesInFlight
+	if isRetransmittable {
+		priorInFlight -= bytes
+		if priorInFlight < 0 {
+			priorInFlight = 0
+		}
+	}
+
+	// quic-go restarts packet numbers for each encryption level, so a packet
+	// number that does not increase means a new packet number space started.
+	// The round trip boundary of the previous space no longer applies.
+	if b.lastSentPacket != invalidPacketNumber && packetNumber <= b.lastSentPacket {
+		b.currentRoundTripEnd = invalidPacketNumber
+	}
 	b.lastSentPacket = packetNumber
 	b.bytesInFlight = bytesInFlight
 
-	if bytesInFlight == 0 {
+	if priorInFlight == 0 {
 		b.exitingQuiescence = true
 	}
 
-	b.sampler.OnPacketSent(sentTime, packetNumber, bytes, bytesInFlight, isRetransmittable)
+	b.sampler.OnPacketSent(sentTime, packetNumber, bytes, priorInFlight, isRetransmittable)
 }
 
 // CanSend implements the SendAlgorithm interface.
@@ -655,7 +672,11 @@ func (b *bbrSender) getMinRtt() time.Duration {
 // Computes the target congestion window using the specified gain.
 func (b *bbrSender) getTargetCongestionWindow(gain float64) congestion.ByteCount {
 	bdp := bdpFromRttAndBandwidth(b.getMinRtt(), b.bandwidthEstimate())
-	congestionWindow := congestion.ByteCount(gain * float64(bdp))
+	scaled := gain * float64(bdp)
+	if scaled > float64(maxBdpByteCount) {
+		scaled = float64(maxBdpByteCount)
+	}
+	congestionWindow := congestion.ByteCount(scaled)
 
 	// BDP estimate will be zero if no bandwidth samples are available yet.
 	if congestionWindow == 0 {
@@ -999,8 +1020,18 @@ func (b *bbrSender) shouldExitStartupDueToLoss(lastPacketSendState *sendTimeStat
 	return false
 }
 
+// maxBdpByteCount bounds the bandwidth-delay product so that scaling it by a
+// pacing or congestion window gain stays within the int64 range of ByteCount.
+// It is a power of two so the float64 round trip in getTargetCongestionWindow
+// is exact.
+const maxBdpByteCount = congestion.ByteCount(1 << 61)
+
 func bdpFromRttAndBandwidth(rtt time.Duration, bandwidth Bandwidth) congestion.ByteCount {
-	return congestion.ByteCount(rtt) * congestion.ByteCount(bandwidth) / congestion.ByteCount(BytesPerSecond) / congestion.ByteCount(time.Second)
+	bdp := bytesFromBandwidthAndTimeDelta(bandwidth, rtt)
+	if bdp > maxBdpByteCount {
+		bdp = maxBdpByteCount
+	}
+	return bdp
 }
 
 func GetInitialPacketSize(quicConn *quic.Conn) congestion.ByteCount {

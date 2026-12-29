@@ -74,8 +74,14 @@ func (o *overrideSchema) Apply(mapping map[string]any) error {
 		mapping["ip-version"] = *o.IPVersion
 	}
 
-	for _, expr := range o.ProxyName {
-		name := mapping["name"].(string)
+	for idx, expr := range o.ProxyName {
+		name, ok := mapping["name"].(string)
+		if !ok {
+			return fmt.Errorf("proxy-name[%d]: proxy name must be a string", idx)
+		}
+		if expr.Pattern == nil {
+			return fmt.Errorf("proxy-name[%d] pattern is required", idx)
+		}
 		newName, err := expr.Pattern.Replace(name, expr.Target, 0, -1)
 		if err != nil {
 			return fmt.Errorf("proxy name replace error: %w", err)

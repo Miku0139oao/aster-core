@@ -2,6 +2,7 @@ package udp
 
 import (
 	"errors"
+	"fmt"
 	"net"
 	"strconv"
 	"strings"
@@ -60,6 +61,10 @@ type udpPacket struct {
 }
 
 func NewObfsUDPHopClientPacketConn(server string, serverPorts string, hopInterval time.Duration, obfs obfs.Obfuscator, dialer utils.PacketDialer) (net.PacketConn, error) {
+	if hopInterval <= 0 {
+		// time.NewTicker panics on non-positive intervals in hopRoutine
+		return nil, fmt.Errorf("invalid hop interval: %v", hopInterval)
+	}
 	ports, err := parsePorts(serverPorts)
 	if err != nil {
 		return nil, err

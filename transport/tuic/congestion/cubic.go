@@ -176,7 +176,7 @@ func (c *Cubic) CongestionWindowAfterAck(
 		offset = -offset
 	}
 
-	deltaCongestionWindow := congestion.ByteCount(cubeCongestionWindowScale*offset*offset*offset) * maxDatagramSize >> cubeScale
+	deltaCongestionWindow := cubicDeltaCongestionWindow(offset)
 	var targetCongestionWindow congestion.ByteCount
 	if elapsedTime > int64(c.timeToOriginPoint) {
 		targetCongestionWindow = c.originPointCongestionWindow + deltaCongestionWindow
@@ -202,7 +202,24 @@ func (c *Cubic) CongestionWindowAfterAck(
 	if targetCongestionWindow < c.estimatedTCPcongestionWindow {
 		targetCongestionWindow = c.estimatedTCPcongestionWindow
 	}
+	// Never return a window smaller than the minimum congestion window.
+	if minWindow := congestion.ByteCount(minCongestionWindowPackets * maxDatagramSize); targetCongestionWindow < minWindow {
+		targetCongestionWindow = minWindow
+	}
 	return targetCongestionWindow
+}
+
+// cubicDeltaCongestionWindow computes the CUBIC window increase for the given
+// offset (in 2^10 fractions of a second). The naive int64 product
+// cubeCongestionWindowScale*offset^3*maxDatagramSize overflows once offset
+// exceeds ~26,000 (~25 s), so the value is computed in float64 and saturated.
+func cubicDeltaCongestionWindow(offset int64) congestion.ByteCount {
+	f := float64(offset)
+	delta := float64(cubeCongestionWindowScale) * f * f * f * float64(maxDatagramSize) / float64(uint64(1)<<cubeScale)
+	if delta >= float64(MaxByteCount) {
+		return MaxByteCount
+	}
+	return congestion.ByteCount(delta)
 }
 
 // SetNumConnections sets the number of emulated connections

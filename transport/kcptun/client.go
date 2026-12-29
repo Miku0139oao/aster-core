@@ -29,9 +29,9 @@ type Client struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	numconn uint16
+	numconn int
 	muxes   []timedSession
-	rr      uint16
+	rr      int
 	connMu  sync.Mutex
 
 	chScavenger chan timedSession
@@ -57,7 +57,7 @@ func (c *Client) init() {
 		if c.config.AutoExpire > 0 {
 			go scavenger(c.ctx, c.chScavenger, &c.config)
 		}
-		c.numconn = uint16(c.config.Conn)
+		c.numconn = c.config.Conn
 		c.muxes = make([]timedSession, c.config.Conn)
 	})
 }

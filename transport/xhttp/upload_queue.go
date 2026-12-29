@@ -1,12 +1,19 @@
 package xhttp
 
 import (
+	"context"
 	"errors"
 	"io"
 	"sync"
 )
 
-var ErrQueueTooLarge = errors.New("packet queue is too large")
+var (
+	ErrQueueTooLarge = errors.New("packet queue is too large")
+	// errQueueBudget signals that the process-wide queued byte budget is
+	// exhausted. Callers may reclaim idle sessions or wait for bytes to drain
+	// and then retry the same packet.
+	errQueueBudget = errors.New("packet queue byte budget exhausted")
+)
 
 type Packet struct {
 	Seq     uint64
@@ -17,6 +24,7 @@ type Packet struct {
 type UploadQueue struct {
 	mu           sync.Mutex
 	condPushed   sync.Cond
+	condPopped   sync.Cond
 	packets      map[uint64][]byte
 	nextSeq      uint64
 	buf          []byte
@@ -41,6 +49,7 @@ func NewUploadQueue(maxPackets int, maxBytes ...int) *UploadQueue {
 		maxBytes:   byteLimit,
 	}
 	q.condPushed = sync.Cond{L: &q.mu}
+	q.condPopped = sync.Cond{L: &q.mu}
 	return q
 }
 
@@ -67,54 +76,120 @@ func (q *UploadQueue) hasSeq(sequence uint64) bool {
 	return exists
 }
 
+// QueuedBytes reports the number of payload bytes currently buffered.
+func (q *UploadQueue) QueuedBytes() int {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.queuedBytes
+}
+
+// CanPush reports whether Push would accept the packet without waiting for the
+// reader to drain the queue.
 func (q *UploadQueue) CanPush(sequence uint64) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if q.closed {
 		return io.ErrClosedPipe
 	}
-	if !q.hasSeq(sequence) && q.maxPackets > 0 && q.storedPackets() >= q.maxPackets {
+	if sequence < q.nextSeq {
+		return nil
+	}
+	if !q.hasSeq(sequence) && sequence != q.nextSeq && q.maxPackets > 0 && q.storedPackets() >= q.maxPackets {
 		return ErrQueueTooLarge
 	}
 	return nil
 }
 
+// Push enqueues p and applies backpressure while the per-session packet or
+// byte limit is full. Use PushWithContext to bound the wait with a context.
 func (q *UploadQueue) Push(p Packet) error {
+	return q.PushWithContext(context.Background(), p)
+}
+
+// PushWithContext enqueues p, waiting for the reader to drain the queue when
+// the per-session packet or byte limit is full. The wait ends when ctx is done
+// or the queue is closed. A packet larger than the whole byte limit, or a
+// failed byte budget reservation, returns immediately.
+func (q *UploadQueue) PushWithContext(ctx context.Context, p Packet) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
-
-	if q.closed {
-		return io.ErrClosedPipe
-	}
 
 	if q.reader != nil {
 		return errors.New("uploadQueue.reader already exists")
 	}
 
 	if p.Reader != nil {
+		if q.closed {
+			return io.ErrClosedPipe
+		}
 		q.reader = p.Reader
 		q.condPushed.Broadcast()
 		return nil
 	}
 
+	stop := func() bool { return false }
+	if ctx.Done() != nil {
+		stop = context.AfterFunc(ctx, func() {
+			// Take q.mu before broadcasting: the producer holds q.mu from its
+			// ctx.Err() check until condPopped.Wait has registered, so locking
+			// here prevents the broadcast from being lost between the check and
+			// the wait (sync.Cond does not remember broadcasts).
+			q.mu.Lock()
+			q.condPopped.Broadcast()
+			q.mu.Unlock()
+		})
+	}
+	defer stop()
+
 	var previous []byte
-	exists := false
-	if p.Seq == q.nextSeq {
-		previous = q.ready
-		exists = q.hasReady
-	} else {
-		previous, exists = q.packets[p.Seq]
+	for {
+		if q.closed {
+			return io.ErrClosedPipe
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if p.Seq < q.nextSeq {
+			// Duplicate for an already consumed sequence. Acknowledge it without
+			// storing anything so retries cannot pin stale entries in the map.
+			return nil
+		}
+
+		exists := false
+		previous = nil
+		if p.Seq == q.nextSeq {
+			previous = q.ready
+			exists = q.hasReady
+		} else {
+			previous, exists = q.packets[p.Seq]
+		}
+		delta := len(p.Payload) - len(previous)
+		if q.maxBytes > 0 && delta > q.maxBytes {
+			// A single packet bigger than the whole queue can never fit.
+			return ErrQueueTooLarge
+		}
+		packetLimitReached := !exists && q.maxPackets > 0 && q.storedPackets() >= q.maxPackets
+		byteLimitReached := q.maxBytes > 0 && q.queuedBytes+delta > q.maxBytes
+		if packetLimitReached || byteLimitReached {
+			if p.Seq == q.nextSeq && !exists {
+				// The in-order packet is required before any out-of-order packet
+				// can be read. Admit it even when the queue is nominally full so
+				// the reader and producers cannot deadlock (at most one extra
+				// packet over the limit).
+				break
+			}
+			q.condPopped.Wait()
+			continue
+		}
+		break
 	}
-	if !exists && q.maxPackets > 0 && q.storedPackets() >= q.maxPackets {
-		return ErrQueueTooLarge
-	}
+
 	delta := len(p.Payload) - len(previous)
-	nextBytes := q.queuedBytes + delta
-	if q.maxBytes > 0 && nextBytes > q.maxBytes {
-		return ErrQueueTooLarge
-	}
 	if delta > 0 && q.reserveBytes != nil && !q.reserveBytes(delta) {
-		return ErrQueueTooLarge
+		return errQueueBudget
 	}
 	if delta < 0 && q.releaseBytes != nil {
 		q.releaseBytes(-delta)
@@ -128,7 +203,10 @@ func (q *UploadQueue) Push(p Packet) error {
 		}
 		q.packets[p.Seq] = p.Payload
 	}
-	q.queuedBytes = nextBytes
+	q.queuedBytes += delta
+	if delta < 0 {
+		q.condPopped.Broadcast()
+	}
 	q.condPushed.Broadcast()
 	return nil
 }
@@ -155,6 +233,7 @@ func (q *UploadQueue) Read(b []byte) (int, error) {
 			if q.releaseBytes != nil {
 				q.releaseBytes(n)
 			}
+			q.condPopped.Broadcast()
 			q.mu.Unlock()
 			return n, nil
 		}
@@ -164,6 +243,7 @@ func (q *UploadQueue) Read(b []byte) (int, error) {
 			q.ready = nil
 			q.hasReady = false
 			q.nextSeq++
+			q.condPopped.Broadcast()
 			continue
 		}
 
@@ -171,6 +251,7 @@ func (q *UploadQueue) Read(b []byte) (int, error) {
 			delete(q.packets, q.nextSeq)
 			q.nextSeq++
 			q.takeBuf(payload)
+			q.condPopped.Broadcast()
 			continue
 		}
 
@@ -184,25 +265,13 @@ func (q *UploadQueue) Read(b []byte) (int, error) {
 			return 0, io.EOF
 		}
 
-		if q.maxPackets > 0 && q.storedPackets() >= q.maxPackets {
-			q.mu.Unlock()
-			// the "reassembly buffer" is too large, and we want to constrain memory usage somehow.
-			// let's tear down the connection and hope the application retries.
-			return 0, ErrQueueTooLarge
-		}
-
 		q.condPushed.Wait()
 	}
 }
 
 func (q *UploadQueue) Close() error {
 	q.mu.Lock()
-	defer q.mu.Unlock()
-
-	var err error
-	if q.reader != nil {
-		err = q.reader.Close()
-	}
+	reader := q.reader
 	q.reader = nil
 	q.packets = nil
 	q.buf = nil
@@ -214,5 +283,13 @@ func (q *UploadQueue) Close() error {
 	q.queuedBytes = 0
 	q.closed = true
 	q.condPushed.Broadcast()
-	return err
+	q.condPopped.Broadcast()
+	q.mu.Unlock()
+
+	if reader != nil {
+		// Close the reader after releasing q.mu so a slow reader Close cannot
+		// stall concurrent queue operations or the caller's session lock.
+		return reader.Close()
+	}
+	return nil
 }

@@ -60,6 +60,12 @@ const (
 
 var DefaultHTTPVersions = []C.HTTPVersion{C.HTTPVersion11, C.HTTPVersion2}
 
+// errDoHResponse marks failures caused by a single DoH exchange (a query that
+// cannot be packed, a non-200 status, or a response body that cannot be used)
+// rather than by the shared HTTP client's transport. Such errors must not
+// reset the client because sibling queries may still be in flight on it.
+var errDoHResponse = errors.New("invalid DoH response")
+
 // dnsOverHTTPS is a struct that implements the Upstream interface for the
 // DNS-over-HTTPS protocol.
 type dnsOverHTTPS struct {
@@ -157,10 +163,12 @@ func (doh *dnsOverHTTPS) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.
 		msg, err = doh.exchangeHTTPS(ctx, client, m)
 	}
 
-	if err != nil && ctx.Err() == nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
-		// If the request failed anyway, make sure we don't keep using the
-		// client that observed the failure. If another query already replaced
-		// it, resetClient reuses that newer client instead of closing it.
+	if err != nil && ctx.Err() == nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, errDoHResponse) {
+		// If the request failed at the transport level, make sure we don't keep
+		// using the client that observed the failure. If another query already
+		// replaced it, resetClient reuses that newer client instead of closing
+		// it. An unusable response (bad status or body) does not say anything
+		// about the shared connection, so it must not disturb sibling queries.
 		_, resErr := doh.resetClient(client, err)
 
 		return nil, fmt.Errorf("%w (resErr:%v)", err, resErr)
@@ -218,7 +226,7 @@ func (doh *dnsOverHTTPS) exchangeHTTPS(ctx context.Context, client *http.Client,
 	packed, origID, err := packDNSQueryID0(req, packBuf)
 	if err != nil {
 		_ = pool.Put(packBuf)
-		return nil, fmt.Errorf("packing message: %w", err)
+		return nil, fmt.Errorf("%w: packing message: %w", errDoHResponse, err)
 	}
 
 	// GET is more memory-efficient with Go's HTTP/2 implementation. HTTP/3
@@ -245,6 +253,19 @@ func (doh *dnsOverHTTPS) exchangeHTTPS(ctx context.Context, client *http.Client,
 	}
 	defer httpResp.Body.Close()
 
+	// Reject a non-200 response before reading the body so that a large error
+	// page cannot turn a response-level failure into a read error.
+	if httpResp.StatusCode != http.StatusOK {
+		return nil,
+			fmt.Errorf(
+				"%w: expected status %d, got %d from %s",
+				errDoHResponse,
+				http.StatusOK,
+				httpResp.StatusCode,
+				doh.url,
+			)
+	}
+
 	bodyBuf := pool.Get(MaxMsgSize)
 	defer pool.Put(bodyBuf)
 	body, err := readDNSBody(httpResp.Body, bodyBuf)
@@ -252,21 +273,12 @@ func (doh *dnsOverHTTPS) exchangeHTTPS(ctx context.Context, client *http.Client,
 		return nil, fmt.Errorf("reading %s: %w", doh.url, err)
 	}
 
-	if httpResp.StatusCode != http.StatusOK {
-		return nil,
-			fmt.Errorf(
-				"expected status %d, got %d from %s",
-				http.StatusOK,
-				httpResp.StatusCode,
-				doh.url,
-			)
-	}
-
 	resp = new(D.Msg)
 	err = resp.Unpack(body)
 	if err != nil {
 		return nil, fmt.Errorf(
-			"unpacking response from %s: body is %s: %w",
+			"%w: unpacking response from %s: body is %s: %w",
+			errDoHResponse,
 			doh.url,
 			body,
 			err,
@@ -276,11 +288,11 @@ func (doh *dnsOverHTTPS) exchangeHTTPS(ctx context.Context, client *http.Client,
 	// Wire ID must be 0 (we zeroed it on the request). Restore the caller's ID
 	// so proxies that correlate by message ID keep working.
 	if resp.Id != 0 {
-		err = D.ErrId
+		return nil, fmt.Errorf("%w: %w", errDoHResponse, D.ErrId)
 	}
 	resp.Id = origID
 
-	return resp, err
+	return resp, nil
 }
 
 // packDNSQueryID0 packs m into buf (or a newly allocated buffer if buf is too
@@ -288,7 +300,7 @@ func (doh *dnsOverHTTPS) exchangeHTTPS(ctx context.Context, client *http.Client,
 // mutated.
 func packDNSQueryID0(m *D.Msg, buf []byte) (packed []byte, origID uint16, err error) {
 	origID = m.Id
-	packed, err = m.PackBuffer(buf)
+	packed, err = packMsg(m, buf)
 	if err != nil {
 		return nil, origID, err
 	}
@@ -348,7 +360,7 @@ func readDNSBody(r io.Reader, buf []byte) ([]byte, error) {
 			if nn == 0 {
 				return nil, io.ErrNoProgress
 			}
-			return nil, fmt.Errorf("DNS response too large")
+			return nil, fmt.Errorf("%w: DNS response too large", errDoHResponse)
 		}
 		nn, err := r.Read(buf[n:])
 		n += nn
@@ -772,6 +784,10 @@ func (doh *dnsOverHTTPS) probeH3(
 	// TODO(ameshkov): figure out why the sessions cache invalidates here.
 	probeTLSCfg := tlsConfig.Clone()
 	probeTLSCfg.ClientSessionCache = nil
+	// tls.Client requires a ServerName when certificate verification is
+	// enabled; without it the TLS probe always fails, which made prefer-h3
+	// treat every upstream as QUIC-only.
+	probeTLSCfg.ServerName = doh.url.Hostname()
 
 	// Do not expose probe connections to the callbacks that are passed to
 	// the bootstrap options to avoid side-effects.
@@ -796,8 +812,13 @@ func (doh *dnsOverHTTPS) probeH3(
 		return addr, quicErr
 	case tlsErr := <-chTLS:
 		if tlsErr != nil {
-			// Return immediately, TLS failed.
+			// TLS failed (e.g. TCP is blocked or the upstream only supports
+			// QUIC). Only pick HTTP/3 if the QUIC probe actually succeeds;
+			// otherwise report failure so the caller can fall back to H1/H2.
 			log.Debugln("probing TLS: %v", tlsErr)
+			if quicErr := <-chQuic; quicErr != nil {
+				return "", quicErr
+			}
 			return addr, nil
 		}
 

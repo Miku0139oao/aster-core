@@ -141,7 +141,7 @@ func (sc *Conn) Read(p []byte) (n int, err error) {
 			sc.reader.discard(consumed)
 		}
 		if rErr != nil {
-			return 0, rErr
+			return outN, rErr
 		}
 		if outN > 0 {
 			return outN, nil

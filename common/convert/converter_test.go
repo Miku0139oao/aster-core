@@ -6,9 +6,11 @@ import (
 	"encoding/base64"
 	"net/url"
 	"testing"
+	"time"
 
 	"github.com/Miku0139oao/aster-core/adapter"
 	. "github.com/Miku0139oao/aster-core/common/convert"
+	"github.com/Miku0139oao/aster-core/log"
 
 	"github.com/stretchr/testify/assert"
 )
@@ -413,7 +415,284 @@ func TestConvertsV2RayTrojanHTTPUpgrade(t *testing.T) {
 	assert.True(t, ok)
 	assert.Equal(t, true, wsOpts["v2ray-http-upgrade"])
 	assert.Equal(t, "/up", wsOpts["path"])
+	assert.Equal(t, "cdn.example.com", wsOpts["headers"].(map[string]any)["Host"])
 
 	_, err = adapter.ParseProxy(proxies[0])
 	assert.NoError(t, err)
+}
+
+func TestConvertsV2RaySSSIP002Base64UserInfo(t *testing.T) {
+	payload := "aes-256-gcm:pa>ssxy"
+	for _, tt := range []struct {
+		name     string
+		link     string
+		cipher   string
+		password string
+	}{
+		{
+			name:     "padded url-safe",
+			link:     "ss://" + base64.URLEncoding.EncodeToString([]byte(payload)) + "@example.com:8388#padurl",
+			cipher:   "aes-256-gcm",
+			password: "pa>ssxy",
+		},
+		{
+			name:     "raw url-safe",
+			link:     "ss://" + base64.RawURLEncoding.EncodeToString([]byte(payload)) + "@example.com:8388#rawurl",
+			cipher:   "aes-256-gcm",
+			password: "pa>ssxy",
+		},
+		{
+			name:     "padded standard",
+			link:     "ss://" + base64.StdEncoding.EncodeToString([]byte(payload)) + "@example.com:8388#stdurl",
+			cipher:   "aes-256-gcm",
+			password: "pa>ssxy",
+		},
+		{
+			name:     "plain userinfo",
+			link:     "ss://aes-256-gcm:p%40ss@example.com:8388#plain",
+			cipher:   "aes-256-gcm",
+			password: "p@ss",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			proxies, err := ConvertsV2Ray([]byte(tt.link))
+			assert.Nil(t, err)
+			if assert.Len(t, proxies, 1) {
+				assert.Equal(t, tt.cipher, proxies[0]["cipher"])
+				assert.Equal(t, tt.password, proxies[0]["password"])
+				assert.Equal(t, "example.com", proxies[0]["server"])
+				assert.Equal(t, "8388", proxies[0]["port"])
+
+				_, err := adapter.ParseProxy(proxies[0])
+				assert.NoError(t, err)
+			}
+		})
+	}
+}
+
+func TestConvertsV2RaySSLegacyPaddedBase64(t *testing.T) {
+	payload := []byte("aes-256-gcm:password@1.2.3.4:443")
+	for _, tt := range []struct {
+		name string
+		enc  *base64.Encoding
+	}{
+		{"padded standard", base64.StdEncoding},
+		{"padded url-safe", base64.URLEncoding},
+		{"raw standard", base64.RawStdEncoding},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			link := "ss://" + tt.enc.EncodeToString(payload) + "#legacy"
+			proxies, err := ConvertsV2Ray([]byte(link))
+			assert.Nil(t, err)
+			if assert.Len(t, proxies, 1) {
+				assert.Equal(t, "legacy", proxies[0]["name"])
+				assert.Equal(t, "1.2.3.4", proxies[0]["server"])
+				assert.Equal(t, "443", proxies[0]["port"])
+				assert.Equal(t, "aes-256-gcm", proxies[0]["cipher"])
+				assert.Equal(t, "password", proxies[0]["password"])
+
+				_, err := adapter.ParseProxy(proxies[0])
+				assert.NoError(t, err)
+			}
+		})
+	}
+}
+
+func TestConvertsV2RayHysteria2PercentEncodedPassword(t *testing.T) {
+	proxies, err := ConvertsV2Ray([]byte("hysteria2://p%40ss%3Aword@example.com:443/?sni=example.com#enc"))
+	assert.Nil(t, err)
+	if assert.Len(t, proxies, 1) {
+		assert.Equal(t, "p@ss:word", proxies[0]["password"])
+		assert.Equal(t, "example.com", proxies[0]["server"])
+	}
+}
+
+func TestConvertsV2RayHysteria2IPv6PortHopping(t *testing.T) {
+	t.Run("port hopping", func(t *testing.T) {
+		uri := "hysteria2://pass@[2001:db8::1]:443,5000-6000/?sni=example.com#hop"
+		proxies, err := ConvertsV2Ray([]byte(uri))
+		assert.Nil(t, err)
+		if assert.Len(t, proxies, 1) {
+			assert.Equal(t, "2001:db8::1", proxies[0]["server"])
+			assert.Equal(t, "443", proxies[0]["port"])
+			assert.Equal(t, "443,5000-6000", proxies[0]["ports"])
+
+			_, err := adapter.ParseProxy(proxies[0])
+			assert.NoError(t, err)
+		}
+	})
+	t.Run("plain port", func(t *testing.T) {
+		uri := "hysteria2://pass@[2001:db8::1]:8443/?sni=example.com#plain"
+		proxies, err := ConvertsV2Ray([]byte(uri))
+		assert.Nil(t, err)
+		if assert.Len(t, proxies, 1) {
+			assert.Equal(t, "2001:db8::1", proxies[0]["server"])
+			assert.Equal(t, "8443", proxies[0]["port"])
+			assert.NotContains(t, proxies[0], "ports")
+		}
+	})
+}
+
+func TestConvertsV2RaySocksHTTPUserInfo(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		link     string
+		typ      string
+		username string
+		password string
+	}{
+		{"plain username only", "socks5://test@example.com:1080#s1", "socks5", "test", ""},
+		{"percent-encoded", "socks5://u%40x:p%3Ass@example.com:1080#s2", "socks5", "u@x", "p:ss"},
+		{"colon in password", "http://user:pa:ss@example.com:8080#s3", "http", "user", "pa:ss"},
+		{
+			name:     "base64 userinfo",
+			link:     "socks5://" + base64.StdEncoding.EncodeToString([]byte("user:pass")) + "@example.com:1080#s4",
+			typ:      "socks5",
+			username: "user",
+			password: "pass",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			proxies, err := ConvertsV2Ray([]byte(tt.link))
+			assert.Nil(t, err)
+			if assert.Len(t, proxies, 1) {
+				assert.Equal(t, tt.typ, proxies[0]["type"])
+				assert.Equal(t, tt.username, proxies[0]["username"])
+				assert.Equal(t, tt.password, proxies[0]["password"])
+
+				_, err := adapter.ParseProxy(proxies[0])
+				assert.NoError(t, err)
+			}
+		})
+	}
+}
+
+func TestConvertsV2RayBase64URLSubscriptionBody(t *testing.T) {
+	line := "vless://uuid@example.com:443?security=tls#测试"
+	raw := base64.RawURLEncoding.EncodeToString([]byte(line))
+	padded := base64.URLEncoding.EncodeToString([]byte(line))
+	// The fixture must actually exercise the URL-safe alphabet.
+	assert.Contains(t, raw, "-")
+	for _, body := range []string{raw, padded} {
+		proxies, err := ConvertsV2Ray([]byte(body))
+		assert.Nil(t, err)
+		if assert.Len(t, proxies, 1) {
+			assert.Equal(t, "测试", proxies[0]["name"])
+			assert.Equal(t, "example.com", proxies[0]["server"])
+		}
+	}
+}
+
+func TestConvertsV2RayBase64SubscriptionBodyWhitespace(t *testing.T) {
+	asciiLine := "vless://uuid@example.com:443?security=tls#abcde"
+	rawStd := base64.RawStdEncoding.EncodeToString([]byte(asciiLine))
+	// The fixture must exercise a raw body whose length is 3 mod 4 and becomes
+	// 0 mod 4 once a trailing newline is appended.
+	assert.Equal(t, 3, len(rawStd)%4)
+	for _, tt := range []struct {
+		name string
+		body string
+	}{
+		{"padded standard LF", base64.StdEncoding.EncodeToString([]byte(asciiLine)) + "\n"},
+		{"padded standard CRLF", base64.StdEncoding.EncodeToString([]byte(asciiLine)) + "\r\n"},
+		{"raw standard len3 LF", rawStd + "\n"},
+		{"padded url-safe LF", base64.URLEncoding.EncodeToString([]byte("vless://uuid@example.com:443?security=tls#测试")) + "\n"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			proxies, err := ConvertsV2Ray([]byte(tt.body))
+			assert.Nil(t, err)
+			if assert.Len(t, proxies, 1) {
+				assert.Equal(t, "example.com", proxies[0]["server"])
+			}
+		})
+	}
+}
+
+func TestConvertsV2RayUniqueNames(t *testing.T) {
+	body := "vless://uuid@example.com:443?security=tls#A\n" +
+		"vless://uuid@example.com:443?security=tls#A-01\n" +
+		"vless://uuid@example.com:443?security=tls#A"
+	proxies, err := ConvertsV2Ray([]byte(body))
+	assert.Nil(t, err)
+	if assert.Len(t, proxies, 3) {
+		assert.Equal(t, "A", proxies[0]["name"])
+		assert.Equal(t, "A-01", proxies[1]["name"])
+		assert.Equal(t, "A-02", proxies[2]["name"])
+	}
+}
+
+func TestConvertsV2RayVlessErrorDoesNotConsumeName(t *testing.T) {
+	body := "vless://uuid@:443?security=tls#Node\n" +
+		"vless://uuid@example.com:443?security=tls#Node"
+	proxies, err := ConvertsV2Ray([]byte(body))
+	assert.Nil(t, err)
+	if assert.Len(t, proxies, 1) {
+		assert.Equal(t, "Node", proxies[0]["name"])
+	}
+}
+
+func TestConvertsV2RayVlessErrorDoesNotLogCredential(t *testing.T) {
+	const uuid = "11111111-2222-3333-4444-555555555555"
+	sub := log.SubscribeLevel(log.WARNING)
+	if sub == nil {
+		t.Skip("log subscription unavailable")
+	}
+	defer log.UnSubscribe(sub)
+
+	_, err := ConvertsV2Ray([]byte("vless://" + uuid + "@:443?security=tls#Node"))
+	assert.Error(t, err)
+	select {
+	case ev := <-sub:
+		assert.NotContains(t, ev.Payload, uuid)
+		assert.Contains(t, ev.Payload, "scheme:vless")
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected warning log event")
+	}
+}
+
+func TestConvertsV2RayVlessXHTTPExtraScalarTypes(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		extra string
+		want  map[string]any
+	}{
+		{
+			name:  "string ranges and numeric padding",
+			extra: `{"scMaxEachPostBytes":"1000000-2000000","scMinPostsIntervalMs":"30-50","uplinkChunkSize":"4096","xPaddingBytes":100,"xmux":{"hKeepAlivePeriod":"30"}}`,
+			want: map[string]any{
+				"sc-max-each-post-bytes":   "1000000-2000000",
+				"sc-min-posts-interval-ms": "30-50",
+				"uplink-chunk-size":        "4096",
+				"x-padding-bytes":          "100",
+				"reuse-settings":           map[string]any{"h-keep-alive-period": 30},
+			},
+		},
+		{
+			name:  "numbers and string padding range",
+			extra: `{"scMaxEachPostBytes":1000000,"scMinPostsIntervalMs":30,"uplinkChunkSize":4096,"xPaddingBytes":"100-1000","xmux":{"hKeepAlivePeriod":15}}`,
+			want: map[string]any{
+				"sc-max-each-post-bytes":   "1000000",
+				"sc-min-posts-interval-ms": "30",
+				"uplink-chunk-size":        "4096",
+				"x-padding-bytes":          "100-1000",
+				"reuse-settings":           map[string]any{"h-keep-alive-period": 15},
+			},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			link := "vless://uuid@example.com:443?security=tls&type=xhttp&mode=auto&path=%2F&extra=" + url.QueryEscape(tt.extra)
+			proxies, err := ConvertsV2Ray([]byte(link))
+			assert.Nil(t, err)
+			if assert.Len(t, proxies, 1) {
+				xhttpOpts, ok := proxies[0]["xhttp-opts"].(map[string]any)
+				assert.True(t, ok)
+				for k, v := range tt.want {
+					assert.Equal(t, v, xhttpOpts[k], k)
+				}
+
+				_, err := adapter.ParseProxy(proxies[0])
+				assert.NoError(t, err)
+			}
+		})
+	}
 }

@@ -25,7 +25,11 @@ type ACAutomaton struct {
 	trie   [][validCharCount]Edge
 	fail   []int
 	exists []MatchType
-	count  int
+	// substrOut marks states whose fail chain (including the state itself)
+	// contains a Substr pattern. Substr matches may end inside a longer trie
+	// prefix, so Match must consult it in addition to exists.
+	substrOut []bool
+	count     int
 }
 
 func newNode() [validCharCount]Edge {
@@ -78,6 +82,7 @@ func NewACAutomaton() *ACAutomaton {
 		matchType: Full,
 		exist:     false,
 	})
+	ac.substrOut = append(ac.substrOut, false)
 	return ac
 }
 
@@ -116,6 +121,7 @@ func (ac *ACAutomaton) Add(domain string, t Type) bool {
 					matchType: Full,
 					exist:     false,
 				})
+				ac.substrOut = append(ac.substrOut, false)
 			}
 			ac.trie[node][idx] = Edge{
 				edgeType: TrieEdge,
@@ -144,6 +150,7 @@ func (ac *ACAutomaton) Add(domain string, t Type) bool {
 					matchType: Full,
 					exist:     false,
 				})
+				ac.substrOut = append(ac.substrOut, false)
 			}
 			ac.trie[node][idx] = Edge{
 				edgeType: TrieEdge,
@@ -163,8 +170,12 @@ func (ac *ACAutomaton) Add(domain string, t Type) bool {
 
 func (ac *ACAutomaton) Build() {
 	queue := list.New[Edge]()
+	ac.substrOut[0] = ac.exists[0].exist && ac.exists[0].matchType == Substr
 	for i := 0; i < validCharCount; i++ {
 		if ac.trie[0][i].nextNode != 0 {
+			child := ac.trie[0][i].nextNode
+			ac.substrOut[child] = ac.substrOut[0] ||
+				(ac.exists[child].exist && ac.exists[child].matchType == Substr)
 			queue.PushBack(ac.trie[0][i])
 		}
 	}
@@ -177,7 +188,10 @@ func (ac *ACAutomaton) Build() {
 			queue.Remove(front)
 			for i := 0; i < validCharCount; i++ {
 				if ac.trie[node][i].nextNode != 0 {
-					ac.fail[ac.trie[node][i].nextNode] = ac.trie[ac.fail[node]][i].nextNode
+					child := ac.trie[node][i].nextNode
+					ac.fail[child] = ac.trie[ac.fail[node]][i].nextNode
+					ac.substrOut[child] = ac.substrOut[ac.fail[child]] ||
+						(ac.exists[child].exist && ac.exists[child].matchType == Substr)
 					queue.PushBack(ac.trie[node][i])
 				} else {
 					ac.trie[node][i] = Edge{
@@ -191,6 +205,9 @@ func (ac *ACAutomaton) Build() {
 }
 
 func (ac *ACAutomaton) Match(s string) bool {
+	if ac.substrOut[0] {
+		return true
+	}
 	node := 0
 	fullMatch := true
 	// 1. the match string is all through trie edge. FULL MATCH or DOMAIN
@@ -208,6 +225,9 @@ func (ac *ACAutomaton) Match(s string) bool {
 		e := ac.trie[node][idx]
 		fullMatch = fullMatch && e.edgeType
 		node = e.nextNode
+		if ac.substrOut[node] {
+			return true
+		}
 		switch ac.exists[node].matchType {
 		case Substr:
 			return true

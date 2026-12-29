@@ -8,8 +8,11 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/Miku0139oao/aster-core/transport/sudoku/obfs/httpmask"
 )
 
 func startTunnelServer(t *testing.T, cfg *ProtocolConfig, handle func(*ServerSession) error) (addr string, stop func(), errCh <-chan error) {
@@ -506,6 +509,103 @@ func TestHTTPMaskTunnel_EarlyHandshake_AutoPathRoot_TCPRoundTrip(t *testing.T) {
 	stop()
 	for err := range errCh {
 		t.Fatalf("server error: %v", err)
+	}
+}
+
+// dropFirstResponseConn discards the first response byte and closes the connection,
+// simulating a lost authorize response after the server has consumed its early nonce.
+type dropFirstResponseConn struct {
+	net.Conn
+	dropped atomic.Bool
+}
+
+func (c *dropFirstResponseConn) Read(p []byte) (int, error) {
+	if c.dropped.CompareAndSwap(false, true) {
+		var first [1]byte
+		if _, err := c.Conn.Read(first[:]); err != nil {
+			return 0, err
+		}
+		_ = c.Conn.Close()
+		return 0, io.EOF
+	}
+	return c.Conn.Read(p)
+}
+
+func TestHTTPMaskTunnel_EarlyHandshake_RetryUsesFreshState(t *testing.T) {
+	key := "tunnel-early-retry"
+	serverCfg := newTunnelTestTable(t, key)
+	serverCfg.HTTPMaskMode = "stream"
+
+	tunnelServer := httpmask.NewTunnelServer(httpmask.TunnelServerOptions{
+		Mode:            "stream",
+		SessionTTL:      200 * time.Millisecond,
+		PullReadTimeout: 100 * time.Millisecond,
+		EarlyHandshake: NewHTTPMaskServerEarlyHandshake(
+			newHTTPMaskEarlyCodecConfig(serverCfg, ServerAEADSeed(serverCfg.Key)),
+			serverCfg.tableCandidates(),
+			globalHandshakeReplay.allow,
+		),
+	})
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	var wg sync.WaitGroup
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			wg.Add(1)
+			go func(conn net.Conn) {
+				defer wg.Done()
+				res, outConn, err := tunnelServer.HandleConn(conn)
+				if err != nil {
+					_ = conn.Close()
+					return
+				}
+				if res == httpmask.HandleStartTunnel && outConn != nil {
+					_ = outConn.Close()
+				}
+			}(c)
+		}
+	}()
+
+	clientCfg := *serverCfg
+	clientCfg.ServerAddress = ln.Addr().String()
+	handshakeCfg := clientCfg
+	handshakeCfg.DisableHTTPMask = true
+
+	var dials atomic.Int32
+	dial := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		c, err := (&net.Dialer{}).DialContext(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		if dials.Add(1) == 1 {
+			return &dropFirstResponseConn{Conn: c}, nil
+		}
+		return c, nil
+	}
+	upgrade := func(raw net.Conn) (net.Conn, error) {
+		return ClientHandshake(raw, &handshakeCfg)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	tunnelConn, err := DialHTTPMaskTunnel(ctx, clientCfg.ServerAddress, &clientCfg, dial, upgrade)
+	if err != nil {
+		_ = ln.Close()
+		wg.Wait()
+		t.Fatalf("dial tunnel after lost authorize response: %v", err)
+	}
+	_ = tunnelConn.Close()
+	_ = ln.Close()
+	wg.Wait()
+
+	if dials.Load() < 2 {
+		t.Fatalf("dial attempts = %d, want a retry with fresh early handshake state", dials.Load())
 	}
 }
 

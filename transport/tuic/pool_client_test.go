@@ -13,6 +13,7 @@ import (
 
 type poolClientLifecycleProbe struct {
 	closed      atomic.Int64
+	openStreams atomic.Int64
 	lastVisited atomic.Int64
 }
 
@@ -23,7 +24,7 @@ func (*poolClientLifecycleProbe) DialContext(context.Context, *C.Metadata) (net.
 func (*poolClientLifecycleProbe) ListenPacket(context.Context, *C.Metadata) (net.PacketConn, error) {
 	return nil, errors.New("not used")
 }
-func (*poolClientLifecycleProbe) OpenStreams() int64 { return 0 }
+func (c *poolClientLifecycleProbe) OpenStreams() int64 { return c.openStreams.Load() }
 func (c *poolClientLifecycleProbe) LastVisited() time.Time {
 	return time.Unix(0, c.lastVisited.Load())
 }
@@ -53,5 +54,31 @@ func TestPoolClientCloseDrainsClientsAndRejectsReuse(t *testing.T) {
 	}
 	if _, err := pool.DialContext(context.Background(), &C.Metadata{}); !errors.Is(err, net.ErrClosed) {
 		t.Fatalf("closed pool dial error = %v", err)
+	}
+}
+
+func TestPoolClientTreatsNegativeOpenStreamsAsZero(t *testing.T) {
+	pool := &PoolClient{}
+	stale := &poolClientLifecycleProbe{}
+	stale.openStreams.Store(-1)
+	stale.SetLastVisited(time.Now().Add(-time.Hour))
+	active := &poolClientLifecycleProbe{}
+	active.SetLastVisited(time.Now())
+	// Iteration starts at the front, so active is visited before stale.
+	pool.tcpClients.PushFront(stale)
+	pool.tcpClients.PushFront(active)
+
+	best, err := pool.getClient(false)
+	if err != nil {
+		t.Fatalf("getClient: %v", err)
+	}
+	if best != active {
+		t.Fatal("client with negative open stream count must not win selection")
+	}
+	if stale.closed.Load() != 1 {
+		t.Fatal("idle client with negative open stream count must be evicted")
+	}
+	if pool.tcpClients.Len() != 1 {
+		t.Fatalf("pool size = %d after eviction, want 1", pool.tcpClients.Len())
 	}
 }

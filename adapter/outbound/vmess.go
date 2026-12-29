@@ -124,7 +124,6 @@ type MekyaOptions struct {
 	MaxWriteDurationMs             int         `proxy:"max-write-duration-ms,omitempty"`
 	MaxSimultaneousWriteConnection int         `proxy:"max-simultaneous-write-connection,omitempty"`
 	PacketWritingBuffer            int         `proxy:"packet-writing-buffer,omitempty"`
-	MaxSessions                    int         `proxy:"max-sessions,omitempty"`
 	KCP                            MKCPOptions `proxy:"kcp,omitempty"`
 }
 
@@ -140,7 +139,6 @@ func (o MekyaOptions) Build() mekya.Config {
 		MaxWriteDurationMs:             o.MaxWriteDurationMs,
 		MaxSimultaneousWriteConnection: o.MaxSimultaneousWriteConnection,
 		PacketWritingBuffer:            o.PacketWritingBuffer,
-		MaxSessions:                    o.MaxSessions,
 	}
 }
 
@@ -204,7 +202,7 @@ func (v *Vmess) StreamConnContext(ctx context.Context, c net.Conn, metadata *C.M
 				serverName = host
 			}
 
-			if v.shadowTLSConfig != nil || v.restlsConfig != nil || v.jlsConfig != nil {
+			if v.shadowTLSConfig != nil || v.restlsConfig != nil || v.jlsConfig != nil || v.realityConfig != nil {
 				c, err = mihomoVMess.StreamTLSConn(ctx, c, &mihomoVMess.TLSConfig{
 					Host:              serverName,
 					SkipCertVerify:    v.option.SkipCertVerify,
@@ -217,6 +215,7 @@ func (v *Vmess) StreamConnContext(ctx context.Context, c net.Conn, metadata *C.M
 					ShadowTLS:         v.shadowTLSConfig,
 					Restls:            v.restlsConfig,
 					JLS:               v.jlsConfig,
+					Reality:           v.realityConfig,
 				})
 				if err != nil {
 					return nil, err

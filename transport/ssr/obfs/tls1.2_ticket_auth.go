@@ -44,6 +44,8 @@ func (t *tls12Ticket) StreamConn(c net.Conn) net.Conn {
 	return &tls12TicketConn{Conn: c, tls12Ticket: t}
 }
 
+const maxTLS12TicketHandshakeSize = 1 << 17
+
 func (c *tls12TicketConn) Read(b []byte) (int, error) {
 	if c.decoded.Len() > 0 {
 		return c.decoded.Read(b)
@@ -51,14 +53,45 @@ func (c *tls12TicketConn) Read(b []byte) (int, error) {
 
 	buf := pool.Get(pool.RelayBufferSize)
 	defer pool.Put(buf)
-	n, err := c.Conn.Read(buf)
-	if err != nil {
-		return 0, err
-	}
 
-	if c.handshakeStatus == 8 {
-		c.underDecoded.Write(buf[:n])
-		for c.underDecoded.Len() > 5 {
+	var pendingErr error
+	for {
+		if c.handshakeStatus != 8 {
+			handshakeLen, ok, err := c.serverHandshakeLength(c.underDecoded.Bytes())
+			if err != nil {
+				return 0, err
+			}
+			if !ok {
+				if pendingErr != nil {
+					return 0, pendingErr
+				}
+				if c.underDecoded.Len() >= maxTLS12TicketHandshakeSize {
+					return 0, errTLS12TicketAuthTooLargeData
+				}
+				n, err := c.Conn.Read(buf)
+				if n > 0 {
+					c.underDecoded.Write(buf[:n])
+				}
+				if err != nil {
+					pendingErr = err
+				}
+				continue
+			}
+
+			data := c.underDecoded.Bytes()
+			if handshakeLen < 11+32+1+32 {
+				return 0, errTLS12TicketAuthTooShortData
+			}
+			if !hmac.Equal(data[33:43], c.hmacSHA1(data[11:33])[:10]) || !hmac.Equal(data[handshakeLen-10:handshakeLen], c.hmacSHA1(data[:handshakeLen-10])[:10]) {
+				return 0, errTLS12TicketAuthHMACError
+			}
+			c.underDecoded.Next(handshakeLen)
+			if _, err := c.Write(nil); err != nil {
+				return 0, err
+			}
+		}
+
+		for c.underDecoded.Len() >= 5 {
 			if !bytes.Equal(c.underDecoded.Bytes()[:3], []byte{0x17, 3, 3}) {
 				c.underDecoded.Reset()
 				return 0, errTLS12TicketAuthIncorrectMagicNumber
@@ -70,20 +103,70 @@ func (c *tls12TicketConn) Read(b []byte) (int, error) {
 			c.underDecoded.Next(5)
 			c.decoded.Write(c.underDecoded.Next(size))
 		}
-		n, _ = c.decoded.Read(b)
-		return n, nil
-	}
+		if c.decoded.Len() > 0 {
+			return c.decoded.Read(b)
+		}
+		if pendingErr != nil {
+			return 0, pendingErr
+		}
 
-	if n < 11+32+1+32 {
-		return 0, errTLS12TicketAuthTooShortData
+		n, err := c.Conn.Read(buf)
+		if n > 0 {
+			c.underDecoded.Write(buf[:n])
+		}
+		if err != nil {
+			pendingErr = err
+		}
 	}
+}
 
-	if !hmac.Equal(buf[33:43], c.hmacSHA1(buf[11:33])[:10]) || !hmac.Equal(buf[n-10:n], c.hmacSHA1(buf[:n-10])[:10]) {
-		return 0, errTLS12TicketAuthHMACError
+// serverHandshakeLength locates the end of the server handshake response in
+// data. The response consists of a ServerHello record, an optional
+// NewSessionTicket record, a ChangeCipherSpec record and a Finished record
+// whose declared length includes the trailing 10-byte HMAC. ok is false when
+// data does not yet contain the complete response.
+func (c *tls12TicketConn) serverHandshakeLength(data []byte) (end int, ok bool, err error) {
+	if len(data) < 5 {
+		return 0, false, nil
 	}
-
-	c.Write(nil)
-	return 0, nil
+	if data[0] != 0x16 || data[1] != 0x03 {
+		return 0, false, errTLS12TicketAuthIncorrectMagicNumber
+	}
+	recordLen := int(binary.BigEndian.Uint16(data[3:5]))
+	if recordLen == 0 {
+		return 0, false, errTLS12TicketAuthIncorrectMagicNumber
+	}
+	pos := 5 + recordLen
+	seenCCS := false
+	for {
+		if len(data) < pos+5 {
+			return 0, false, nil
+		}
+		recordType := data[pos]
+		recordLen = int(binary.BigEndian.Uint16(data[pos+3 : pos+5]))
+		if data[pos+1] != 0x03 || recordLen == 0 {
+			return 0, false, errTLS12TicketAuthIncorrectMagicNumber
+		}
+		if len(data) < pos+5+recordLen {
+			return 0, false, nil
+		}
+		if recordType == 0x14 { // ChangeCipherSpec
+			if seenCCS || recordLen != 1 {
+				return 0, false, errTLS12TicketAuthIncorrectMagicNumber
+			}
+			seenCCS = true
+			pos += 5 + recordLen
+			continue
+		}
+		if recordType != 0x16 { // Handshake (NewSessionTicket or Finished)
+			return 0, false, errTLS12TicketAuthIncorrectMagicNumber
+		}
+		pos += 5 + recordLen
+		if seenCCS {
+			// The trailing 10-byte HMAC is part of the Finished record.
+			return pos, true, nil
+		}
+	}
 }
 
 func (c *tls12TicketConn) Write(b []byte) (int, error) {

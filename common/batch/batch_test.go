@@ -61,6 +61,15 @@ func TestBatchWithConcurrencyNum(t *testing.T) {
 	}
 }
 
+func TestBatchWithConcurrencyNumInvalid(t *testing.T) {
+	assert.Panics(t, func() {
+		New[string](context.Background(), WithConcurrencyNum[string](0))
+	})
+	assert.Panics(t, func() {
+		New[string](context.Background(), WithConcurrencyNum[string](-1))
+	})
+}
+
 func TestBatchContext(t *testing.T) {
 	b, ctx := New[string](context.Background())
 

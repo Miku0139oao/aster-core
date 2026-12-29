@@ -40,6 +40,10 @@ func releaseConnReadResult(result *connReadResult) {
 
 type Conn struct {
 	network.ExtendedConn
+	// mu serializes the read-mode decision in Read/ReadBuffer with
+	// SetReadDeadline so a deadline cannot slip into the gap between the
+	// zero-deadline check and the inRead flag.
+	mu           sync.Mutex
 	deadline     atomic.TypedValue[time.Time]
 	pipeDeadline PipeDeadline
 	disablePipe  atomic.Bool
@@ -84,13 +88,18 @@ func (c *Conn) Read(p []byte) (n int, err error) {
 		return 0, os.ErrDeadlineExceeded
 	}
 
+	c.mu.Lock()
 	if c.disablePipe.Load() {
+		c.mu.Unlock()
 		return c.ExtendedConn.Read(p)
-	} else if c.deadline.Load().IsZero() {
+	}
+	if c.deadline.Load().IsZero() {
 		c.inRead.Store(true)
+		c.mu.Unlock()
 		defer c.inRead.Store(false)
 		return c.ExtendedConn.Read(p)
 	}
+	c.mu.Unlock()
 
 	<-c.resultCh
 	go c.pipeRead(len(p))
@@ -137,13 +146,18 @@ func (c *Conn) ReadBuffer(buffer *buf.Buffer) (err error) {
 		return os.ErrDeadlineExceeded
 	}
 
+	c.mu.Lock()
 	if c.disablePipe.Load() {
+		c.mu.Unlock()
 		return c.ExtendedConn.ReadBuffer(buffer)
-	} else if c.deadline.Load().IsZero() {
+	}
+	if c.deadline.Load().IsZero() {
 		c.inRead.Store(true)
+		c.mu.Unlock()
 		defer c.inRead.Store(false)
 		return c.ExtendedConn.ReadBuffer(buffer)
 	}
+	c.mu.Unlock()
 
 	<-c.resultCh
 	go c.pipeRead(buffer.FreeLen())
@@ -152,15 +166,29 @@ func (c *Conn) ReadBuffer(buffer *buf.Buffer) (err error) {
 }
 
 func (c *Conn) SetReadDeadline(t time.Time) error {
+	c.mu.Lock()
 	if c.disablePipe.Load() {
+		c.mu.Unlock()
 		return c.ExtendedConn.SetReadDeadline(t)
-	} else if c.inRead.Load() {
+	}
+	if c.inRead.Load() {
+		// A read is already blocked in the underlying conn; let the
+		// underlying implementation interrupt it and stop emulating.
 		c.disablePipe.Store(true)
+		c.mu.Unlock()
 		return c.ExtendedConn.SetReadDeadline(t)
 	}
 	c.deadline.Store(t)
 	c.pipeDeadline.Set(t)
+	c.mu.Unlock()
 	return nil
+}
+
+func (c *Conn) SetDeadline(t time.Time) error {
+	if err := c.SetReadDeadline(t); err != nil {
+		return err
+	}
+	return c.ExtendedConn.SetWriteDeadline(t)
 }
 
 func (c *Conn) ReaderReplaceable() bool {

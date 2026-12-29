@@ -6,13 +6,9 @@ import (
 	"strings"
 )
 
-var (
-	encRaw = base64.RawStdEncoding
-	enc    = base64.StdEncoding
-)
-
 // DecodeBase64 try to decode content from the given bytes,
-// which can be in base64.RawStdEncoding, base64.StdEncoding or just plaintext.
+// which can be in base64.RawStdEncoding, base64.StdEncoding,
+// base64.RawURLEncoding, base64.URLEncoding or just plaintext.
 func DecodeBase64(buf []byte) []byte {
 	result, err := tryDecodeBase64(buf)
 	if err != nil {
@@ -22,15 +18,7 @@ func DecodeBase64(buf []byte) []byte {
 }
 
 func tryDecodeBase64(buf []byte) ([]byte, error) {
-	dBuf := make([]byte, encRaw.DecodedLen(len(buf)))
-	n, err := encRaw.Decode(dBuf, buf)
-	if err != nil {
-		n, err = enc.Decode(dBuf, buf)
-		if err != nil {
-			return nil, err
-		}
-	}
-	return dBuf[:n], nil
+	return TryDecodeBase64(string(buf))
 }
 
 func urlSafe(data string) string {
@@ -46,6 +34,11 @@ func decodeUrlSafe(data string) string {
 }
 
 func TryDecodeBase64(s string) (decoded []byte, err error) {
+	// Go's base64 decoders ignore CR and LF, but the branch below selects a
+	// variant from the exact length, so strip them first.
+	if strings.ContainsAny(s, "\r\n") {
+		s = strings.NewReplacer("\r", "", "\n", "").Replace(s)
+	}
 	if len(s)%4 == 0 {
 		if decoded, err = base64.StdEncoding.DecodeString(s); err == nil {
 			return

@@ -12,6 +12,7 @@ import (
 
 	"github.com/Miku0139oao/aster-core/adapter/inbound"
 	N "github.com/Miku0139oao/aster-core/common/net"
+	"github.com/Miku0139oao/aster-core/common/pool"
 	"github.com/Miku0139oao/aster-core/common/utils"
 	C "github.com/Miku0139oao/aster-core/constant"
 	LC "github.com/Miku0139oao/aster-core/listener/config"
@@ -207,6 +208,10 @@ func (p *uotPacket) WriteBack(b []byte, addr net.Addr) (int, error) {
 }
 
 func (p *uotPacket) Drop() {
+	if p.payload != nil {
+		// ReadDatagram allocates the payload from common/pool.
+		_ = pool.Put(p.payload)
+	}
 	p.payload = nil
 }
 
@@ -243,25 +248,10 @@ func New(config LC.SudokuServer, lc C.InboundListenConfig, tunnel C.Tunnel, addi
 		}
 	}
 
-	// Using sing handler for sing-mux support
-	h, err := sing.NewListenerHandler(sing.ListenerConfig{
-		Tunnel:    tunnel,
-		Type:      C.SUDOKU,
-		Additions: additions,
-		MuxOption: config.MuxOption,
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	l, err := lc.Listen(context.Background(), "tcp", config.Listen)
-	if err != nil {
-		return nil, err
-	}
-
+	// Build and validate the protocol configuration before binding the socket,
+	// so invalid options fail at startup instead of rejecting every client.
 	tableType, err := sudoku.NormalizeTableType(config.TableType)
 	if err != nil {
-		_ = l.Close()
 		return nil, err
 	}
 
@@ -271,7 +261,6 @@ func New(config LC.SudokuServer, lc C.InboundListenConfig, tunnel C.Tunnel, addi
 
 	tables, err := sudoku.NewServerTablesWithCustomPatterns(sudoku.ServerAEADSeed(config.Key), tableType, config.CustomTable, config.CustomTables)
 	if err != nil {
-		_ = l.Close()
 		return nil, err
 	}
 
@@ -295,6 +284,25 @@ func New(config LC.SudokuServer, lc C.InboundListenConfig, tunnel C.Tunnel, addi
 	}
 	if config.AEADMethod != "" {
 		protoConf.AEADMethod = config.AEADMethod
+	}
+	if err := protoConf.Validate(); err != nil {
+		return nil, err
+	}
+
+	// Using sing handler for sing-mux support
+	h, err := sing.NewListenerHandler(sing.ListenerConfig{
+		Tunnel:    tunnel,
+		Type:      C.SUDOKU,
+		Additions: additions,
+		MuxOption: config.MuxOption,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	l, err := lc.Listen(context.Background(), "tcp", config.Listen)
+	if err != nil {
+		return nil, err
 	}
 
 	sl := &Listener{

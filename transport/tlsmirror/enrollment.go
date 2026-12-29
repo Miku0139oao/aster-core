@@ -17,7 +17,14 @@ import (
 	"golang.org/x/crypto/hkdf"
 )
 
-const enrollmentControlConnectionPostfix = ".tlsmirror-controlconnection.v2fly.arpa"
+const (
+	enrollmentControlConnectionPostfix = ".tlsmirror-controlconnection.v2fly.arpa"
+
+	maxEnrollmentRequestBodySize   = 4 << 10
+	maxEnrollmentProtoGroupDepth   = 100
+	enrollmentControlHeaderTimeout = 10 * time.Second
+	enrollmentControlReadTimeout   = 30 * time.Second
+)
 
 var enrollmentBase32 = base32.NewEncoding("0123456789abcdefghijklmnopqrstuv").WithPadding(base32.NoPadding)
 
@@ -74,37 +81,17 @@ func ServeEnrollmentControlConnection(ctx context.Context, conn net.Conn, primar
 	processor := enrollmentProcessorFor(key)
 	listener := newSingleConnListener(conn)
 	server := &http.Server{
-		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			body, err := io.ReadAll(r.Body)
-			if err != nil {
-				http.Error(w, "failed to read request body: "+err.Error(), http.StatusInternalServerError)
-				return
-			}
-			req, err := unmarshalEnrollmentConfirmationReq(body)
-			if err != nil {
-				http.Error(w, "failed to unmarshal request: "+err.Error(), http.StatusBadRequest)
-				return
-			}
-			enrolled, err := processor.verify(req)
-			if err != nil {
-				http.Error(w, "failed to verify connection enrollment: "+err.Error(), http.StatusInternalServerError)
-				return
-			}
-			responseBody := marshalEnrollmentConfirmationResp(enrolled)
-			w.Header().Set("Content-Type", "application/octet-stream")
-			w.Header().Set("Content-Length", strconv.Itoa(len(responseBody)))
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write(responseBody)
-			if flusher, ok := w.(http.Flusher); ok {
-				flusher.Flush()
-			}
-		}),
-		Protocols: new(http.Protocols),
+		Handler:           enrollmentControlHandler(processor),
+		Protocols:         new(http.Protocols),
+		ReadHeaderTimeout: enrollmentControlHeaderTimeout,
+		ReadTimeout:       enrollmentControlReadTimeout,
 	}
 	server.Protocols.SetHTTP2(true)
 	server.Protocols.SetUnencryptedHTTP2(true)
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	go func() {
-		<-ctx.Done()
+		<-runCtx.Done()
 		_ = server.Close()
 		_ = listener.Close()
 	}()
@@ -113,6 +100,39 @@ func ServeEnrollmentControlConnection(ctx context.Context, conn net.Conn, primar
 		return nil
 	}
 	return err
+}
+
+func enrollmentControlHandler(processor *enrollmentProcessor) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxEnrollmentRequestBodySize))
+		if err != nil {
+			status := http.StatusInternalServerError
+			var maxBytesErr *http.MaxBytesError
+			if errors.As(err, &maxBytesErr) {
+				status = http.StatusRequestEntityTooLarge
+			}
+			http.Error(w, "failed to read request body: "+err.Error(), status)
+			return
+		}
+		req, err := unmarshalEnrollmentConfirmationReq(body)
+		if err != nil {
+			http.Error(w, "failed to unmarshal request: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		enrolled, err := processor.verify(req)
+		if err != nil {
+			http.Error(w, "failed to verify connection enrollment: "+err.Error(), http.StatusInternalServerError)
+			return
+		}
+		responseBody := marshalEnrollmentConfirmationResp(enrolled)
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Content-Length", strconv.Itoa(len(responseBody)))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(responseBody)
+		if flusher, ok := w.(http.Flusher); ok {
+			flusher.Flush()
+		}
+	}
 }
 
 func (c *Conn) verifyConnectionEnrollment(ctx context.Context, cfg ClientConfig) error {
@@ -292,7 +312,7 @@ func unmarshalEnrollmentConfirmationReq(data []byte) (enrollmentConfirmationReq,
 			}
 			continue
 		}
-		n, err = skipProtoValue(data, field, wireType)
+		n, err = skipProtoValue(data, field, wireType, 0)
 		if err != nil {
 			return req, err
 		}
@@ -331,7 +351,7 @@ func unmarshalEnrollmentConfirmationResp(data []byte) (bool, error) {
 			enrolled = value != 0
 			continue
 		}
-		n, err = skipProtoValue(data, field, wireType)
+		n, err = skipProtoValue(data, field, wireType, 0)
 		if err != nil {
 			return false, err
 		}
@@ -371,7 +391,7 @@ func consumeProtoVarint(data []byte) (uint64, int, error) {
 	return 0, 0, io.ErrUnexpectedEOF
 }
 
-func skipProtoValue(data []byte, startField int, wireType uint64) (int, error) {
+func skipProtoValue(data []byte, startField int, wireType uint64, depth int) (int, error) {
 	switch wireType {
 	case 0:
 		_, n, err := consumeProtoVarint(data)
@@ -392,6 +412,9 @@ func skipProtoValue(data []byte, startField int, wireType uint64) (int, error) {
 		}
 		return n + int(size), nil
 	case 3:
+		if depth >= maxEnrollmentProtoGroupDepth {
+			return 0, errors.New("tlsmirror: enrollment protobuf group nesting is too deep")
+		}
 		consumed := 0
 		for {
 			key, n, err := consumeProtoVarint(data)
@@ -411,7 +434,7 @@ func skipProtoValue(data []byte, startField int, wireType uint64) (int, error) {
 				}
 				return consumed, nil
 			}
-			n, err = skipProtoValue(data, nestedField, nestedWireType)
+			n, err = skipProtoValue(data, nestedField, nestedWireType, depth+1)
 			if err != nil {
 				return 0, err
 			}

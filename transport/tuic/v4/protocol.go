@@ -1,6 +1,7 @@
 package v4
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -240,12 +241,76 @@ func ReadPacketWithHead(head CommandHead, reader BufferedReader) (c Packet, err 
 	if err != nil {
 		return
 	}
-	c.DATA = make([]byte, c.LEN)
-	_, err = io.ReadFull(reader, c.DATA)
+	c.DATA, err = readPacketData(reader, c.LEN)
 	if err != nil {
 		return
 	}
 	return
+}
+
+// readPacketData reads size payload bytes. size comes from an untrusted header,
+// so it must not be used to preallocate a buffer before the bytes arrive:
+// in-memory buffers expose their exact remaining message length and are
+// validated up front, while stream readers grow the buffer only as data is
+// actually read.
+func readPacketData(reader BufferedReader, size uint16) ([]byte, error) {
+	if size == 0 {
+		return make([]byte, 0), nil
+	}
+	want := int(size)
+	if remaining, ok := bufferedRemaining(reader); ok {
+		if remaining < want {
+			if remaining == 0 {
+				return nil, io.EOF
+			}
+			return nil, io.ErrUnexpectedEOF
+		}
+		data := make([]byte, want)
+		if _, err := io.ReadFull(reader, data); err != nil {
+			return nil, err
+		}
+		return data, nil
+	}
+	const initialCap = 2048
+	data := make([]byte, 0, min(want, initialCap))
+	for len(data) < want {
+		if len(data) == cap(data) {
+			grown := make([]byte, len(data), min(len(data)*2, want))
+			copy(grown, data)
+			data = grown
+		}
+		n, err := reader.Read(data[len(data):cap(data)])
+		data = data[:len(data)+n]
+		if len(data) == want {
+			return data, nil
+		}
+		if err != nil {
+			if err == io.EOF {
+				if len(data) == 0 {
+					return nil, io.EOF
+				}
+				return nil, io.ErrUnexpectedEOF
+			}
+			return nil, err
+		}
+	}
+	return data, nil
+}
+
+// bufferedRemaining reports the unread bytes of in-memory readers whose Len()
+// is the exact remaining message length. Stream readers are excluded on
+// purpose: *bufio.Reader also has Len(), but it only counts bytes already
+// buffered (at most its buffer size), not the bytes still arriving on the
+// stream, so treating it as the remaining length would truncate valid packets.
+func bufferedRemaining(reader BufferedReader) (int, bool) {
+	switch r := reader.(type) {
+	case *bytes.Buffer:
+		return r.Len(), true
+	case *bytes.Reader:
+		return r.Len(), true
+	default:
+		return 0, false
+	}
 }
 
 func ReadPacket(reader BufferedReader) (c Packet, err error) {

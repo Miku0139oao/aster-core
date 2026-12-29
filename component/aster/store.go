@@ -128,8 +128,8 @@ func readStore(path string) (*Store, error) {
 	if len(data) > maxStoreSize {
 		return nil, fmt.Errorf("aster state exceeds %d bytes", maxStoreSize)
 	}
-	store := newStore()
-	if err := json.Unmarshal(data, store); err != nil {
+	var store Store
+	if err := json.Unmarshal(data, &store); err != nil {
 		return nil, fmt.Errorf("decode %s: %w", path, err)
 	}
 	if store.Version != storeVersion {
@@ -141,7 +141,7 @@ func readStore(path string) (*Store, error) {
 	if store.Subscriptions == nil {
 		store.Subscriptions = make(map[string]string)
 	}
-	return store, nil
+	return &store, nil
 }
 
 func saveStore(path string, store *Store) error {

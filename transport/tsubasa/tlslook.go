@@ -117,8 +117,14 @@ func (h *tlsLookHandshake) receive(seg []byte) (*sessionKeys, error) {
 		}
 		rbody := rest[5 : 5+take]
 		if typ == tlsRecAppData && len(rbody) >= echNonceLen+28 {
-			if sess, _, err := h.hybrid.finish(ephS, ct, rbody[:echNonceLen], rbody[echNonceLen:]); err == nil {
+			sess, _, err := h.hybrid.finish(ephS, ct, rbody[:echNonceLen], rbody[echNonceLen:])
+			if err == nil {
 				return sess, nil
+			}
+			if !errors.Is(err, errHybridAuth) {
+				// The reply authenticated but the server rejected the session
+				// (no streams, version mismatch, ...): retrying cannot succeed.
+				return nil, err
 			}
 		}
 		if take < sz {

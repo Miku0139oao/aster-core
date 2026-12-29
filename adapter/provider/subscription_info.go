@@ -2,6 +2,7 @@ package provider
 
 import (
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 
@@ -51,6 +52,12 @@ func parseValue(value string) (int64, error) {
 	}
 
 	if floatValue, err := strconv.ParseFloat(value, 64); err == nil {
+		// 2^63 is the first float64 value above math.MaxInt64, so the check is
+		// exclusive on the upper bound.
+		const maxInt64ExclusiveFloat = 9223372036854775808.0
+		if math.IsNaN(floatValue) || math.IsInf(floatValue, 0) || floatValue < math.MinInt64 || floatValue >= maxInt64ExclusiveFloat || math.Trunc(floatValue) != floatValue {
+			return 0, fmt.Errorf("failed to parse value '%s'", value)
+		}
 		return int64(floatValue), nil
 	}
 

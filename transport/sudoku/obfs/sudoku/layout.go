@@ -153,8 +153,14 @@ func newEntropyLayout() *byteLayout {
 	return layout
 }
 
+// normalizeCustomPattern canonicalizes a custom pattern so the layout parser
+// and the table hint fingerprint read equivalent spellings identically.
+func normalizeCustomPattern(pattern string) string {
+	return strings.ToLower(strings.ReplaceAll(strings.TrimSpace(pattern), " ", ""))
+}
+
 func newCustomLayout(pattern string) (*byteLayout, error) {
-	cleaned := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(pattern), " ", ""))
+	cleaned := normalizeCustomPattern(pattern)
 	if len(cleaned) != 8 {
 		return nil, fmt.Errorf("custom table must have 8 symbols, got %d", len(cleaned))
 	}

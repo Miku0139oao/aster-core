@@ -309,6 +309,65 @@ func TestPutMsgToCacheTTLZeroNotCached(t *testing.T) {
 	}
 }
 
+func TestPutMsgToCacheTTLZeroInvalidatesStaleEntry(t *testing.T) {
+	for _, algorithm := range []string{"lru", "arc"} {
+		for _, tc := range []struct {
+			name string
+			msg  func(*D.Msg) *D.Msg
+		}{
+			{
+				name: "empty-noerror",
+				msg: func(req *D.Msg) *D.Msg {
+					resp := new(D.Msg)
+					resp.SetReply(req)
+					return resp
+				},
+			},
+			{
+				name: "zero-ttl-answer",
+				msg: func(req *D.Msg) *D.Msg {
+					resp := new(D.Msg)
+					resp.SetReply(req)
+					resp.Answer = []D.RR{&D.A{
+						Hdr: D.RR_Header{Name: req.Question[0].Name, Rrtype: D.TypeA, Class: D.ClassINET, Ttl: 0},
+						A:   net.IPv4(192, 0, 2, 10).To4(),
+					}}
+					return resp
+				},
+			},
+		} {
+			t.Run(algorithm+"/"+tc.name, func(t *testing.T) {
+				cache := Config{CacheAlgorithm: algorithm}.newCache()
+				mc := cache.(*msgCache)
+				req := new(D.Msg)
+				req.SetQuestion("stale-zero.example.", D.TypeA)
+				resp := new(D.Msg)
+				resp.SetReply(req)
+				resp.Answer = []D.RR{&D.A{
+					Hdr: D.RR_Header{Name: "stale-zero.example.", Rrtype: D.TypeA, Class: D.ClassINET, Ttl: 60},
+					A:   net.IPv4(192, 0, 2, 1).To4(),
+				}}
+				putMsgToCache(cache, req.Question[0], resp)
+				entry, _, hit := mc.inner.GetWithExpire(cacheKey(req.Question[0]))
+				if !hit || entry == nil {
+					t.Fatal("warm cache miss")
+				}
+				// Age the entry like an expired stale answer awaiting refresh.
+				mc.inner.SetWithExpire(cacheKey(req.Question[0]), entry, time.Now().Add(-time.Hour))
+
+				putMsgToCache(cache, req.Question[0], tc.msg(req))
+
+				if _, _, hit := getMsgFromCache(cache, req.Question[0]); hit {
+					t.Fatal("ttl=0 refresh left the stale cached answer readable")
+				}
+				if _, _, hit := mc.inner.GetWithExpire(cacheKey(req.Question[0])); hit {
+					t.Fatal("ttl=0 refresh left the stale entry in the inner cache")
+				}
+			})
+		}
+	}
+}
+
 func TestNegativeCacheNXDOMAINSOAIsolation(t *testing.T) {
 	cache := Config{}.newCache()
 	req := new(D.Msg)

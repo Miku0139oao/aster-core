@@ -24,12 +24,18 @@ type ClientOption struct {
 	BBRProfile           string
 }
 
+type dialCall struct {
+	done   chan struct{}
+	cancel context.CancelFunc
+}
+
 type Client struct {
 	option *ClientOption
 
-	mu     sync.Mutex
-	conn   *connState
-	closed bool
+	mu      sync.Mutex
+	conn    *connState
+	closed  bool
+	dialing *dialCall
 }
 
 func NewClient(option *ClientOption) *Client {
@@ -37,29 +43,83 @@ func NewClient(option *ClientOption) *Client {
 }
 
 func (c *Client) getConn(ctx context.Context) (*connState, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	for {
+		c.mu.Lock()
+		if c.closed {
+			c.mu.Unlock()
+			return nil, net.ErrClosed
+		}
+		if c.conn != nil && !c.conn.closed() {
+			conn := c.conn
+			c.mu.Unlock()
+			return conn, nil
+		}
+		if c.option == nil || c.option.Dial == nil {
+			c.mu.Unlock()
+			return nil, errors.New("shadowquic: dial function is nil")
+		}
+		if call := c.dialing; call != nil {
+			c.mu.Unlock()
+			select {
+			case <-call.done:
+				// Re-check the shared result, honoring our own context and
+				// retrying if another caller's dial attempt failed.
+				continue
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			c.mu.Unlock()
+			return nil, err
+		}
+		dialCtx, cancel := context.WithCancel(ctx)
+		call := &dialCall{done: make(chan struct{}), cancel: cancel}
+		c.dialing = call
+		c.mu.Unlock()
 
-	if c.closed {
-		return nil, net.ErrClosed
+		quicConn, err := c.option.Dial(dialCtx)
+		cancel()
+
+		if err != nil {
+			c.mu.Lock()
+			closed := c.closed
+			if c.dialing == call {
+				c.dialing = nil
+			}
+			c.mu.Unlock()
+			close(call.done)
+			if closed {
+				return nil, net.ErrClosed
+			}
+			return nil, err
+		}
+
+		c.mu.Lock()
+		if c.closed {
+			if c.dialing == call {
+				c.dialing = nil
+			}
+			c.mu.Unlock()
+			close(call.done)
+			_ = quicConn.CloseWithError(0, "client closed")
+			return nil, net.ErrClosed
+		}
+		SetCongestionController(quicConn, c.option.CongestionController, c.option.CWND, c.option.BBRProfile)
+		c.conn = newConnState(quicConn)
+		state := c.conn
+		if c.dialing == call {
+			c.dialing = nil
+		}
+		c.mu.Unlock()
+		close(call.done)
+
+		if c.brutalEnabled() {
+			// Brutal is an optional upgrade; keep the connection usable while it is negotiated.
+			go c.negotiateBrutal(state)
+		}
+		return state, nil
 	}
-	if c.conn != nil && !c.conn.closed() {
-		return c.conn, nil
-	}
-	if c.option == nil || c.option.Dial == nil {
-		return nil, errors.New("shadowquic: dial function is nil")
-	}
-	quicConn, err := c.option.Dial(ctx)
-	if err != nil {
-		return nil, err
-	}
-	SetCongestionController(quicConn, c.option.CongestionController, c.option.CWND, c.option.BBRProfile)
-	c.conn = newConnState(quicConn)
-	if c.brutalEnabled() {
-		// Brutal is an optional upgrade; keep the connection usable while it is negotiated.
-		go c.negotiateBrutal(c.conn)
-	}
-	return c.conn, nil
 }
 
 func (c *Client) negotiateBrutal(state *connState) {
@@ -139,11 +199,18 @@ func (c *Client) ListenPacket(ctx context.Context, metadata *C.Metadata) (net.Pa
 
 func (c *Client) Close() error {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-
 	c.closed = true
-	if c.conn != nil {
-		return c.conn.closeWithError(0, "client closed")
+	call := c.dialing
+	conn := c.conn
+	c.dialing = nil
+	c.conn = nil
+	c.mu.Unlock()
+
+	if call != nil {
+		call.cancel()
+	}
+	if conn != nil {
+		return conn.closeWithError(0, "client closed")
 	}
 	return nil
 }

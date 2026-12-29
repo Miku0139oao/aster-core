@@ -113,6 +113,9 @@ func WriteHeader(conn net.Conn, host string, port uint16, version int, reuse boo
 	if len(clientID) > 0 && version != Version6 {
 		return errors.New("snell client ID is only supported on version 6")
 	}
+	if len(host) > 255 {
+		return errors.New("snell host too long")
+	}
 	buf := pool.GetBuffer()
 	defer pool.PutBuffer(buf)
 	buf.WriteByte(Version)
@@ -321,6 +324,24 @@ func WritePacket(w io.Writer, socks5Addr, payload []byte) (int, error) {
 	return 0, errors.New("snell UDP payload too large")
 }
 
+// maxPacketFrameLength returns the largest UDP packet frame w can carry as a
+// single record. Only the v6 record layer supports the full 16-bit payload
+// size; every other writer splits frames above maxLength into separate records.
+func maxPacketFrameLength(w io.Writer) int {
+	for {
+		switch c := w.(type) {
+		case *Snell:
+			w = c.Conn
+		case *packetConn:
+			w = c.Conn
+		case *v6Conn:
+			return v6MaxPayload
+		default:
+			return maxLength
+		}
+	}
+}
+
 func WritePacketResponse(w io.Writer, addr net.Addr, payload []byte) (int, error) {
 	buf := pool.GetBuffer()
 	defer pool.PutBuffer(buf)
@@ -344,6 +365,9 @@ func WritePacketResponse(w io.Writer, addr net.Addr, payload []byte) (int, error
 		buf.Write(socks5Addr[1 : 1+net.IPv6len+2])
 	default:
 		return 0, errors.New("snell UDP response address invalid")
+	}
+	if buf.Len()+len(payload) > maxPacketFrameLength(w) {
+		return 0, errors.New("snell UDP response too large")
 	}
 	buf.Write(payload)
 
@@ -371,7 +395,7 @@ func ParseUDPRequest(packet []byte) (UDPRequest, error) {
 		return UDPRequest{}, errors.New("snell invalid UDP request")
 	}
 	if hostLen := int(packet[1]); hostLen != 0 {
-		if len(packet) <= 2+hostLen+2 {
+		if len(packet) < 2+hostLen+2 {
 			return UDPRequest{}, errors.New("snell invalid UDP domain request")
 		}
 		offset := 2 + hostLen
@@ -432,7 +456,7 @@ func UdpRequestHeaderLength(socks5Addr []byte) int {
 }
 
 func ReadPacket(r io.Reader, payload []byte) (net.Addr, int, error) {
-	buf := pool.Get(pool.UDPBufferSize)
+	buf := pool.Get(maxLength)
 	defer pool.Put(buf)
 
 	n, err := r.Read(buf)
@@ -522,19 +546,19 @@ func (pc *packetConn) ReadFrom(b []byte) (int, net.Addr, error) {
 	return n, addr, nil
 }
 
-// readPacket reads one Snell UDP response frame. Record-layer connections
-// (v6) return the whole next record so frames larger than pool.UDPBufferSize
-// are not split; older versions keep the single-Read buffer path.
+// readPacket reads one Snell UDP response frame. Snell connections of every
+// version read through ReadPacketFrame, which reads a full maxLength buffer
+// instead of pool.UDPBufferSize (8 KiB in with_low_memory builds) so a frame is
+// never truncated and its leftovers parsed as a new datagram.
 func readPacket(conn net.Conn, payload []byte) (net.Addr, int, error) {
 	if s, ok := conn.(*Snell); ok {
-		if _, ok := s.Conn.(packetFrameReader); ok {
-			frame, err := s.ReadPacketFrame()
-			if err != nil {
-				return nil, 0, err
-			}
-			return parsePacketFrame(frame, payload)
+		frame, err := s.ReadPacketFrame()
+		if err != nil {
+			return nil, 0, err
 		}
-	} else if r, ok := conn.(packetFrameReader); ok {
+		return parsePacketFrame(frame, payload)
+	}
+	if r, ok := conn.(packetFrameReader); ok {
 		frame, err := r.ReadPacketFrame()
 		if err != nil {
 			return nil, 0, err

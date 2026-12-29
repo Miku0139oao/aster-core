@@ -3,6 +3,7 @@ package inbound
 import (
 	"fmt"
 	"strings"
+	"sync"
 
 	C "github.com/Miku0139oao/aster-core/constant"
 	LC "github.com/Miku0139oao/aster-core/listener/config"
@@ -27,8 +28,8 @@ func (o SnellOption) Equal(config C.InboundConfig) bool {
 }
 
 type SnellObfsOption struct {
-	Mode string `obfs:"mode,omitempty"`
-	Host string `obfs:"host,omitempty"`
+	Mode string `inbound:"mode,omitempty"`
+	Host string `inbound:"host,omitempty"`
 }
 
 type Snell struct {
@@ -36,6 +37,7 @@ type Snell struct {
 	config *SnellOption
 	l      C.MultiAddrListener
 	snell  LC.SnellServer
+	mu     sync.Mutex
 }
 
 func NewSnell(options *SnellOption) (*Snell, error) {
@@ -73,6 +75,12 @@ func (s *Snell) Config() C.InboundConfig {
 }
 
 func (s *Snell) Address() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.addressLocked()
+}
+
+func (s *Snell) addressLocked() string {
 	var addrList []string
 	if s.l != nil {
 		for _, addr := range s.l.AddrList() {
@@ -83,16 +91,20 @@ func (s *Snell) Address() string {
 }
 
 func (s *Snell) Listen(tunnel C.Tunnel) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	l, err := snell.New(s.snell, s.ListenConfig(), tunnel, s.Additions()...)
 	if err != nil {
 		return err
 	}
 	s.l = l
-	log.Infoln("Snell[%s] inbound listening at: %s", s.Name(), s.Address())
+	log.Infoln("Snell[%s] inbound listening at: %s", s.Name(), s.addressLocked())
 	return nil
 }
 
 func (s *Snell) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	l := s.l
 	s.l = nil
 	if l == nil {

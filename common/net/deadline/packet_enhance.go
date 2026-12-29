@@ -75,14 +75,19 @@ FOR:
 		}
 	}
 
+	c.netPacketConn.mu.Lock()
 	if c.netPacketConn.disablePipe.Load() {
+		c.netPacketConn.mu.Unlock()
 		return c.enhancePacketConn.WaitReadFrom()
-	} else if c.netPacketConn.deadline.Load().IsZero() {
+	}
+	if c.netPacketConn.deadline.Load().IsZero() {
 		c.netPacketConn.inRead.Store(true)
+		c.netPacketConn.mu.Unlock()
 		defer c.netPacketConn.inRead.Store(false)
 		data, put, addr, err = c.enhancePacketConn.WaitReadFrom()
 		return
 	}
+	c.netPacketConn.mu.Unlock()
 
 	<-c.netPacketConn.resultCh
 	go c.pipeWaitReadFrom()

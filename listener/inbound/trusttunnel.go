@@ -2,6 +2,7 @@ package inbound
 
 import (
 	"strings"
+	"sync"
 
 	C "github.com/Miku0139oao/aster-core/constant"
 	LC "github.com/Miku0139oao/aster-core/listener/config"
@@ -32,6 +33,7 @@ type TrustTunnel struct {
 	config *TrustTunnelOption
 	l      C.MultiAddrListener
 	vs     LC.TrustTunnelServer
+	mu     sync.Mutex
 }
 
 func NewTrustTunnel(options *TrustTunnelOption) (*TrustTunnel, error) {
@@ -70,6 +72,12 @@ func (v *TrustTunnel) Config() C.InboundConfig {
 
 // Address implements constant.InboundListener
 func (v *TrustTunnel) Address() string {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return v.addressLocked()
+}
+
+func (v *TrustTunnel) addressLocked() string {
 	var addrList []string
 	if v.l != nil {
 		for _, addr := range v.l.AddrList() {
@@ -81,17 +89,21 @@ func (v *TrustTunnel) Address() string {
 
 // Listen implements constant.InboundListener
 func (v *TrustTunnel) Listen(tunnel C.Tunnel) error {
+	v.mu.Lock()
+	defer v.mu.Unlock()
 	l, err := trusttunnel.New(v.vs, v.ListenConfig(), tunnel, v.Additions()...)
 	if err != nil {
 		return err
 	}
 	v.l = l
-	log.Infoln("TrustTunnel[%s] proxy listening at: %s", v.Name(), v.Address())
+	log.Infoln("TrustTunnel[%s] proxy listening at: %s", v.Name(), v.addressLocked())
 	return nil
 }
 
 // Close implements constant.InboundListener
 func (v *TrustTunnel) Close() error {
+	v.mu.Lock()
+	defer v.mu.Unlock()
 	l := v.l
 	v.l = nil
 	if l == nil {

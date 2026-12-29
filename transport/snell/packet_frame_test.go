@@ -2,11 +2,14 @@ package snell
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
 	"testing"
 	"time"
+
+	"github.com/Miku0139oao/aster-core/common/pool"
 )
 
 // TestV6PacketConnReadsLargeFrames verifies that a Snell v6 UDP association
@@ -203,5 +206,202 @@ func TestV6ReadPacketFrameLargeRequest(t *testing.T) {
 				t.Fatalf("small request payload = %q, want %q", req.Payload, "small")
 			}
 		})
+	}
+}
+
+// TestLegacyPacketConnRejectsOversizedResponse verifies that Snell v1-v3
+// connections, whose shadowaead stream records split anything over 0x3fff into
+// independent records, reject UDP response frames that do not fit in one frame
+// instead of desynchronizing the peer with a truncated datagram.
+func TestLegacyPacketConnRejectsOversizedResponse(t *testing.T) {
+	psk := []byte("password")
+	for _, af := range []struct {
+		name      string
+		headerLen int
+		addr      *net.UDPAddr
+	}{
+		{"ipv4", 1 + net.IPv4len + 2, &net.UDPAddr{IP: net.IPv4(1, 2, 3, 4), Port: 53}},
+		{"ipv6", 1 + net.IPv6len + 2, &net.UDPAddr{IP: net.ParseIP("2001:db8::1"), Port: 5353}},
+	} {
+		t.Run(af.name, func(t *testing.T) {
+			clientPipe, serverPipe := net.Pipe()
+			defer clientPipe.Close()
+			defer serverPipe.Close()
+			deadline := time.Now().Add(10 * time.Second)
+			_ = clientPipe.SetDeadline(deadline)
+			_ = serverPipe.SetDeadline(deadline)
+
+			// The largest frame that still fits in a single legacy record.
+			maxPayload := maxLength - af.headerLen
+			payload := bytes.Repeat([]byte{0x5a}, maxPayload)
+			oversized := bytes.Repeat([]byte{0x5a}, maxPayload+1)
+			tail := []byte("tail")
+
+			server := ServerStreamConn(serverPipe, psk, Version3)
+			serverDone := make(chan error, 1)
+			go func() {
+				if _, err := server.Write([]byte{CommandTunnel}); err != nil {
+					serverDone <- err
+					return
+				}
+				if _, err := WritePacketResponse(server, af.addr, payload); err != nil {
+					serverDone <- err
+					return
+				}
+				if _, err := WritePacketResponse(server, af.addr, oversized); err == nil {
+					serverDone <- errors.New("oversized UDP response was accepted")
+					return
+				}
+				_, err := WritePacketResponse(server, af.addr, tail)
+				serverDone <- err
+			}()
+
+			client := StreamConn(clientPipe, psk, Version3)
+			if err := client.ReadReply(); err != nil {
+				t.Fatalf("ReadReply: %v", err)
+			}
+			pc := PacketConn(client)
+
+			buf := make([]byte, maxLength)
+			n, gotAddr, err := pc.ReadFrom(buf)
+			if err != nil {
+				t.Fatalf("ReadFrom max frame: %v", err)
+			}
+			if n != maxPayload {
+				t.Fatalf("ReadFrom max frame returned %d bytes, want %d", n, maxPayload)
+			}
+			if !bytes.Equal(buf[:n], payload) {
+				t.Fatal("max frame payload mismatch")
+			}
+			udpAddr, ok := gotAddr.(*net.UDPAddr)
+			if !ok || !udpAddr.IP.Equal(af.addr.IP) || udpAddr.Port != af.addr.Port {
+				t.Fatalf("max frame addr = %v, want %v", gotAddr, af.addr)
+			}
+
+			// The stream must still be in sync for the following datagram.
+			n, gotAddr, err = pc.ReadFrom(buf)
+			if err != nil {
+				t.Fatalf("ReadFrom tail: %v", err)
+			}
+			if string(buf[:n]) != string(tail) {
+				t.Fatalf("tail payload = %q, want %q", buf[:n], tail)
+			}
+			udpAddr, ok = gotAddr.(*net.UDPAddr)
+			if !ok || !udpAddr.IP.Equal(af.addr.IP) || udpAddr.Port != af.addr.Port {
+				t.Fatalf("tail addr = %v, want %v", gotAddr, af.addr)
+			}
+			if err := <-serverDone; err != nil {
+				t.Fatalf("server: %v", err)
+			}
+		})
+	}
+}
+
+// smallUDPReadAllocator shrinks pool.Get(pool.UDPBufferSize) to the 8 KiB
+// with_low_memory size so tests can exercise short legacy Snell UDP reads in
+// the default build.
+type smallUDPReadAllocator struct {
+	pool.Allocator
+}
+
+func (a smallUDPReadAllocator) Get(size int) []byte {
+	if size == pool.UDPBufferSize {
+		size = 8 * 1024
+	}
+	return a.Allocator.Get(size)
+}
+
+// TestLegacyPacketConnReadsLargeFramesWithSmallReadBuffer verifies that v3 and
+// v4 UDP associations read a whole 10 KiB frame even when the packet buffer is
+// the 8 KiB with_low_memory size. Before readPacket used ReadPacketFrame for
+// every Snell version, the frame was truncated and its leftovers were parsed as
+// a new datagram.
+func TestLegacyPacketConnReadsLargeFramesWithSmallReadBuffer(t *testing.T) {
+	allocator := pool.DefaultAllocator
+	pool.DefaultAllocator = smallUDPReadAllocator{Allocator: allocator}
+	defer func() { pool.DefaultAllocator = allocator }()
+
+	psk := []byte("password")
+	for _, tc := range []struct {
+		name    string
+		version int
+	}{
+		{"v3", Version3},
+		{"v4", Version4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clientPipe, serverPipe := net.Pipe()
+			defer clientPipe.Close()
+			defer serverPipe.Close()
+			deadline := time.Now().Add(10 * time.Second)
+			_ = clientPipe.SetDeadline(deadline)
+			_ = serverPipe.SetDeadline(deadline)
+
+			addr := &net.UDPAddr{IP: net.IPv4(1, 2, 3, 4), Port: 53}
+			payload := bytes.Repeat([]byte{0x42}, 10*1024)
+			tail := []byte("tail")
+
+			server := ServerStreamConn(serverPipe, psk, tc.version)
+			serverDone := make(chan error, 1)
+			go func() {
+				if _, err := server.Write([]byte{CommandTunnel}); err != nil {
+					serverDone <- err
+					return
+				}
+				if _, err := WritePacketResponse(server, addr, payload); err != nil {
+					serverDone <- err
+					return
+				}
+				_, err := WritePacketResponse(server, addr, tail)
+				serverDone <- err
+			}()
+
+			client := StreamConn(clientPipe, psk, tc.version)
+			if err := client.ReadReply(); err != nil {
+				t.Fatalf("ReadReply: %v", err)
+			}
+			pc := PacketConn(client)
+
+			buf := make([]byte, 16*1024)
+			n, gotAddr, err := pc.ReadFrom(buf)
+			if err != nil {
+				t.Fatalf("ReadFrom large frame: %v", err)
+			}
+			if n != len(payload) {
+				t.Fatalf("ReadFrom large frame returned %d bytes, want %d", n, len(payload))
+			}
+			if !bytes.Equal(buf[:n], payload) {
+				t.Fatal("large frame payload mismatch")
+			}
+			udpAddr, ok := gotAddr.(*net.UDPAddr)
+			if !ok || !udpAddr.IP.Equal(addr.IP) || udpAddr.Port != addr.Port {
+				t.Fatalf("large frame addr = %v, want %v", gotAddr, addr)
+			}
+
+			n, _, err = pc.ReadFrom(buf)
+			if err != nil {
+				t.Fatalf("ReadFrom tail: %v", err)
+			}
+			if string(buf[:n]) != string(tail) {
+				t.Fatalf("tail payload = %q, want %q", buf[:n], tail)
+			}
+			if err := <-serverDone; err != nil {
+				t.Fatalf("server: %v", err)
+			}
+		})
+	}
+}
+
+func TestParseUDPRequestDomainEmptyPayload(t *testing.T) {
+	frame := []byte{CommondUDPForward, 11, 'e', 'x', 'a', 'm', 'p', 'l', 'e', '.', 'c', 'o', 'm', 0, 53}
+	req, err := ParseUDPRequest(frame)
+	if err != nil {
+		t.Fatalf("ParseUDPRequest empty payload: %v", err)
+	}
+	if req.Host != "example.com" || req.Port != 53 || len(req.Payload) != 0 {
+		t.Fatalf("unexpected request: host=%q port=%d payload=%d", req.Host, req.Port, len(req.Payload))
+	}
+	if _, err := ParseUDPRequest(frame[:len(frame)-1]); err == nil {
+		t.Fatal("truncated domain request was accepted")
 	}
 }

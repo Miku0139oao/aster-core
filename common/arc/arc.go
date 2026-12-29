@@ -39,6 +39,11 @@ func New[K comparable, V any](options ...Option[K, V]) *ARC[K, V] {
 	for _, option := range options {
 		option(arc)
 	}
+	// A non-positive capacity (missing WithSize or WithSize(<=0)) would make
+	// req() treat the cache as permanently full and evict from an empty list.
+	if arc.c <= 0 {
+		arc.c = 1
+	}
 	return arc
 }
 
@@ -237,6 +242,9 @@ func (a *ARC[K, V]) req(ent *entry[K, V]) {
 
 func (a *ARC[K, V]) delLRU(list *list.List[*entry[K, V]]) {
 	lru := list.Back()
+	if lru == nil {
+		return
+	}
 	list.Remove(lru)
 	// Ghost entries in B1/B2 are not counted in a.len; only live entries are.
 	if !lru.Value.ghost {

@@ -1,11 +1,13 @@
 package shadowquic
 
 import (
+	"context"
 	"net"
 	"os"
 	"sync"
 	"time"
 
+	"github.com/Miku0139oao/aster-core/common/atomic"
 	"github.com/Miku0139oao/aster-core/common/net/deadline"
 
 	"github.com/metacubex/jls-quic-go"
@@ -13,34 +15,50 @@ import (
 
 const packetInputQueue = 128
 
+type sendEntry struct {
+	mu         sync.Mutex
+	id         uint16
+	registered bool
+	failed     error
+	stream     *quic.SendStream
+}
+
 type association struct {
 	parent  *connState
 	mode    udpMode
 	control *quic.Stream
 
+	ctx    context.Context
+	cancel context.CancelFunc
+
 	input chan receivedPacket
 
-	mu         sync.Mutex
-	sendIDs    map[string]uint16
-	sendIDSet  map[uint16]struct{}
-	recvIDSet  map[uint16]struct{}
-	uniStreams map[string]*quic.SendStream
+	mu             sync.Mutex
+	sendIDs        map[string]*sendEntry
+	sendIDSet      map[uint16]struct{}
+	recvIDSet      map[uint16]struct{}
+	uniStreams     map[string]*quic.SendStream
+	controlWriteMu sync.Mutex
 
 	closed    chan struct{}
 	closeOnce sync.Once
 	closeErr  error
 
-	readDeadline  deadline.PipeDeadline
-	writeDeadline deadline.PipeDeadline
+	readDeadline      deadline.PipeDeadline
+	writeDeadline     deadline.PipeDeadline
+	writeDeadlineTime atomic.TypedValue[time.Time]
 }
 
 func newAssociation(parent *connState, control *quic.Stream, mode udpMode) *association {
+	ctx, cancel := context.WithCancel(parent.ctx)
 	a := &association{
 		parent:        parent,
 		mode:          mode,
 		control:       control,
+		ctx:           ctx,
+		cancel:        cancel,
 		input:         make(chan receivedPacket, packetInputQueue),
-		sendIDs:       make(map[string]uint16),
+		sendIDs:       make(map[string]*sendEntry),
 		sendIDSet:     make(map[uint16]struct{}),
 		recvIDSet:     make(map[uint16]struct{}),
 		uniStreams:    make(map[string]*quic.SendStream),
@@ -50,8 +68,11 @@ func newAssociation(parent *connState, control *quic.Stream, mode udpMode) *asso
 	}
 	go a.readControl()
 	go func() {
-		<-parent.ctx.Done()
-		_ = a.Close()
+		select {
+		case <-parent.ctx.Done():
+			_ = a.Close()
+		case <-a.closed:
+		}
 	}()
 	return a
 }
@@ -120,41 +141,86 @@ func (a *association) WriteTo(p []byte, addr net.Addr) (n int, err error) {
 	key := string(socksAddr)
 
 	a.mu.Lock()
-	defer a.mu.Unlock()
-
-	id, exists := a.sendIDs[key]
-	if !exists {
-		id, err = a.parent.allocSendID()
+	select {
+	case <-a.closed:
+		a.mu.Unlock()
+		return 0, net.ErrClosed
+	default:
+	}
+	entry := a.sendIDs[key]
+	if entry == nil {
+		id, err := a.parent.allocSendID()
 		if err != nil {
+			a.mu.Unlock()
 			return 0, err
 		}
-		if err = WriteUDPControl(a.control, socksAddr, id); err != nil {
-			a.parent.releaseSendIDs(map[uint16]struct{}{id: {}})
-			return 0, err
-		}
-		a.sendIDs[key] = id
+		entry = &sendEntry{id: id}
+		a.sendIDs[key] = entry
 		a.sendIDSet[id] = struct{}{}
+	}
+	a.mu.Unlock()
+
+	// Only map bookkeeping is guarded by a.mu. Control registration and
+	// stream writes are serialized per target so Close can interrupt them
+	// without waiting for a stalled peer.
+	entry.mu.Lock()
+	defer entry.mu.Unlock()
+
+	if entry.failed != nil {
+		return 0, entry.failed
+	}
+	select {
+	case <-a.closed:
+		return 0, net.ErrClosed
+	default:
+	}
+
+	if !entry.registered {
+		a.controlWriteMu.Lock()
+		err = WriteUDPControl(a.control, socksAddr, entry.id)
+		a.controlWriteMu.Unlock()
+		if err != nil {
+			a.dropSendEntry(key, entry, err)
+			return 0, err
+		}
+		entry.registered = true
 	}
 
 	switch a.mode {
 	case udpModeStream:
-		stream := a.uniStreams[key]
+		stream := entry.stream
 		if stream == nil {
-			stream, err = a.parent.quicConn.OpenUniStreamSync(a.parent.ctx)
+			stream, err = a.parent.quicConn.OpenUniStreamSync(a.ctx)
 			if err != nil {
 				return 0, err
 			}
-			if err = WritePacketStreamHeader(stream, id); err != nil {
-				_ = stream.Close()
-				return 0, err
+			a.mu.Lock()
+			select {
+			case <-a.closed:
+				a.mu.Unlock()
+				stream.CancelWrite(0)
+				return 0, net.ErrClosed
+			default:
 			}
 			a.uniStreams[key] = stream
+			_ = stream.SetWriteDeadline(a.writeDeadlineTime.Load())
+			a.mu.Unlock()
+			entry.stream = stream
+			if err = WritePacketStreamHeader(stream, entry.id); err != nil {
+				a.resetSendStream(key, entry, stream)
+				return 0, err
+			}
+		} else {
+			a.mu.Lock()
+			_ = stream.SetWriteDeadline(a.writeDeadlineTime.Load())
+			a.mu.Unlock()
 		}
 		if err = WritePacketStreamPayload(stream, p); err != nil {
+			a.resetSendStream(key, entry, stream)
 			return 0, err
 		}
 	default:
-		packet, err := EncodeDatagram(id, p)
+		packet, err := EncodeDatagram(entry.id, p)
 		if err != nil {
 			return 0, err
 		}
@@ -166,6 +232,35 @@ func (a *association) WriteTo(p []byte, addr net.Addr) (n int, err error) {
 	return len(p), nil
 }
 
+func (a *association) dropSendEntry(key string, entry *sendEntry, err error) {
+	entry.failed = err
+	a.mu.Lock()
+	var id uint16
+	released := false
+	if a.sendIDs[key] == entry {
+		delete(a.sendIDs, key)
+		if _, ok := a.sendIDSet[entry.id]; ok {
+			delete(a.sendIDSet, entry.id)
+			id = entry.id
+			released = true
+		}
+	}
+	a.mu.Unlock()
+	if released {
+		a.parent.releaseSendIDs(map[uint16]struct{}{id: {}})
+	}
+}
+
+func (a *association) resetSendStream(key string, entry *sendEntry, stream *quic.SendStream) {
+	entry.stream = nil
+	a.mu.Lock()
+	if a.uniStreams[key] == stream {
+		delete(a.uniStreams, key)
+	}
+	a.mu.Unlock()
+	stream.CancelWrite(0)
+}
+
 func (a *association) Close() error {
 	a.closeOnce.Do(func() {
 		close(a.closed)
@@ -175,6 +270,7 @@ func (a *association) Close() error {
 }
 
 func (a *association) close() error {
+	a.cancel()
 	a.control.CancelRead(0)
 	_ = a.control.SetWriteDeadline(time.Now())
 
@@ -187,14 +283,29 @@ func (a *association) close() error {
 	for id := range a.recvIDSet {
 		recvIDSet[id] = struct{}{}
 	}
+	streams := make([]*quic.SendStream, 0, len(a.uniStreams))
 	for _, stream := range a.uniStreams {
-		_ = stream.Close()
+		streams = append(streams, stream)
 	}
+	clear(a.sendIDs)
+	clear(a.sendIDSet)
+	clear(a.recvIDSet)
+	clear(a.uniStreams)
 	a.mu.Unlock()
+
+	// CancelWrite unblocks any writer stalled on stream or connection flow
+	// control and aborts the streams being torn down with the association.
+	for _, stream := range streams {
+		stream.CancelWrite(0)
+	}
 
 	a.parent.releaseSendIDs(sendIDSet)
 	a.parent.removeRecvIDs(a, recvIDSet)
-	return a.control.Close()
+
+	a.controlWriteMu.Lock()
+	err := a.control.Close()
+	a.controlWriteMu.Unlock()
+	return err
 }
 
 func (a *association) LocalAddr() net.Addr {
@@ -203,8 +314,7 @@ func (a *association) LocalAddr() net.Addr {
 
 func (a *association) SetDeadline(t time.Time) error {
 	a.readDeadline.Set(t)
-	a.writeDeadline.Set(t)
-	return nil
+	return a.SetWriteDeadline(t)
 }
 
 func (a *association) SetReadDeadline(t time.Time) error {
@@ -213,7 +323,13 @@ func (a *association) SetReadDeadline(t time.Time) error {
 }
 
 func (a *association) SetWriteDeadline(t time.Time) error {
+	a.mu.Lock()
+	a.writeDeadlineTime.Store(t)
 	a.writeDeadline.Set(t)
+	for _, stream := range a.uniStreams {
+		_ = stream.SetWriteDeadline(t)
+	}
+	a.mu.Unlock()
 	return nil
 }
 

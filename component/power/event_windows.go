@@ -60,13 +60,16 @@ func NewEventListener(cb func(Type)) (func(), error) {
 	//  [in]  HANDLE        Recipient,
 	//  [out] PHPOWERNOTIFY RegistrationHandle
 	//);
-	_, _, err := powerRegisterSuspendResumeNotification.Call(
+	// The function returns ERROR_SUCCESS (0) on success; on failure the
+	// returned DWORD is the error code. Proc.Call's error result is just
+	// GetLastError and must not be used here.
+	ret, _, _ := powerRegisterSuspendResumeNotification.Call(
 		_DEVICE_NOTIFY_CALLBACK,
 		uintptr(unsafe.Pointer(&params)),
 		uintptr(unsafe.Pointer(&handle)),
 	)
-	if err != nil {
-		return nil, err
+	if ret != 0 {
+		return nil, windows.Errno(ret)
 	}
 
 	return func() {

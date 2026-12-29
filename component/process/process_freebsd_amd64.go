@@ -11,6 +11,18 @@ import (
 	"unsafe"
 
 	"github.com/Miku0139oao/aster-core/log"
+
+	"golang.org/x/sys/unix"
+)
+
+const (
+	// Layout of struct kinfo_proc on FreeBSD amd64: total size, offset of
+	// ki_pid, and offset of ki_start (struct timeval). The prefix up to
+	// ki_start is shared by the supported releases.
+	kinfoProcSize      = 0x440
+	kinfoProcPidOff    = 72
+	kinfoProcStartOff  = 336
+	kinfoProcStartSize = 16
 )
 
 // store process name for when dealing with multiple PROCESS-NAME rules
@@ -60,7 +72,8 @@ func findProcessName(network string, ip netip.Addr, srcPort int) (uint32, string
 }
 
 func getExecPathFromPID(pid uint32) (string, error) {
-	if path, ok := lookupPidPath(pid); ok {
+	start := processStartTime(pid)
+	if path, ok := lookupPidPath(pid, start); ok {
 		return path, nil
 	}
 	buf := make([]byte, 2048)
@@ -81,8 +94,26 @@ func getExecPathFromPID(pid uint32) (string, error) {
 	}
 
 	path := string(buf[:size-1])
-	storePidPath(pid, path)
+	storePidPath(pid, path, start)
 	return path, nil
+}
+
+// processStartTime returns the process start time as a unique per-instance
+// identity, or 0 when it cannot be queried or the kinfo_proc layout is unknown.
+func processStartTime(pid uint32) uint64 {
+	buf, err := unix.SysctlRaw("kern.proc.pid", int(pid))
+	if err != nil || len(buf) != kinfoProcSize {
+		return 0
+	}
+	if binary.LittleEndian.Uint32(buf[kinfoProcPidOff:]) != pid {
+		return 0
+	}
+	sec := int64(binary.LittleEndian.Uint64(buf[kinfoProcStartOff:]))
+	usec := int64(binary.LittleEndian.Uint64(buf[kinfoProcStartOff+8 : kinfoProcStartOff+kinfoProcStartSize]))
+	if sec <= 0 || usec < 0 || usec >= 1_000_000 {
+		return 0
+	}
+	return uint64(sec)*1_000_000 + uint64(usec)
 }
 
 func readNativeUint32(b []byte) uint32 {

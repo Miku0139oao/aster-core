@@ -35,6 +35,10 @@ type ruleProviderFingerprint struct {
 	sizeLimit    int64
 	payload      string
 	parse        uintptr
+	// parseKey identifies state captured by the parse function (for example
+	// candidate geodata settings bound during configuration parsing), so a
+	// provider is not reused with a parser bound to different state.
+	parseKey string
 }
 
 type reusableRuleProviderEntry struct {
@@ -161,6 +165,19 @@ type ruleProviderSchema struct {
 }
 
 func ParseRuleProvider(name string, mapping map[string]any, parse common.ParseRuleFunc, makeBundleFile func(pathInBundle string) resource.BundleFile) (P.RuleProvider, error) {
+	return parseRuleProvider(name, mapping, parse, "", makeBundleFile)
+}
+
+// ParseRuleProviderWithParseKey is like ParseRuleProvider but includes parseKey
+// in the provider reuse fingerprint. Callers that bind the parse function to
+// configuration state (for example candidate geodata settings while parsing a
+// config) pass a key describing that state so providers parsed with different
+// state are not reused.
+func ParseRuleProviderWithParseKey(name string, mapping map[string]any, parse common.ParseRuleFunc, parseKey string, makeBundleFile func(pathInBundle string) resource.BundleFile) (P.RuleProvider, error) {
+	return parseRuleProvider(name, mapping, parse, parseKey, makeBundleFile)
+}
+
+func parseRuleProvider(name string, mapping map[string]any, parse common.ParseRuleFunc, parseKey string, makeBundleFile func(pathInBundle string) resource.BundleFile) (P.RuleProvider, error) {
 	schema := &ruleProviderSchema{}
 	decoder := structure.NewDecoder(structure.Option{TagName: "provider", WeaklyTypedInput: true})
 	if err := decoder.Decode(mapping, schema); err != nil {
@@ -215,6 +232,7 @@ func ParseRuleProvider(name string, mapping map[string]any, parse common.ParseRu
 		interval:     schema.Interval,
 		sizeLimit:    schema.SizeLimit,
 		payload:      strings.Join(schema.Payload, "\x00"),
+		parseKey:     parseKey,
 	}
 	if parse != nil {
 		fp.parse = reflect.ValueOf(parse).Pointer()

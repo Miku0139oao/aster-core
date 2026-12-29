@@ -11,6 +11,7 @@ import (
 	"io"
 	"io/ioutil"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -81,6 +82,68 @@ type TCPConn struct {
 	opts gopacket.SerializeOptions
 }
 
+// Shared iptables rules are reference counted so that closing one connection
+// does not delete a DROP rule that other live connections still rely on.
+type iptablesRuleKey struct {
+	protocol iptables.Protocol
+	rule     string
+}
+
+var (
+	iptablesRuleRefsLock sync.Mutex
+	iptablesRuleRefs     = make(map[iptablesRuleKey]int)
+)
+
+// acquireIPTablesRule ensures the OUTPUT rule exists and records that conn
+// depends on it.
+func (conn *TCPConn) acquireIPTablesRule(protocol iptables.Protocol, rule []string) {
+	ipt, err := iptables.NewWithProtocol(protocol)
+	if err != nil {
+		return
+	}
+	key := iptablesRuleKey{protocol: protocol, rule: strings.Join(rule, "\x00")}
+	iptablesRuleRefsLock.Lock()
+	defer iptablesRuleRefsLock.Unlock()
+	exists, err := ipt.Exists("filter", "OUTPUT", rule...)
+	if err != nil {
+		return
+	}
+	if !exists {
+		if err = ipt.Append("filter", "OUTPUT", rule...); err != nil {
+			return
+		}
+	}
+	iptablesRuleRefs[key]++
+	if protocol == iptables.ProtocolIPv6 {
+		conn.ip6rule = rule
+		conn.ip6tables = ipt
+	} else {
+		conn.iprule = rule
+		conn.iptables = ipt
+	}
+}
+
+// releaseIPTablesRule drops one reference to the rule and deletes it once no
+// connection depends on it anymore.
+func (conn *TCPConn) releaseIPTablesRule(protocol iptables.Protocol, rule []string, ipt *iptables.IPTables) {
+	if ipt == nil || len(rule) == 0 {
+		return
+	}
+	key := iptablesRuleKey{protocol: protocol, rule: strings.Join(rule, "\x00")}
+	iptablesRuleRefsLock.Lock()
+	defer iptablesRuleRefsLock.Unlock()
+	count, ok := iptablesRuleRefs[key]
+	if !ok {
+		return
+	}
+	if count > 1 {
+		iptablesRuleRefs[key] = count - 1
+		return
+	}
+	delete(iptablesRuleRefs, key)
+	_ = ipt.Delete("filter", "OUTPUT", rule...)
+}
+
 // lockflow locks the flow table and apply function `f` to the entry, and create one if not exist
 func (conn *TCPConn) lockflow(addr net.Addr, f func(e *tcpFlow)) {
 	key := addr.String()
@@ -99,21 +162,24 @@ func (conn *TCPConn) lockflow(addr net.Addr, f func(e *tcpFlow)) {
 // clean expired flows
 func (conn *TCPConn) cleaner() {
 	ticker := time.NewTicker(time.Minute)
-	select {
-	case <-conn.die:
-		return
-	case <-ticker.C:
-		conn.flowsLock.Lock()
-		for k, v := range conn.flowTable {
-			if time.Now().Sub(v.ts) > expire {
-				if v.conn != nil {
-					setTTL(v.conn, 64)
-					v.conn.Close()
+	defer ticker.Stop()
+	for {
+		select {
+		case <-conn.die:
+			return
+		case <-ticker.C:
+			conn.flowsLock.Lock()
+			for k, v := range conn.flowTable {
+				if time.Since(v.ts) > expire {
+					if v.conn != nil {
+						setTTL(v.conn, 64)
+						v.conn.Close()
+					}
+					delete(conn.flowTable, k)
 				}
-				delete(conn.flowTable, k)
 			}
+			conn.flowsLock.Unlock()
 		}
-		conn.flowsLock.Unlock()
 	}
 }
 
@@ -217,9 +283,9 @@ func (conn *TCPConn) WriteTo(p []byte, addr net.Addr) (n int, err error) {
 	case <-conn.die:
 		return 0, io.EOF
 	default:
-		raddr, err := net.ResolveTCPAddr("tcp", addr.String())
-		if err != nil {
-			return 0, err
+		raddr, resolveErr := net.ResolveTCPAddr("tcp", addr.String())
+		if resolveErr != nil {
+			return 0, resolveErr
 		}
 
 		var lport int
@@ -264,11 +330,16 @@ func (conn *TCPConn) WriteTo(p []byte, addr net.Addr) (n int, err error) {
 			}
 
 			e.buf.Clear()
-			gopacket.SerializeLayers(e.buf, conn.opts, &e.tcpHeader, gopacket.Payload(p))
+			if err = gopacket.SerializeLayers(e.buf, conn.opts, &e.tcpHeader, gopacket.Payload(p)); err != nil {
+				return
+			}
 			if conn.tcpconn != nil {
 				_, err = e.handle.Write(e.buf.Bytes())
 			} else {
 				_, err = e.handle.WriteToIP(e.buf.Bytes(), &net.IPAddr{IP: raddr.IP})
+			}
+			if err != nil {
+				return
 			}
 			// increase seq in flow
 			e.seq += uint32(len(p))
@@ -308,12 +379,8 @@ func (conn *TCPConn) Close() error {
 		}
 
 		// delete iptable
-		if conn.iptables != nil {
-			conn.iptables.Delete("filter", "OUTPUT", conn.iprule...)
-		}
-		if conn.ip6tables != nil {
-			conn.ip6tables.Delete("filter", "OUTPUT", conn.ip6rule...)
-		}
+		conn.releaseIPTablesRule(iptables.ProtocolIPv4, conn.iprule, conn.iptables)
+		conn.releaseIPTablesRule(iptables.ProtocolIPv6, conn.ip6rule, conn.ip6tables)
 	})
 	return err
 }
@@ -412,7 +479,7 @@ func Dial(network, address string) (*TCPConn, error) {
 		}
 	}
 	if len(ifaceName) > 0 {
-		addr, err := dialer.LookupLocalAddrFromIfaceName(ifaceName, network, rAddrPort.Addr(), int(rAddrPort.Port()))
+		addr, err := dialer.LookupLocalAddrFromIfaceName(ifaceName, network, rAddrPort.Addr(), 0)
 		if err != nil {
 			return nil, err
 		}
@@ -430,6 +497,14 @@ func Dial(network, address string) (*TCPConn, error) {
 	// will hack this tcp connection for packet transmission
 	tcpconn, err := net.DialTCP(network, lTcpAddr, raddr)
 	if err != nil {
+		_ = handle.Close()
+		return nil, err
+	}
+
+	// iptables
+	if err = setTTL(tcpconn, 1); err != nil {
+		_ = tcpconn.Close()
+		_ = handle.Close()
 		return nil, err
 	}
 
@@ -448,34 +523,8 @@ func Dial(network, address string) (*TCPConn, error) {
 	go conn.captureFlow(handle, tcpconn.LocalAddr().(*net.TCPAddr).Port)
 	go conn.cleaner()
 
-	// iptables
-	err = setTTL(tcpconn, 1)
-	if err != nil {
-		return nil, err
-	}
-
-	if ipt, err := iptables.NewWithProtocol(iptables.ProtocolIPv4); err == nil {
-		rule := []string{"-m", "ttl", "--ttl-eq", "1", "-p", "tcp", "-d", raddr.IP.String(), "--dport", fmt.Sprint(raddr.Port), "-j", "DROP"}
-		if exists, err := ipt.Exists("filter", "OUTPUT", rule...); err == nil {
-			if !exists {
-				if err = ipt.Append("filter", "OUTPUT", rule...); err == nil {
-					conn.iprule = rule
-					conn.iptables = ipt
-				}
-			}
-		}
-	}
-	if ipt, err := iptables.NewWithProtocol(iptables.ProtocolIPv6); err == nil {
-		rule := []string{"-m", "hl", "--hl-eq", "1", "-p", "tcp", "-d", raddr.IP.String(), "--dport", fmt.Sprint(raddr.Port), "-j", "DROP"}
-		if exists, err := ipt.Exists("filter", "OUTPUT", rule...); err == nil {
-			if !exists {
-				if err = ipt.Append("filter", "OUTPUT", rule...); err == nil {
-					conn.ip6rule = rule
-					conn.ip6tables = ipt
-				}
-			}
-		}
-	}
+	conn.acquireIPTablesRule(iptables.ProtocolIPv4, []string{"-m", "ttl", "--ttl-eq", "1", "-p", "tcp", "-d", raddr.IP.String(), "--dport", fmt.Sprint(raddr.Port), "-j", "DROP"})
+	conn.acquireIPTablesRule(iptables.ProtocolIPv6, []string{"-m", "hl", "--hl-eq", "1", "-p", "tcp", "-d", raddr.IP.String(), "--dport", fmt.Sprint(raddr.Port), "-j", "DROP"})
 
 	// discard everything
 	go io.Copy(ioutil.Discard, tcpconn)
@@ -552,28 +601,8 @@ func Listen(network, address string) (*TCPConn, error) {
 	// iptables drop packets marked with TTL = 1
 	// TODO: what if iptables is not available, the next hop will send back ICMP Time Exceeded,
 	// is this still an acceptable behavior?
-	if ipt, err := iptables.NewWithProtocol(iptables.ProtocolIPv4); err == nil {
-		rule := []string{"-m", "ttl", "--ttl-eq", "1", "-p", "tcp", "--sport", fmt.Sprint(laddr.Port), "-j", "DROP"}
-		if exists, err := ipt.Exists("filter", "OUTPUT", rule...); err == nil {
-			if !exists {
-				if err = ipt.Append("filter", "OUTPUT", rule...); err == nil {
-					conn.iprule = rule
-					conn.iptables = ipt
-				}
-			}
-		}
-	}
-	if ipt, err := iptables.NewWithProtocol(iptables.ProtocolIPv6); err == nil {
-		rule := []string{"-m", "hl", "--hl-eq", "1", "-p", "tcp", "--sport", fmt.Sprint(laddr.Port), "-j", "DROP"}
-		if exists, err := ipt.Exists("filter", "OUTPUT", rule...); err == nil {
-			if !exists {
-				if err = ipt.Append("filter", "OUTPUT", rule...); err == nil {
-					conn.ip6rule = rule
-					conn.ip6tables = ipt
-				}
-			}
-		}
-	}
+	conn.acquireIPTablesRule(iptables.ProtocolIPv4, []string{"-m", "ttl", "--ttl-eq", "1", "-p", "tcp", "--sport", fmt.Sprint(laddr.Port), "-j", "DROP"})
+	conn.acquireIPTablesRule(iptables.ProtocolIPv6, []string{"-m", "hl", "--hl-eq", "1", "-p", "tcp", "--sport", fmt.Sprint(laddr.Port), "-j", "DROP"})
 
 	// discard everything in original connection
 	go func() {

@@ -78,8 +78,7 @@ func disableRules(w http.ResponseWriter, r *http.Request) {
 	// key: rule index, value: disabled
 	var payload map[int]bool
 	if err := decodeRequestJSON(w, r, &payload); err != nil {
-		render.Status(r, http.StatusBadRequest)
-		render.JSON(w, r, ErrBadRequest)
+		writeDecodeJSONError(w, r, err)
 		return
 	}
 

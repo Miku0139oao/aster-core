@@ -88,14 +88,17 @@ func (r *KeyMethod2Record) MarshalClient() ([]byte, error) {
 }
 
 func ParseServerKeyMethod2Record(packet []byte) (*KeyMethod2Record, error) {
-	if len(packet) < 4+1+keySourceRandomSize*2 {
-		return nil, errors.New("key method 2 packet too short")
-	}
-	if binary.BigEndian.Uint32(packet[:4]) != 0 {
+	// Validate the fixed prefix as soon as it is available so non-key-method
+	// control strings (for example AUTH_FAILED) fail fast instead of looking
+	// like a truncated record.
+	if len(packet) >= 4 && binary.BigEndian.Uint32(packet[:4]) != 0 {
 		return nil, errors.New("invalid key method 2 prefix")
 	}
-	if packet[4]&0x0f != KeyMethod2 {
+	if len(packet) >= 5 && packet[4]&0x0f != KeyMethod2 {
 		return nil, fmt.Errorf("unsupported key method %d", packet[4])
+	}
+	if len(packet) < 4+1+keySourceRandomSize*2 {
+		return nil, errKeyMethodTruncated
 	}
 	offset := 5
 	record := &KeyMethod2Record{}
@@ -247,7 +250,12 @@ func readOpenVPNString(packet []byte, offset int) (string, int, error) {
 	return string(raw), offset, nil
 }
 
-var ioStringEOF = errors.New("openvpn string truncated")
+var (
+	ioStringEOF = errors.New("openvpn string truncated")
+	// errKeyMethodTruncated reports that a key method 2 record did not yet
+	// contain the fixed header; more TLS data may complete it.
+	errKeyMethodTruncated = errors.New("key method 2 packet too short")
+)
 
 func openvpnPRF(secret []byte, label string, clientSeed, serverSeed, clientSession, serverSession []byte, out []byte) error {
 	seed := make([]byte, 0, len(label)+len(clientSeed)+len(serverSeed)+len(clientSession)+len(serverSession))

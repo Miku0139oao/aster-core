@@ -2,6 +2,8 @@ package inbound
 
 import (
 	"fmt"
+	"net"
+	"net/netip"
 	"strings"
 	"testing"
 
@@ -46,6 +48,34 @@ func TestParseSocksAddrDomainLengthsBoundaryPorts(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// TestPrefixSettersCopyInput ensures listener accept loops observe the prefix
+// sets that were passed to the setters even if the caller reuses its slice.
+func TestPrefixSettersCopyInput(t *testing.T) {
+	allowed := []netip.Prefix{netip.MustParsePrefix("192.168.0.0/16")}
+	disallowed := []netip.Prefix{netip.MustParsePrefix("192.168.1.0/24")}
+	skipAuth := []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")}
+	SetAllowedIPs(allowed)
+	SetDisAllowedIPs(disallowed)
+	SetSkipAuthPrefixes(skipAuth)
+
+	allowed[0] = netip.MustParsePrefix("10.0.0.0/8")
+	disallowed[0] = netip.MustParsePrefix("0.0.0.0/0")
+	skipAuth[0] = netip.MustParsePrefix("192.168.0.0/16")
+
+	if !IsRemoteAddrDisAllowed(&net.TCPAddr{IP: net.IPv4(192, 168, 2, 1), Port: 80}) {
+		t.Fatal("expected allowed address to pass")
+	}
+	if IsRemoteAddrDisAllowed(&net.TCPAddr{IP: net.IPv4(10, 1, 1, 1), Port: 80}) {
+		t.Fatal("mutating the input slice changed the allowed prefixes")
+	}
+	if !SkipAuthRemoteAddress("10.1.1.1:80") {
+		t.Fatal("mutating the input slice changed the skip-auth prefixes")
+	}
+	if SkipAuthRemoteAddress("192.168.3.1:80") {
+		t.Fatal("mutating the input slice added an unexpected skip-auth prefix")
 	}
 }
 

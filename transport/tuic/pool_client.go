@@ -103,6 +103,7 @@ func (t *PoolClient) getClient(udp bool) (Client, error) {
 		clientsMutex = &t.udpClientsMutex
 	}
 	var bestClient Client
+	var bestStreams int64
 
 	func() {
 		clientsMutex.Lock()
@@ -115,18 +116,21 @@ func (t *PoolClient) getClient(udp bool) (Client, error) {
 				it = next
 				continue
 			}
-			if bestClient == nil {
+			// A negative count is treated as zero so a stale counter can never
+			// win the selection or block eviction.
+			streams := client.OpenStreams()
+			if streams < 0 {
+				streams = 0
+			}
+			if bestClient == nil || streams < bestStreams {
 				bestClient = client
-			} else {
-				if client.OpenStreams() < bestClient.OpenStreams() {
-					bestClient = client
-				}
+				bestStreams = streams
 			}
 			it = it.Next()
 		}
 		for it := clients.Front(); it != nil; {
 			client := it.Value
-			if client != bestClient && client.OpenStreams() == 0 && time.Now().Sub(client.LastVisited()) > 30*time.Minute {
+			if client != bestClient && client.OpenStreams() <= 0 && time.Now().Sub(client.LastVisited()) > 30*time.Minute {
 				client.Close()
 				next := it.Next()
 				clients.Remove(it)

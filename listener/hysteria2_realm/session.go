@@ -3,6 +3,7 @@ package hysteria2_realm
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"regexp"
 	"sync"
@@ -82,6 +83,14 @@ func randToken() string {
 	var b [16]byte
 	_, _ = rand.Read(b[:])
 	return hex.EncodeToString(b[:])
+}
+
+// logSessionID returns a short, non-reversible identifier derived from the
+// session token for use in debug logs. The session token itself is a bearer
+// credential and must not be logged.
+func logSessionID(id string) string {
+	sum := sha256.Sum256([]byte(id))
+	return hex.EncodeToString(sum[:4])
 }
 
 func (s *server) getSessionByToken(token string) *session {
@@ -204,7 +213,7 @@ func (s *server) reaper(ctx context.Context) {
 			s.mu.Unlock()
 			for _, sess := range expired {
 				if s.removeExpiredSession(sess, now) {
-					debugf("session expired realm=%s session=%s", sess.realmID, sess.id)
+					debugf("session expired realm=%s session=%s", sess.realmID, logSessionID(sess.id))
 				}
 			}
 		}

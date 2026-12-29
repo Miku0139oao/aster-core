@@ -58,7 +58,14 @@ func (a *ASN) GetASN() string {
 }
 
 func NewIPASN(asn string, adapter string, isSrc, noResolveIP bool) (*ASN, error) {
-	if err := geodata.InitASN(); err != nil {
+	return NewIPASNWithSettings(geodata.CurrentSettings(), asn, adapter, isSrc, noResolveIP)
+}
+
+// NewIPASNWithSettings builds an IP-ASN rule initializing the ASN database
+// with the given settings. Configuration parsing passes the candidate settings
+// here so parsing never depends on (or publishes) live globals.
+func NewIPASNWithSettings(settings geodata.Settings, asn string, adapter string, isSrc, noResolveIP bool) (*ASN, error) {
+	if err := settings.InitASN(); err != nil {
 		log.Errorln("can't initial ASN: %s", err)
 		return nil, err
 	}

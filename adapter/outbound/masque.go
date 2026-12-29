@@ -132,6 +132,13 @@ func NewMasque(option MasqueOption) (*Masque, error) {
 	if err := option.IPStack.validate(); err != nil {
 		return nil, err
 	}
+	uri := option.URI
+	if uri == "" {
+		uri = masque.ConnectURI
+	}
+	if _, err := masque.ParseConnectURI(uri); err != nil {
+		return nil, fmt.Errorf("invalid masque uri: %w", err)
+	}
 	outbound := &Masque{
 		Base: NewBase(BaseOption{
 			Name:         option.Name,
@@ -175,10 +182,6 @@ func NewMasque(option MasqueOption) (*Masque, error) {
 
 	l4proxy := option.Network == "h3-l4proxy"
 
-	uri := option.URI
-	if uri == "" {
-		uri = masque.ConnectURI
-	}
 	outbound.uri = uri
 
 	sni := option.SNI
@@ -355,6 +358,9 @@ func (w *Masque) run(ctx context.Context) error {
 }
 
 func (w *Masque) startLocked(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if !w.runDevice.Load() {
 		err := w.tunDevice.Start()
 		if err != nil {
@@ -363,8 +369,12 @@ func (w *Masque) startLocked(ctx context.Context) error {
 		w.runDevice.Store(true)
 	}
 	// One long-lived TUN reader for the Masque lifetime. Closing the stack in
-	// Close unblocks it so it returns its pooled buffer.
-	w.tunReaderOnce.Do(w.startTunReader)
+	// Close unblocks it so it returns its pooled buffer. The WaitGroup Add
+	// happens under runLock so it is ordered before Close's Wait.
+	w.tunReaderOnce.Do(func() {
+		w.tunReaderWG.Add(1)
+		w.startTunReader()
+	})
 
 	var pc net.PacketConn
 	var closer io.Closer
@@ -448,7 +458,6 @@ func (w *Masque) cleanupGeneration(gen *masqueTunnel) {
 }
 
 func (w *Masque) startTunReader() {
-	w.tunReaderWG.Add(1)
 	go func() {
 		defer w.tunReaderWG.Done()
 		buf := pool.Get(pool.UDPBufferSize)
@@ -505,6 +514,10 @@ func (w *Masque) Close() error {
 		gen.runCancel()
 		w.cleanupGeneration(gen)
 	}
+	// Serialize with startLocked: a handshake goroutine that outlived its
+	// DialContext call may still be starting the TUN stack or its reader.
+	_ = w.runLock.Acquire(context.Background(), 1)
+	defer w.runLock.Release(1)
 	if w.tunDevice != nil {
 		_ = w.tunDevice.Close()
 		w.tunReaderWG.Wait()

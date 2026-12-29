@@ -175,6 +175,7 @@ func (m *mirrorConn) c2sWorker() {
 	}
 
 	go m.recordWriter(serverWriter, m.c2sInsert, m.onC2SMessageTx, true)
+	changeCipherSpecSeen := false
 	explicitNonceSessionAndChangeCipherSpecWasLastMessage := false
 	for m.ctx.Err() == nil {
 		rec, raw, err := readRecord(clientReader)
@@ -208,11 +209,16 @@ func (m *mirrorConn) c2sWorker() {
 			m.cancel()
 			return
 		}
-		if rec.recordType == recordTypeChangeCipherSpec && m.tls12Explicit {
-			explicitNonceSessionAndChangeCipherSpecWasLastMessage = true
+		if rec.recordType == recordTypeChangeCipherSpec {
+			// A TLS 1.2 handshake completes with Finished, a handshake record
+			// following the peer's ChangeCipherSpec; track that separately from
+			// the explicit-nonce cipher suite flag so non-explicit TLS 1.2
+			// carriers become ready as well.
+			changeCipherSpecSeen = true
+			explicitNonceSessionAndChangeCipherSpecWasLastMessage = m.tls12Explicit
 			continue
 		}
-		if rec.recordType == recordTypeApplicationData || rec.recordType == recordTypeHandshake && explicitNonceSessionAndChangeCipherSpecWasLastMessage {
+		if rec.recordType == recordTypeApplicationData || rec.recordType == recordTypeHandshake && changeCipherSpecSeen {
 			m.c2sReadyOnce.Do(func() {
 				close(m.c2sReady)
 			})
@@ -253,6 +259,7 @@ func (m *mirrorConn) s2cWorker() {
 	}
 
 	go m.recordWriter(clientWriter, m.s2cInsert, m.onS2CMessageTx, false)
+	changeCipherSpecSeen := false
 	explicitNonceSessionAndChangeCipherSpecWasLastMessage := false
 	for m.ctx.Err() == nil {
 		rec, raw, err := readRecord(serverReader)
@@ -278,11 +285,12 @@ func (m *mirrorConn) s2cWorker() {
 			m.cancel()
 			return
 		}
-		if rec.recordType == recordTypeChangeCipherSpec && m.tls12Explicit {
-			explicitNonceSessionAndChangeCipherSpecWasLastMessage = true
+		if rec.recordType == recordTypeChangeCipherSpec {
+			changeCipherSpecSeen = true
+			explicitNonceSessionAndChangeCipherSpecWasLastMessage = m.tls12Explicit
 			continue
 		}
-		if rec.recordType == recordTypeApplicationData || rec.recordType == recordTypeHandshake && explicitNonceSessionAndChangeCipherSpecWasLastMessage {
+		if rec.recordType == recordTypeApplicationData || rec.recordType == recordTypeHandshake && changeCipherSpecSeen {
 			m.s2cReadyOnce.Do(func() {
 				close(m.s2cReady)
 			})
@@ -354,7 +362,7 @@ func peekFirstHandshakeRecord(buffer []byte) (*record, int, int, error) {
 		return nil, 0, 0, errors.New("tlsmirror: unexpected first tls record version")
 	}
 	length := int(buffer[3])<<8 | int(buffer[4])
-	if length > maxTLSRecordPayload {
+	if length > maxTLSRecordFragment {
 		return nil, 0, 0, errors.New("tlsmirror: tls record is too large")
 	}
 	processed := 5 + length

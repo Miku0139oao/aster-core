@@ -349,6 +349,26 @@ func TestSnellClientIDValidation(t *testing.T) {
 	}
 }
 
+func TestSnellHostLengthValidation(t *testing.T) {
+	maxHost := string(bytes.Repeat([]byte{'h'}, 255))
+	conn := &bufferConn{}
+	if err := WriteHeader(conn, maxHost, 443, Version4, false, nil); err != nil {
+		t.Fatalf("TCP header rejected a 255-byte host: %v", err)
+	}
+	if got := conn.Bytes()[3]; got != 0xff {
+		t.Fatalf("TCP host length = %d, want 255", got)
+	}
+
+	oversizedHost := string(bytes.Repeat([]byte{'h'}, 256))
+	raw := &bufferConn{}
+	if err := WriteHeader(raw, oversizedHost, 443, Version4, false, nil); err == nil {
+		t.Fatal("TCP header accepted a host longer than 255 bytes")
+	}
+	if raw.Len() != 0 {
+		t.Fatalf("oversized host should not be written, got %d bytes", raw.Len())
+	}
+}
+
 func TestSnellEmptyClientIDRemainsCompatible(t *testing.T) {
 	tcpConn := &bufferConn{}
 	if err := WriteHeader(tcpConn, "example.com", 443, Version6, true, nil); err != nil {

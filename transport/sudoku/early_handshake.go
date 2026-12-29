@@ -261,7 +261,9 @@ func processEarlyClientPayloadForTable(cfg EarlyCodecConfig, tables []*sudokuobf
 	}
 
 	userHash := hex.EncodeToString(ch.UserHash[:])
-	if allowReplay != nil && !allowReplay(userHash, ch.Nonce, time.Now()) {
+	// Replay state is keyed by server key material rather than the client-supplied
+	// UserHash, which would let one peer grow the replay user map without bound.
+	if allowReplay != nil && !allowReplay(replayIdentityKey(cfg.PSK), ch.Nonce, time.Now()) {
 		return nil, fmt.Errorf("replay detected")
 	}
 	resolvedTable, err := ResolveClientHelloTable(table, tables, ch)

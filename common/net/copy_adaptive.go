@@ -50,8 +50,8 @@ func copyFeatureAware(originDestination io.Writer, originSource io.Reader) (n in
 		replaceableReader, isReaderPossiblyReplaceable := source.(network.ReaderPossiblyReplaceable)
 		replaceableWriter, isWriterPossiblyReplaceable := destination.(network.WriterPossiblyReplaceable)
 		if possibly != 0 &&
-			(isReaderPossiblyReplaceable && replaceableReader.ReaderPossiblyReplaceable()) ||
-			(isWriterPossiblyReplaceable && replaceableWriter.WriterPossiblyReplaceable()) {
+			((isReaderPossiblyReplaceable && replaceableReader.ReaderPossiblyReplaceable()) ||
+				(isWriterPossiblyReplaceable && replaceableWriter.WriterPossiblyReplaceable())) {
 			possibly--
 			var onceN int64
 			onceN, err = bufio.CopyExtendedOnce(destination, source, readCounters, writeCounters)

@@ -89,3 +89,39 @@ func TestUDPRelayRelaysDatagramsWhenUsersUnset(t *testing.T) {
 		t.Fatal("SOCKS5 UDP datagram was not relayed when no authentication is configured")
 	}
 }
+
+func TestUDPRelayReevaluatesAuthenticationAtRuntime(t *testing.T) {
+	store := authStore.NewAuthStore(nil)
+	tunnel := newCountingUDPTunnel()
+	l, err := NewUDPWithConfig(LC.AuthServer{
+		Enable:    true,
+		Listen:    "127.0.0.1:0",
+		AuthStore: store,
+	}, inbound.NewListenConfig(), tunnel)
+	require.NoError(t, err)
+	defer l.Close()
+
+	// Adding users on a config reload must make the live UDP listener drop datagrams.
+	authenticator := auth.NewAuthenticator([]auth.AuthUser{{User: "alice", Pass: "secret"}})
+	require.NotNil(t, authenticator)
+	store.SetAuthenticator(authenticator)
+	sendSocksUDPDatagram(t, l.Address())
+
+	select {
+	case packet := <-tunnel.packets:
+		packet.Drop()
+		t.Fatal("unauthenticated SOCKS5 UDP datagram was relayed after authentication was enabled at runtime")
+	case <-time.After(250 * time.Millisecond):
+	}
+
+	// Removing users must make the same listener relay datagrams again.
+	store.SetAuthenticator(nil)
+	sendSocksUDPDatagram(t, l.Address())
+
+	select {
+	case packet := <-tunnel.packets:
+		packet.Drop()
+	case <-time.After(2 * time.Second):
+		t.Fatal("SOCKS5 UDP datagram was not relayed after authentication was disabled at runtime")
+	}
+}

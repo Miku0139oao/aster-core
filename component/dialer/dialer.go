@@ -61,10 +61,16 @@ func DialContextTo(ctx context.Context, network string, destination netip.Addr, 
 			return nil, ErrorNoIpAddress
 		}
 	case "tcp6", "udp6":
+		if resolver.DisableIPv6() {
+			return nil, fmt.Errorf("dns resolve failed: %w", resolver.ErrIPv6Disabled)
+		}
 		if !dest.Is6() {
 			return nil, ErrorNoIpAddress
 		}
 	case "tcp", "udp":
+		if resolver.DisableIPv6() && !dest.Is4() {
+			return nil, fmt.Errorf("dns resolve failed: %w", resolver.ErrIPVersion)
+		}
 	default:
 		return nil, ErrorInvalidedNetworkStack
 	}

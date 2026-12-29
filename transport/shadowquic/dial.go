@@ -44,7 +44,7 @@ func DialQuic(ctx context.Context, address string, opts []dialer.Option, pDialer
 				_ = packetConn.Close()
 				return nil, err
 			}
-			if err := monitorJLSAuth(quicConn, packetConn, tlsConf, monitorAuthEarly); err != nil {
+			if err := monitorJLSAuth(ctx, quicConn, packetConn, tlsConf, monitorAuthEarly); err != nil {
 				return nil, err
 			}
 			return quicNetConn{Conn: quicConn, pc: packetConn}, nil
@@ -68,7 +68,7 @@ func jlsMonitorAuthEarly(address string, early bool) bool {
 	return early
 }
 
-func monitorJLSAuth(quicConn *quic.Conn, packetConn net.PacketConn, tlsConf *tls.Config, early bool) error {
+func monitorJLSAuth(ctx context.Context, quicConn *quic.Conn, packetConn net.PacketConn, tlsConf *tls.Config, early bool) error {
 	if tlsConf == nil || tlsConf.JLSConfig == nil || !tlsConf.JLSConfig.Enable {
 		return nil
 	}
@@ -83,8 +83,26 @@ func monitorJLSAuth(quicConn *quic.Conn, packetConn net.PacketConn, tlsConf *tls
 		if checkAuth() {
 			return nil
 		}
-		closeConn()
-		return tls.ErrJLSAuthFailed
+		// DialEarly can return as soon as a cached session ticket is resumed,
+		// before the server's ServerHello has been processed and JLS auth is
+		// known. Wait for the handshake to complete so a hostname target with
+		// 0-RTT resumption is not rejected before it can authenticate.
+		// The QUIC connection is created without the dial context, so it must
+		// be torn down explicitly when the dial context is done.
+		select {
+		case <-quicConn.HandshakeComplete():
+			if checkAuth() {
+				return nil
+			}
+			closeConn()
+			return tls.ErrJLSAuthFailed
+		case <-ctx.Done():
+			closeConn()
+			return context.Cause(ctx)
+		case <-quicConn.Context().Done():
+			closeConn()
+			return context.Cause(quicConn.Context())
+		}
 	}
 	go func() {
 		select {

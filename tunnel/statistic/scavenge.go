@@ -15,15 +15,45 @@ const DefaultIdleMemoryScavengeIdle = 5 * time.Minute
 // SetIdleMemoryScavenge arms or disarms the idle scavenger. idle is ignored
 // when enabled is false. A non-positive idle uses DefaultIdleMemoryScavengeIdle.
 // The scavenger is off by default: it is an explicit GC intervention.
+//
+// Re-enabling the scavenger or changing its idle interval re-arms the one-shot
+// scavenged flag. If the manager is already idle, the idle timer restarts from
+// now so the new interval is measured from the reconfiguration instead of
+// being blocked by a previous scavenge.
 func (m *Manager) SetIdleMemoryScavenge(enabled bool, idle time.Duration) {
-	m.scavengeEnabled.Store(enabled)
+	wasEnabled := m.scavengeEnabled.Swap(enabled)
 	if !enabled {
 		return
 	}
 	if idle <= 0 {
 		idle = DefaultIdleMemoryScavengeIdle
 	}
-	m.scavengeIdleNs.Store(int64(idle))
+	previousIdle := m.scavengeIdleNs.Swap(int64(idle))
+	if wasEnabled && previousIdle == int64(idle) {
+		return
+	}
+	m.rearmIdleScavenge()
+}
+
+// rearmIdleScavenge clears the one-shot scavenged flag and, when the manager is
+// already idle, restarts the idle timer from now. An idle timer that was never
+// armed stays disarmed so the scavenger does not run before any connection has
+// closed.
+func (m *Manager) rearmIdleScavenge() {
+	m.scavenged.Store(false)
+	if m.connections.Size() != 0 {
+		return
+	}
+	now := time.Now().UnixNano()
+	for {
+		current := m.idleSinceNs.Load()
+		if current == 0 {
+			return
+		}
+		if m.idleSinceNs.CompareAndSwap(current, now) {
+			return
+		}
+	}
 }
 
 func (m *Manager) markBusy() {

@@ -15,6 +15,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Miku0139oao/aster-core/log"
+
 	"golang.org/x/time/rate"
 )
 
@@ -448,13 +450,17 @@ func (m *Manager) configure(config *Config) error {
 
 	oldRuntime.retireRecords()
 	m.mu.Lock()
+	// Hold reportsMu for writing from the fresh snapshot below through the
+	// runtime swap below. Open records connection counts into m.reports based
+	// on the runtime it loaded; with this lock any concurrent Open either lands
+	// in the old map before the snapshot (and is carried into the new map) or
+	// observes the swapped runtime and skips its stale write.
+	m.reportsMu.Lock()
 	if stage.reuseStore && stage.config != nil {
 		// Series created by Record after prepareConfiguration cloned the map
 		// must survive the swap; re-snapshot the live map and apply the same
 		// orphan/limit policy used during preparation.
-		m.reportsMu.RLock()
 		freshReports := cloneReportMap(m.reports)
-		m.reportsMu.RUnlock()
 		pruneStagedOrphanReportSeries(freshReports, stage.config.Reports.OrphanRetention, m.now().Unix(), stage.runtime.policies)
 		limitStagedReports(freshReports)
 		stage.reports = freshReports
@@ -464,9 +470,7 @@ func (m *Manager) configure(config *Config) error {
 	m.store = stage.store
 	m.syncStoreMetricsLocked()
 	m.states = stage.states
-	m.reportsMu.Lock()
 	m.reports = stage.reports
-	m.reportsMu.Unlock()
 	m.lastCheckpoint.Store(stage.checkpoint)
 	if stage.reuseStore && stage.store != nil {
 		stage.store.mu.Lock()
@@ -485,6 +489,7 @@ func (m *Manager) configure(config *Config) error {
 	generation := m.revision.Add(1)
 	stage.runtime.generation = generation
 	m.runtime.Store(stage.runtime)
+	m.reportsMu.Unlock()
 	if stage.reusePortal {
 		if stage.portal != nil && stage.config != nil {
 			stage.portal.setConfig(stage.config.Portal)
@@ -639,7 +644,9 @@ func (m *Manager) bindSession(runtime *runtimeState, flow Flow) *sessionBinding 
 		haveRule      bool
 		first         *runtimePolicy
 		matched       []*runtimePolicy
+		crossed       bool
 	)
+	now := m.now()
 	for _, policy := range runtime.policies {
 		if !policy.spec.Enabled {
 			continue
@@ -651,7 +658,9 @@ func (m *Manager) bindSession(runtime *runtimeState, flow Flow) *sessionBinding 
 		if !policyMatches(policy.spec, flow, canonicalRule) {
 			continue
 		}
-		policy.refreshQuota(m.now())
+		if policy.refreshQuota(now) {
+			crossed = true
+		}
 		policy.state.Active.Add(1)
 		if first == nil {
 			first = policy
@@ -674,6 +683,9 @@ func (m *Manager) bindSession(runtime *runtimeState, flow Flow) *sessionBinding 
 			binding.reportKeys = first.singletonKeys
 		}
 		binding.initFlags()
+		if crossed {
+			m.reportQuotaCross(binding, now)
+		}
 		return binding
 	}
 	binding.policies = matched
@@ -686,7 +698,22 @@ func (m *Manager) bindSession(runtime *runtimeState, flow Flow) *sessionBinding 
 		binding.reportKeys = reportKeys(binding.dimensions)
 	}
 	binding.initFlags()
+	if crossed {
+		m.reportQuotaCross(binding, now)
+	}
 	return binding
+}
+
+// reportQuotaCross accounts for a false-to-true over-quota transition observed
+// while binding a session, for example after a policy reload lowered the
+// quota. runtimePolicy.refreshQuota already incremented the policy counter;
+// this records the event on the binding's report series and requests a flush.
+func (m *Manager) reportQuotaCross(binding *sessionBinding, now time.Time) {
+	m.dirty.Store(true)
+	if len(binding.reportKeys) > 0 {
+		m.recordReportExceededBinding(binding, now)
+	}
+	m.requestFlush()
 }
 
 func releaseSessionBinding(binding *sessionBinding) {
@@ -710,8 +737,9 @@ func (m *Manager) Open(flow Flow) *Session {
 		gateShard: m.nextSessionShard.Add(1),
 	}
 	session.binding.Store(binding)
-	session.noteCountedReportKeys(binding.reportKeys)
-	m.recordReportConnections(binding.reportKeys, 1)
+	if m.recordReportConnections(runtime, binding.reportKeys, 1) {
+		session.noteCountedReportKeys(binding.reportKeys)
+	}
 	return session
 }
 
@@ -758,7 +786,14 @@ func (s *Session) currentBinding() *sessionBinding {
 	s.binding.Store(next)
 	releaseSessionBinding(previous)
 	if added := s.noteCountedReportKeys(next.reportKeys); len(added) > 0 {
-		s.manager.recordReportConnections(added, 1)
+		if !s.manager.recordReportConnections(next.runtime, added, 1) {
+			// A configure swap replaced the reports map and runtime after next
+			// was bound; leave these keys uncounted so the next rebind retries
+			// them against the new runtime.
+			for _, key := range added {
+				delete(s.countedReportKeys, key)
+			}
+		}
 	}
 	return next
 }
@@ -817,7 +852,7 @@ func (s *Session) Wait(ctx context.Context, direction Direction, bytes int) erro
 	now := s.manager.now()
 	for _, policy := range binding.policies {
 		if policy.state.OverQuota.Load() {
-			policy.refreshQuota(now)
+			s.manager.refreshQuota(policy, now)
 		}
 		limiter := policy.limiter(direction)
 		if limiter == nil {
@@ -875,7 +910,7 @@ func (s *Session) AllowPacket(direction Direction, bytes int) bool {
 	if len(binding.policies) == 1 {
 		policy := binding.policies[0]
 		if policy.state.OverQuota.Load() {
-			policy.refreshQuota(now)
+			s.manager.refreshQuota(policy, now)
 		}
 		limiter := policy.limiter(direction)
 		if limiter == nil {
@@ -892,7 +927,7 @@ func (s *Session) AllowPacket(direction Direction, bytes int) bool {
 	}
 	for _, policy := range binding.policies {
 		if policy.state.OverQuota.Load() {
-			policy.refreshQuota(now)
+			s.manager.refreshQuota(policy, now)
 		}
 		limiter := policy.limiter(direction)
 		if limiter == nil {
@@ -951,10 +986,14 @@ func (s *Session) Record(direction Direction, bytes int64) {
 	}
 }
 
-func (p *runtimePolicy) refreshQuota(now time.Time) {
+// refreshQuota recomputes the over-quota flag after pruning expired buckets
+// when due. It returns true when the policy crossed from under quota to over
+// quota and accounts that transition the same way runtimePolicy.record does by
+// incrementing the policy's ExceededEvents counter under state.mu.
+func (p *runtimePolicy) refreshQuota(now time.Time) bool {
 	if p.bucketWidthSecs <= 0 {
 		p.state.OverQuota.Store(false)
-		return
+		return false
 	}
 	state := p.state
 	state.mu.Lock()
@@ -969,8 +1008,61 @@ func (p *runtimePolicy) refreshQuota(now time.Time) {
 		changed = p.pruneBucketsLocked(state, cutoff)
 	}
 	over := quotaExceeded(p.spec.Quota, state.rolling)
-	if state.OverQuota.Swap(over) != over || changed {
+	previous := state.OverQuota.Swap(over)
+	if over && !previous {
+		state.Counters.ExceededEvents++
+	}
+	if previous != over || changed {
 		state.dirtySeq++
+	}
+	return over && !previous
+}
+
+// refreshQuota refreshes p's over-quota state outside the record path (Status,
+// session binding, limiter checks) and accounts for a false-to-true transition,
+// for example when a reload lowered the quota while counters were retained. The
+// policy counter and dirty sequence are updated by runtimePolicy.refreshQuota;
+// this records the event on the policy's existing report series, marks the
+// manager dirty and requests a flush so the episode is counted like a crossing
+// observed by runtimePolicy.record.
+func (m *Manager) refreshQuota(p *runtimePolicy, now time.Time) bool {
+	if !p.refreshQuota(now) {
+		return false
+	}
+	m.dirty.Store(true)
+	m.recordReportExceededForPolicy(p, now)
+	m.requestFlush()
+	return true
+}
+
+// recordReportExceededForPolicy adds an exceeded event to every existing report
+// series that includes p's dimension, including pair series (a|b). It is used
+// when the quota transition happens outside a session binding, where the
+// exact binding keys are not available.
+func (m *Manager) recordReportExceededForPolicy(p *runtimePolicy, now time.Time) {
+	runtime := m.runtime.Load()
+	if runtime == nil || runtime.config == nil || !runtime.config.Reports.Enabled {
+		return
+	}
+	hour := now.Unix() / 3600 * 3600
+	updated := now.Unix()
+	dimension := p.dimension
+	m.reportsMu.RLock()
+	defer m.reportsMu.RUnlock()
+	for key, series := range m.reports {
+		if key != dimension {
+			left, right, paired := strings.Cut(key, "|")
+			if !paired || (left != dimension && right != dimension) {
+				continue
+			}
+		}
+		series.mu.Lock()
+		counters := series.Hourly[hour]
+		counters.ExceededEvents++
+		series.Hourly[hour] = counters
+		series.Updated = updated
+		series.dirtySeq++
+		series.mu.Unlock()
 	}
 }
 
@@ -1102,7 +1194,7 @@ func (m *Manager) Status() Status {
 		Policies:          []PolicyStatus{},
 	}
 	for _, runtimePolicy := range runtime.policies {
-		runtimePolicy.refreshQuota(m.now())
+		m.refreshQuota(runtimePolicy, m.now())
 		state := runtimePolicy.state
 		state.mu.Lock()
 		item := PolicyStatus{Policy: runtimePolicy.spec, Counters: state.Counters, Rolling: state.rolling, Active: state.Active.Load(), OverQuota: state.OverQuota.Load(), LastUpdated: state.LastUpdated, LastReset: state.LastReset, Generation: state.Generation}
@@ -1179,6 +1271,10 @@ func (m *Manager) requestFlush() {
 	}
 }
 
+// flusherErrorLogInterval rate-limits checkpoint failure logging so a persistent
+// error (store limit, read-only flash) is visible without flooding the log.
+const flusherErrorLogInterval = time.Minute
+
 func (m *Manager) startFlusher(interval time.Duration) {
 	m.flusherMu.Lock()
 	defer m.flusherMu.Unlock()
@@ -1192,12 +1288,24 @@ func (m *Manager) startFlusher(interval time.Duration) {
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 		defer close(done)
+		var lastErrorLog time.Time
+		flush := func() {
+			err := m.Flush()
+			if err == nil {
+				lastErrorLog = time.Time{}
+				return
+			}
+			if now := time.Now(); lastErrorLog.IsZero() || now.Sub(lastErrorLog) >= flusherErrorLogInterval {
+				log.Warnln("traffic-control checkpoint failed: %s", err)
+				lastErrorLog = now
+			}
+		}
 		for {
 			select {
 			case <-ticker.C:
-				_ = m.Flush()
+				flush()
 			case <-wake:
-				_ = m.Flush()
+				flush()
 			case <-stop:
 				return
 			}
@@ -1250,21 +1358,36 @@ func (m *Manager) flushLocked() error {
 
 func (m *Manager) trimReportsToStoreLimitLocked(checkpoint int64) error {
 	defer m.syncStoreMetricsLocked()
+	runtime := m.runtime.Load()
+	if runtime == nil || runtime.config == nil {
+		return ErrStoreLimit
+	}
+	maxSize := runtime.config.MaxStoreSize
+	if maxSize <= 0 {
+		return nil
+	}
 	for {
-		if !m.dropOldestReportSeries() {
-			return ErrStoreLimit
+		dropped := m.dropOldestReportSeries()
+		if dropped {
+			m.reportsMu.RLock()
+			err := m.store.Save(m.states, m.reports, checkpoint)
+			m.reportsMu.RUnlock()
+			if err != nil && !errors.Is(err, ErrStoreLimit) {
+				return err
+			}
 		}
-		m.reportsMu.RLock()
-		err := m.store.Save(m.states, m.reports, checkpoint)
-		m.reportsMu.RUnlock()
-		if err != nil && !errors.Is(err, ErrStoreLimit) {
-			return err
-		}
+		// bbolt keeps freed pages after deletes and overwrites, so live data
+		// below the limit can still exceed it. Compact even when no report series
+		// could be dropped; otherwise a store with no report series would fail
+		// every checkpoint forever despite fitting after compaction.
 		if compactErr := m.store.Compact(); compactErr != nil {
 			return compactErr
 		}
-		if m.store.Size() <= m.runtime.Load().config.MaxStoreSize {
+		if m.store.Size() <= maxSize {
 			return nil
+		}
+		if !dropped {
+			return ErrStoreLimit
 		}
 	}
 }
@@ -1367,25 +1490,26 @@ func (m *Manager) cleanupOrphansLocked(retention time.Duration, now int64, keep 
 func (m *Manager) Close() error {
 	m.configureMu.Lock()
 	defer m.configureMu.Unlock()
+	var errs []error
 	if err := m.stopFlusher(); err != nil {
-		return err
-	}
-	if err := m.stopPortal(); err != nil {
-		return err
+		errs = append(errs, err)
 	}
 	oldRuntime := m.runtime.Load()
 	oldRuntime.retireRecords()
+	// Persist and close the store regardless of flush or portal errors so a
+	// failed checkpoint never skips store.Close and leaves the manager half
+	// closed. On any failure the manager is still fully disabled below.
 	m.mu.Lock()
 	if err := m.flushLocked(); err != nil {
-		m.mu.Unlock()
-		oldRuntime.resumeRecords()
-		return err
+		errs = append(errs, err)
 	}
-	var closeErr error
 	if m.store != nil {
-		closeErr = m.store.Close()
+		if err := m.store.Close(); err != nil {
+			errs = append(errs, err)
+		}
 		m.store = nil
 	}
+	m.dirty.Store(false)
 	m.syncStoreMetricsLocked()
 	m.runtime.Store(&runtimeState{})
 	m.states = make(map[string]*policyState)
@@ -1393,7 +1517,10 @@ func (m *Manager) Close() error {
 	m.reports = make(map[string]*reportSeries)
 	m.reportsMu.Unlock()
 	m.mu.Unlock()
-	return closeErr
+	if err := m.stopPortal(); err != nil {
+		errs = append(errs, err)
+	}
+	return errors.Join(errs...)
 }
 
 func prefixContains(prefix netip.Prefix, address netip.Addr) bool { return prefix.Contains(address) }
@@ -1477,52 +1604,6 @@ func (m *Manager) evictOldestReportSeriesLocked() bool {
 	}
 }
 
-// updateReportHourly applies one hourly increment for every key while holding
-// reportsMu for reading. Pruning and orphan cleanup delete series under the
-// write lock, so a writer can never hold a stale series pointer outside the
-// map lock.
-func (m *Manager) updateReportHourly(keys []string, hour, updated int64, apply func(*Counters)) {
-	m.reportsMu.RLock()
-	var missing []string
-	for _, key := range keys {
-		series := m.reports[key]
-		if series == nil {
-			missing = append(missing, key)
-			continue
-		}
-		series.mu.Lock()
-		counters := series.Hourly[hour]
-		apply(&counters)
-		series.Hourly[hour] = counters
-		series.Updated = updated
-		series.dirtySeq++
-		series.mu.Unlock()
-	}
-	m.reportsMu.RUnlock()
-	if len(missing) == 0 {
-		return
-	}
-	m.reportsMu.Lock()
-	for _, key := range missing {
-		series := m.reports[key]
-		if series == nil {
-			if len(m.reports) >= maxReportSeries && !m.evictOldestReportSeriesLocked() {
-				continue
-			}
-			series = &reportSeries{Key: key, Hourly: make(map[int64]Counters), Daily: make(map[int64]Counters), Monthly: make(map[int64]Counters), Rolled: make(map[int64]bool), dirtySeq: 1}
-			m.reports[key] = series
-		}
-		series.mu.Lock()
-		counters := series.Hourly[hour]
-		apply(&counters)
-		series.Hourly[hour] = counters
-		series.Updated = updated
-		series.dirtySeq++
-		series.mu.Unlock()
-	}
-	m.reportsMu.Unlock()
-}
-
 func (m *Manager) recordReportsBinding(binding *sessionBinding, direction Direction, bytes int64, now time.Time) {
 	cfg := binding.runtime.config
 	if cfg == nil || !cfg.Reports.Enabled {
@@ -1535,16 +1616,45 @@ func (m *Manager) recordReportsBinding(binding *sessionBinding, direction Direct
 	})
 }
 
-func (m *Manager) recordReportConnections(keys []string, count int64) {
-	runtime := m.runtime.Load()
-	if runtime.config == nil || !runtime.config.Reports.Enabled {
-		return
+// recordReportConnections adds connection counts to the report series for keys
+// under runtime's configuration. Configure replaces the reports map and the
+// active runtime while holding reportsMu for writing, so the runtime is checked
+// under the same lock: a stale runtime's keys must never be written into the
+// new map. It returns false when the update was skipped for that reason; the
+// caller then leaves the keys uncounted so a rebind retries them.
+func (m *Manager) recordReportConnections(runtime *runtimeState, keys []string, count int64) bool {
+	if len(keys) == 0 {
+		return true
+	}
+	if runtime == nil || runtime.config == nil || !runtime.config.Reports.Enabled {
+		return true
 	}
 	now := m.now()
 	hour := now.Unix() / 3600 * 3600
-	m.updateReportHourly(keys, hour, now.Unix(), func(counters *Counters) {
+	updated := now.Unix()
+	m.reportsMu.Lock()
+	defer m.reportsMu.Unlock()
+	if m.runtime.Load() != runtime {
+		return false
+	}
+	for _, key := range keys {
+		series := m.reports[key]
+		if series == nil {
+			if len(m.reports) >= maxReportSeries && !m.evictOldestReportSeriesLocked() {
+				continue
+			}
+			series = &reportSeries{Key: key, Hourly: make(map[int64]Counters), Daily: make(map[int64]Counters), Monthly: make(map[int64]Counters), Rolled: make(map[int64]bool), dirtySeq: 1}
+			m.reports[key] = series
+		}
+		series.mu.Lock()
+		counters := series.Hourly[hour]
 		counters.Connections += count
-	})
+		series.Hourly[hour] = counters
+		series.Updated = updated
+		series.dirtySeq++
+		series.mu.Unlock()
+	}
+	return true
 }
 
 func (m *Manager) recordReportExceededBinding(binding *sessionBinding, now time.Time) {

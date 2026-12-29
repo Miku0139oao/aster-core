@@ -40,6 +40,8 @@ func releaseReadResult(result *readResult) {
 
 type NetPacketConn struct {
 	net.PacketConn
+	// mu serializes read start and SetReadDeadline, see Conn.
+	mu           sync.Mutex
 	deadline     atomic.TypedValue[time.Time]
 	pipeDeadline PipeDeadline
 	disablePipe  atomic.Bool
@@ -111,14 +113,19 @@ FOR:
 		}
 	}
 
+	c.mu.Lock()
 	if c.disablePipe.Load() {
+		c.mu.Unlock()
 		return c.PacketConn.ReadFrom(p)
-	} else if c.deadline.Load().IsZero() {
+	}
+	if c.deadline.Load().IsZero() {
 		c.inRead.Store(true)
+		c.mu.Unlock()
 		defer c.inRead.Store(false)
 		n, addr, err = c.PacketConn.ReadFrom(p)
 		return
 	}
+	c.mu.Unlock()
 
 	<-c.resultCh
 	go c.pipeReadFrom(len(p))
@@ -144,15 +151,29 @@ func (c *NetPacketConn) pipeReadFrom(size int) {
 }
 
 func (c *NetPacketConn) SetReadDeadline(t time.Time) error {
+	c.mu.Lock()
 	if c.disablePipe.Load() {
+		c.mu.Unlock()
 		return c.PacketConn.SetReadDeadline(t)
-	} else if c.inRead.Load() {
+	}
+	if c.inRead.Load() {
+		// A read is already blocked in the underlying conn; let the
+		// underlying implementation interrupt it and stop emulating.
 		c.disablePipe.Store(true)
+		c.mu.Unlock()
 		return c.PacketConn.SetReadDeadline(t)
 	}
 	c.deadline.Store(t)
 	c.pipeDeadline.Set(t)
+	c.mu.Unlock()
 	return nil
+}
+
+func (c *NetPacketConn) SetDeadline(t time.Time) error {
+	if err := c.SetReadDeadline(t); err != nil {
+		return err
+	}
+	return c.PacketConn.SetWriteDeadline(t)
 }
 
 func (c *NetPacketConn) ReaderReplaceable() bool {

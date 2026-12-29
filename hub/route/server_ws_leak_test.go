@@ -114,6 +114,31 @@ func TestWebSocketStreamsCloseOnServerRecreate(t *testing.T) {
 	require.Zero(t, remaining)
 }
 
+func TestWebSocketStreamClosesWhenServerGenerationRetired(t *testing.T) {
+	serverMu.Lock()
+	generation := serverGen
+	serverMu.Unlock()
+	staleRouter := routerForGeneration(false, "", "", Cors{}, asterRoutePolicy{}, generation)
+
+	// Retire the generation the router was built for, as a reload does. The old
+	// server may still accept and hijack requests before it is closed; that
+	// connection must be closed at registration instead of being stored for
+	// the next reload.
+	ReCreateServer(&Config{})
+
+	disconnect, finished := startWebSocketStream(t, "/traffic", http.HandlerFunc(staleRouter.ServeHTTP))
+	defer disconnect()
+	select {
+	case <-finished:
+	case <-time.After(2 * time.Second):
+		t.Fatal("websocket handler of a retired server generation was not closed")
+	}
+	hijackedMu.Lock()
+	remaining := len(hijackedConnections)
+	hijackedMu.Unlock()
+	require.Zero(t, remaining)
+}
+
 func TestWebSocketStreamHandlersExitOnDisconnect(t *testing.T) {
 	tests := []struct {
 		name    string

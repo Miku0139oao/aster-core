@@ -803,7 +803,12 @@ func (q *quicLookHandshake) openServerReply(keyShare []byte) (*sessionKeys, erro
 		reply := body[:len(body)-helloTailLen]
 		sess, _, err := q.hybrid.finish(ephS, ct, reply[:echNonceLen], reply[echNonceLen:])
 		if err != nil {
-			continue
+			if errors.Is(err, errHybridAuth) {
+				continue
+			}
+			// The reply authenticated but the server rejected the session
+			// (no streams, version mismatch, ...): retrying cannot succeed.
+			return nil, err
 		}
 		return sess, nil
 	}

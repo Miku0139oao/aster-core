@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/url"
 	"os"
@@ -23,7 +24,10 @@ import (
 
 type DialFunc func(ctx context.Context) (net.Conn, error)
 
-const http2NextProtoTLS = "h2"
+const (
+	http2NextProtoTLS = "h2"
+	tlsDialTimeout    = 10 * time.Second
+)
 
 type Client struct {
 	ctx    context.Context
@@ -189,24 +193,40 @@ func (r *alpnAwareRoundTripper) shouldConnectWithH1(addr string) bool {
 
 func (r *alpnAwareRoundTripper) dialOrGetTLSWithExpectedALPN(ctx context.Context, addr string, expectedH2 bool) (net.Conn, error) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	if r.pendingConn == nil {
+		r.mu.Unlock()
 		return nil, net.ErrClosed
 	}
 	if r.connectWithH1[addr] == expectedH2 {
+		r.mu.Unlock()
 		return nil, errUnexpectedALPN
 	}
 	if conn := r.getPendingConnLocked(addr, expectedH2); conn != nil {
+		r.mu.Unlock()
 		return conn, nil
 	}
+	r.mu.Unlock()
 
-	conn, err := r.dial(ctx)
+	// Dial outside the lock so a slow handshake does not block other sessions.
+	dialCtx, cancel := context.WithTimeout(ctx, tlsDialTimeout)
+	conn, err := r.dial(dialCtx)
+	cancel()
 	if err != nil {
 		return nil, err
 	}
 	tlsState := tlsC.GetTLSConnectionState(conn)
 	protocolIsH2 := tlsState.NegotiatedProtocol == http2NextProtoTLS
 
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.pendingConn == nil {
+		_ = conn.Close()
+		return nil, net.ErrClosed
+	}
+	if r.connectWithH1[addr] == expectedH2 {
+		_ = conn.Close()
+		return nil, errUnexpectedALPN
+	}
 	if !tlsState.HandshakeComplete || protocolIsH2 == expectedH2 {
 		return conn, nil
 	}
@@ -476,6 +496,16 @@ func (s *requestClientSession) roundTrip(body []byte) {
 		return
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		// Never feed an HTTP error page to the packet bundle parser.
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		if resp.StatusCode != http.StatusNotFound {
+			// 404 is expected before the first packet creates the session;
+			// other statuses (e.g. 503 active session limit) cannot recover.
+			s.cancel()
+		}
+		return
+	}
 	for {
 		packet, err := readPacketBundle(resp.Body)
 		if err != nil {

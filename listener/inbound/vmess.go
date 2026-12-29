@@ -2,6 +2,7 @@ package inbound
 
 import (
 	"strings"
+	"sync"
 
 	C "github.com/Miku0139oao/aster-core/constant"
 	LC "github.com/Miku0139oao/aster-core/listener/config"
@@ -44,6 +45,7 @@ type Vmess struct {
 	config *VmessOption
 	l      C.MultiAddrListener
 	vs     LC.VmessServer
+	mu     sync.Mutex
 }
 
 func NewVmess(options *VmessOption) (*Vmess, error) {
@@ -92,6 +94,12 @@ func (v *Vmess) Config() C.InboundConfig {
 
 // Address implements constant.InboundListener
 func (v *Vmess) Address() string {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return v.addressLocked()
+}
+
+func (v *Vmess) addressLocked() string {
 	var addrList []string
 	if v.l != nil {
 		for _, addr := range v.l.AddrList() {
@@ -103,17 +111,21 @@ func (v *Vmess) Address() string {
 
 // Listen implements constant.InboundListener
 func (v *Vmess) Listen(tunnel C.Tunnel) error {
+	v.mu.Lock()
+	defer v.mu.Unlock()
 	l, err := sing_vmess.New(v.vs, v.ListenConfig(), tunnel, v.Additions()...)
 	if err != nil {
 		return err
 	}
 	v.l = l
-	log.Infoln("Vmess[%s] proxy listening at: %s", v.Name(), v.Address())
+	log.Infoln("Vmess[%s] proxy listening at: %s", v.Name(), v.addressLocked())
 	return nil
 }
 
 // Close implements constant.InboundListener
 func (v *Vmess) Close() error {
+	v.mu.Lock()
+	defer v.mu.Unlock()
 	l := v.l
 	v.l = nil
 	if l == nil {

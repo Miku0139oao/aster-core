@@ -36,6 +36,11 @@ func NewServerHandler(option *ServerOption, quicConn *quic.Conn, uuid uuid.UUID)
 	}
 }
 
+// maxUdpAssociations bounds the number of live UDP associations tracked per
+// connection. ASSOC_IDs are chosen by the client and only removed on
+// Dissociate, so the map needs a hard cap.
+const maxUdpAssociations = 1024
+
 type serverHandler struct {
 	*ServerOption
 	quicConn *quic.Conn
@@ -47,6 +52,11 @@ type serverHandler struct {
 	authOnce sync.Once
 
 	udpInputMap xsync.Map[uint16, *serverUDPInput]
+	udpInputMu  sync.Mutex
+	// deFragger is shared by all associations of this connection so fragment
+	// reassembly memory is bounded per connection, not per client-chosen
+	// ASSOC_ID.
+	deFragger
 }
 
 func (s *serverHandler) AuthOk() bool {
@@ -69,6 +79,12 @@ func (s *serverHandler) HandleMessage(message []byte) (err error) {
 	}
 	switch commandHead.TYPE {
 	case PacketType:
+		// Authenticate before decoding the body: its SIZE field is
+		// attacker-controlled and must not drive allocations pre-auth.
+		<-s.authCh
+		if !s.authOk.Load() {
+			return
+		}
 		var packet Packet
 		packet, err = ReadPacketWithHead(commandHead, reader)
 		if err != nil {
@@ -84,6 +100,33 @@ func (s *serverHandler) HandleMessage(message []byte) (err error) {
 	return
 }
 
+// udpInput returns the association state for assocId, creating it if the
+// per-connection association cap allows. It returns nil when the cap is reached.
+func (s *serverHandler) udpInput(assocId uint16) *serverUDPInput {
+	if input, ok := s.udpInputMap.Load(assocId); ok {
+		return input
+	}
+	s.udpInputMu.Lock()
+	defer s.udpInputMu.Unlock()
+	if input, ok := s.udpInputMap.Load(assocId); ok {
+		return input
+	}
+	if s.udpInputMap.Size() >= maxUdpAssociations {
+		return nil
+	}
+	input := &serverUDPInput{}
+	s.udpInputMap.Store(assocId, input)
+	return input
+}
+
+func (s *serverHandler) dissociate(assocId uint16) {
+	s.udpInputMu.Lock()
+	defer s.udpInputMu.Unlock()
+	if input, loaded := s.udpInputMap.LoadAndDelete(assocId); loaded {
+		input.writeClosed.Store(true)
+	}
+}
+
 func (s *serverHandler) parsePacket(packet *Packet, udpRelayMode types.UdpRelayMode) (err error) {
 	<-s.authCh
 	if !s.authOk.Load() {
@@ -93,11 +136,11 @@ func (s *serverHandler) parsePacket(packet *Packet, udpRelayMode types.UdpRelayM
 
 	assocId = packet.ASSOC_ID
 
-	input, _ := s.udpInputMap.LoadOrStoreFn(assocId, func() *serverUDPInput { return &serverUDPInput{} })
-	if input.writeClosed.Load() {
+	input := s.udpInput(assocId)
+	if input == nil || input.writeClosed.Load() {
 		return nil
 	}
-	packetPtr := input.Feed(packet)
+	packetPtr := s.deFragger.FeedKey(uint32(assocId)<<16|uint32(packet.PKT_ID), packet)
 	if packetPtr == nil {
 		return
 	}
@@ -105,7 +148,6 @@ func (s *serverHandler) parsePacket(packet *Packet, udpRelayMode types.UdpRelayM
 	pc := &quicStreamPacketConn{
 		connId:                assocId,
 		quicConn:              s.quicConn,
-		inputConn:             nil,
 		udpRelayMode:          udpRelayMode,
 		maxUdpRelayPacketSize: s.MaxUdpRelayPacketSize,
 		deferQuicConnFn:       nil,
@@ -173,6 +215,12 @@ func (s *serverHandler) HandleUniStream(reader *bufio.Reader) (err error) {
 			close(s.authCh)
 		})
 	case PacketType:
+		// Authenticate before decoding the body: its SIZE field is
+		// attacker-controlled and must not drive allocations pre-auth.
+		<-s.authCh
+		if !s.authOk.Load() {
+			return
+		}
 		var packet Packet
 		packet, err = ReadPacketWithHead(commandHead, reader)
 		if err != nil {
@@ -180,21 +228,22 @@ func (s *serverHandler) HandleUniStream(reader *bufio.Reader) (err error) {
 		}
 		return s.parsePacket(&packet, types.QUIC)
 	case DissociateType:
+		<-s.authCh
+		if !s.authOk.Load() {
+			return
+		}
 		var disassociate Dissociate
 		disassociate, err = ReadDissociateWithHead(commandHead, reader)
 		if err != nil {
 			return
 		}
-		if input, loaded := s.udpInputMap.LoadAndDelete(disassociate.ASSOC_ID); loaded {
-			input.writeClosed.Store(true)
-		}
+		s.dissociate(disassociate.ASSOC_ID)
 	}
 	return
 }
 
 type serverUDPInput struct {
 	writeClosed atomic.Bool
-	deFragger
 }
 
 type serverUDPPacket struct {

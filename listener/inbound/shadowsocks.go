@@ -3,6 +3,7 @@ package inbound
 import (
 	"errors"
 	"strings"
+	"sync"
 
 	C "github.com/Miku0139oao/aster-core/constant"
 	LC "github.com/Miku0139oao/aster-core/listener/config"
@@ -45,6 +46,7 @@ type ShadowSocks struct {
 	config *ShadowSocksOption
 	l      C.MultiAddrListener
 	ss     LC.ShadowsocksServer
+	mu     sync.Mutex
 }
 
 func NewShadowSocks(options *ShadowSocksOption) (*ShadowSocks, error) {
@@ -84,6 +86,12 @@ func (s *ShadowSocks) Config() C.InboundConfig {
 
 // Address implements constant.InboundListener
 func (s *ShadowSocks) Address() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.addressLocked()
+}
+
+func (s *ShadowSocks) addressLocked() string {
 	var addrList []string
 	if s.l != nil {
 		for _, addr := range s.l.AddrList() {
@@ -95,17 +103,21 @@ func (s *ShadowSocks) Address() string {
 
 // Listen implements constant.InboundListener
 func (s *ShadowSocks) Listen(tunnel C.Tunnel) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	l, err := sing_shadowsocks.New(s.ss, s.ListenConfig(), tunnel, s.Additions()...)
 	if err != nil {
 		return err
 	}
 	s.l = l
-	log.Infoln("ShadowSocks[%s] proxy listening at: %s", s.Name(), s.Address())
+	log.Infoln("ShadowSocks[%s] proxy listening at: %s", s.Name(), s.addressLocked())
 	return nil
 }
 
 // Close implements constant.InboundListener
 func (s *ShadowSocks) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	l := s.l
 	s.l = nil
 	if l == nil {

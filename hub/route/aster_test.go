@@ -10,6 +10,7 @@ import (
 	C "github.com/Miku0139oao/aster-core/constant"
 	"github.com/Miku0139oao/aster-core/listener"
 
+	"github.com/metacubex/http"
 	"github.com/metacubex/http/httptest"
 	"github.com/stretchr/testify/require"
 )
@@ -238,4 +239,18 @@ func TestAsterMutationRejectsNonPositiveRevision(t *testing.T) {
 
 	require.Equal(t, 400, response.Code)
 	require.Contains(t, response.Body.String(), "revision must be a positive integer")
+}
+
+func TestAsterMutationRejectsOversizedBodyWith413(t *testing.T) {
+	setupAsterRouteTest(t)
+	handler := router(false, "", "", Cors{}, asterRoutePolicy{adminAllowed: true})
+
+	body := `{"inbound":"vless-in","name":"` + strings.Repeat("a", requestBodyLimit) + `","revision":1}`
+	request := httptest.NewRequest("POST", "http://controller.example/api/admin/users", strings.NewReader(body))
+	request.Header.Set("Authorization", "Bearer 0123456789abcdef0123456789abcdef")
+	request.Header.Set("Content-Type", "application/json")
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+
+	require.Equal(t, http.StatusRequestEntityTooLarge, response.Code, response.Body.String())
 }

@@ -78,6 +78,57 @@ func TestIpv6SearchSub(t *testing.T) {
 	assert.NoError(t, trie.AddIpCidrForString("240e::/18"))
 
 	assert.Equal(t, true, trie.IsContainForString("240e:964:ea02:100:1800::71"))
+	assert.Equal(t, true, trie.IsContainForString("240e:3fff:ffff:ffff:ffff:ffff:ffff:ffff"))
+	assert.Equal(t, false, trie.IsContainForString("240e:4000::1"))
+	assert.Equal(t, false, trie.IsContainForString("240f::1"))
+}
+
+func TestIpv6ZeroGroupDoesNotWidenPrefix(t *testing.T) {
+	trie := NewIpCidrTrie()
+	assert.NoError(t, trie.AddIpCidrForString("2001:0:0:0::/32"))
+	assert.Equal(t, true, trie.IsContainForString("2001:0:0:0::1"))
+	assert.Equal(t, false, trie.IsContainForString("2001:1:2:3::1"))
+	assert.Equal(t, false, trie.IsContainForString("2001:4000::1"))
+
+	trie = NewIpCidrTrie()
+	assert.NoError(t, trie.AddIpCidrForString("2001:db8:0:1::/64"))
+	assert.Equal(t, true, trie.IsContainForString("2001:db8:0:1:1234::1"))
+	assert.Equal(t, false, trie.IsContainForString("2001:db8::1"))
+	assert.Equal(t, false, trie.IsContainForString("2001:db8:ffff:ffff::1"))
+}
+
+func TestIpv6UnalignedPrefixEnumeratesAllSubGroups(t *testing.T) {
+	trie := NewIpCidrTrie()
+	assert.NoError(t, trie.AddIpCidrForString("2001:1000::/20"))
+	assert.Equal(t, true, trie.IsContainForString("2001:1000::1"))
+	assert.Equal(t, true, trie.IsContainForString("2001:1abc::1"))
+	assert.Equal(t, true, trie.IsContainForString("2001:1fff:ffff:ffff:ffff:ffff:ffff:ffff"))
+	assert.Equal(t, false, trie.IsContainForString("2001:0fff:ffff:ffff:ffff:ffff:ffff:ffff"))
+	assert.Equal(t, false, trie.IsContainForString("2001:2000::1"))
+
+	// /52 ends in the high byte of the fourth group.
+	trie = NewIpCidrTrie()
+	assert.NoError(t, trie.AddIpCidrForString("2001:db8::/52"))
+	assert.Equal(t, true, trie.IsContainForString("2001:db8:0:1::1"))
+	assert.Equal(t, true, trie.IsContainForString("2001:db8:0:0fff:ffff:ffff:ffff:ffff"))
+	assert.Equal(t, false, trie.IsContainForString("2001:db8:0:1000::1"))
+	assert.Equal(t, false, trie.IsContainForString("2001:db8:1::1"))
+}
+
+func TestDefaultRouteMatchesAllAddresses(t *testing.T) {
+	trie := NewIpCidrTrie()
+	assert.Equal(t, false, trie.IsContainForString("1.2.3.4"))
+	assert.NoError(t, trie.AddIpCidrForString("0.0.0.0/0"))
+	assert.Equal(t, true, trie.IsContainForString("1.2.3.4"))
+	assert.Equal(t, true, trie.IsContainForString("255.255.255.255"))
+	assert.Equal(t, false, trie.IsContainForString("2001:db8::1"))
+
+	trie = NewIpCidrTrie()
+	assert.Equal(t, false, trie.IsContainForString("2001:db8::1"))
+	assert.NoError(t, trie.AddIpCidrForString("::/0"))
+	assert.Equal(t, true, trie.IsContainForString("2001:db8::1"))
+	assert.Equal(t, true, trie.IsContainForString("::1"))
+	assert.Equal(t, false, trie.IsContainForString("1.2.3.4"))
 }
 
 func TestIpv6Search(t *testing.T) {
