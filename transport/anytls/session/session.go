@@ -227,15 +227,23 @@ func (s *Session) recvLoop() error {
 				}
 				s.streamLock.Lock()
 				if _, ok := s.streams[sid]; !ok {
-					stream := newStream(sid, s)
-					s.streams[sid] = stream
-					go func() {
-						if s.onNewStream != nil {
-							s.onNewStream(stream)
-						} else {
-							stream.Close()
-						}
-					}()
+					// Mirror OpenStream: Session.Close may have swept the map
+					// between the loop-top IsClosed check and streamLock.
+					// Registering a stream into the fresh map after the sweep
+					// would leave it orphaned forever.
+					select {
+					case <-s.die:
+					default:
+						stream := newStream(sid, s)
+						s.streams[sid] = stream
+						go func() {
+							if s.onNewStream != nil {
+								s.onNewStream(stream)
+							} else {
+								stream.Close()
+							}
+						}()
+					}
 				}
 				s.streamLock.Unlock()
 			case cmdSYNACK: // should be client only
@@ -504,16 +512,24 @@ func (s *Session) writeControlFrame(frame frame) (int, error) {
 	binary.BigEndian.PutUint16(buffer[5:7], uint16(dataLen))
 	copy(buffer[headerOverHeadSize:], frame.data)
 
-	s.conn.SetWriteDeadline(time.Now().Add(time.Second * 5))
+	// The conn is shared by every stream, so the control write deadline must
+	// be installed and cleared under connLock: otherwise it would also govern
+	// a data write already in progress (possibly aborting it mid-frame and
+	// corrupting the TLS stream), and a concurrent control writer could clear
+	// another writer's deadline while it waits for the lock.
+	s.connLock.Lock()
+	_ = s.conn.SetWriteDeadline(time.Now().Add(time.Second * 5))
+	_, err := s.writeConnLocked(buffer)
+	if err == nil {
+		_ = s.conn.SetWriteDeadline(time.Time{})
+	}
+	s.connLock.Unlock()
 
-	_, err := s.writeConn(buffer)
 	_ = pool.Put(buffer)
 	if err != nil {
 		s.Close()
 		return 0, err
 	}
-
-	s.conn.SetWriteDeadline(time.Time{})
 
 	return dataLen, nil
 }
@@ -521,7 +537,11 @@ func (s *Session) writeControlFrame(frame frame) (int, error) {
 func (s *Session) writeConn(b []byte) (n int, err error) {
 	s.connLock.Lock()
 	defer s.connLock.Unlock()
+	return s.writeConnLocked(b)
+}
 
+// writeConnLocked writes b while the caller holds connLock.
+func (s *Session) writeConnLocked(b []byte) (n int, err error) {
 	if s.buffering {
 		s.buffer = append(s.buffer, b...)
 		return len(b), nil

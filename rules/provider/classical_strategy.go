@@ -2,6 +2,7 @@ package provider
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/Miku0139oao/aster-core/component/trie"
 	C "github.com/Miku0139oao/aster-core/constant"
@@ -51,12 +52,12 @@ func (c *classicalStrategy) Insert(rule string) {
 		log.Warnln("parse classical rule [%s] error: %s", rule, fmt.Errorf("unsupported rule type on classical rule-set: %s", tp))
 		return
 	case "DOMAIN":
-		if c.insertDomain(payload) {
+		if trieLiteralPayload(payload) && c.insertDomain(payload) {
 			c.count++
 			return
 		}
 	case "DOMAIN-SUFFIX":
-		if c.insertDomainSuffix(payload) {
+		if trieLiteralPayload(payload) && c.insertDomainSuffix(payload) {
 			c.count++
 			return
 		}
@@ -68,6 +69,16 @@ func (c *classicalStrategy) Insert(rule string) {
 		c.rules = append(c.rules, r)
 		c.count++
 	}
+}
+
+// trieLiteralPayload reports whether a DOMAIN or DOMAIN-SUFFIX payload has no
+// DomainTrie pattern syntax (wildcard labels, leading '+' subdomain wildcard,
+// leading '.' dot wildcard). Payloads using that syntax fall through to the
+// literal domain rules to keep upstream matching semantics.
+func trieLiteralPayload(payload string) bool {
+	return !strings.Contains(payload, "*") &&
+		!strings.HasPrefix(payload, "+") &&
+		!strings.HasPrefix(payload, ".")
 }
 
 func (c *classicalStrategy) insertDomain(domain string) bool {

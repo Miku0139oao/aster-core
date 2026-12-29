@@ -97,6 +97,42 @@ func TestIdleScavengeZeroIdleUsesDefaultDuration(t *testing.T) {
 	require.EqualValues(t, int64(DefaultIdleMemoryScavengeIdle), manager.scavengeIdleNs.Load())
 }
 
+func TestIdleScavengeRearmsWhenReEnabled(t *testing.T) {
+	manager := &Manager{}
+	var calls atomic.Int32
+	manager.collect = func() { calls.Add(1) }
+	manager.SetIdleMemoryScavenge(true, time.Nanosecond)
+
+	tracker := newScavengeTracker()
+	manager.Join(tracker)
+	manager.Leave(tracker)
+	require.True(t, manager.maybeIdleScavenge(time.Now().Add(time.Second)))
+	require.EqualValues(t, 1, calls.Load())
+
+	manager.SetIdleMemoryScavenge(false, time.Nanosecond)
+	manager.SetIdleMemoryScavenge(true, time.Nanosecond)
+	require.True(t, manager.maybeIdleScavenge(time.Now().Add(time.Second)))
+	require.EqualValues(t, 2, calls.Load())
+}
+
+func TestIdleScavengeRestartsIdleTimerWhenIntervalChanges(t *testing.T) {
+	manager := &Manager{}
+	var calls atomic.Int32
+	manager.collect = func() { calls.Add(1) }
+	manager.SetIdleMemoryScavenge(true, time.Nanosecond)
+
+	tracker := newScavengeTracker()
+	manager.Join(tracker)
+	manager.Leave(tracker)
+	require.True(t, manager.maybeIdleScavenge(time.Now().Add(time.Second)))
+	require.EqualValues(t, 1, calls.Load())
+
+	manager.SetIdleMemoryScavenge(true, time.Hour)
+	require.False(t, manager.maybeIdleScavenge(time.Now().Add(time.Minute)))
+	require.True(t, manager.maybeIdleScavenge(time.Now().Add(2*time.Hour)))
+	require.EqualValues(t, 2, calls.Load())
+}
+
 func TestIdleScavengeShrinksHeapInuse(t *testing.T) {
 	manager := &Manager{}
 	manager.SetIdleMemoryScavenge(true, time.Nanosecond)

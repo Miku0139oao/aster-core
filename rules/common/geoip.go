@@ -186,13 +186,17 @@ func (g *GEOIP) GetIPMatcher() (router.IPMatcher, error) {
 }
 
 func (g *GEOIP) getIPMatcher() (router.IPMatcher, error) {
+	return g.getIPMatcherWith(geodata.CurrentSettings())
+}
+
+func (g *GEOIP) getIPMatcherWith(settings geodata.Settings) (router.IPMatcher, error) {
 	gen := geodata.GeoIPGeneration()
 	g.matcherMu.Lock()
 	defer g.matcherMu.Unlock()
 	if g.matcherResolved && g.matcherGen == gen {
 		return g.matcher, nil
 	}
-	geoIPMatcher, err := geodata.LoadGeoIPMatcher(g.country)
+	geoIPMatcher, err := settings.LoadGeoIPMatcher(g.country)
 	if err != nil {
 		return nil, fmt.Errorf("[GeoIP] %w", err)
 	}
@@ -215,6 +219,13 @@ func (g *GEOIP) GetRecodeSize() int {
 }
 
 func NewGEOIP(country string, adapter string, isSrc, noResolveIP bool) (*GEOIP, error) {
+	return NewGEOIPWithSettings(geodata.CurrentSettings(), country, adapter, isSrc, noResolveIP)
+}
+
+// NewGEOIPWithSettings builds a GEOIP rule initializing and test-loading the
+// database with the given settings. Configuration parsing passes the candidate
+// settings here so parsing never depends on (or publishes) live globals.
+func NewGEOIPWithSettings(settings geodata.Settings, country string, adapter string, isSrc, noResolveIP bool) (*GEOIP, error) {
 	country = strings.ToLower(country)
 
 	geoip := &GEOIP{
@@ -229,13 +240,13 @@ func NewGEOIP(country string, adapter string, isSrc, noResolveIP bool) (*GEOIP, 
 		return geoip, nil
 	}
 
-	if err := geodata.InitGeoIP(); err != nil {
+	if err := settings.InitGeoIP(); err != nil {
 		log.Errorln("can't initial GeoIP: %s", err)
 		return nil, err
 	}
 
-	if geodata.GeodataMode() {
-		geoIPMatcher, err := geoip.getIPMatcher() // test load
+	if settings.Mode {
+		geoIPMatcher, err := geoip.getIPMatcherWith(settings) // test load
 		if err != nil {
 			return nil, err
 		}

@@ -11,6 +11,7 @@ import (
 
 	"github.com/Miku0139oao/aster-core/adapter/outbound"
 	C "github.com/Miku0139oao/aster-core/constant"
+	"github.com/Miku0139oao/aster-core/listener"
 	"github.com/Miku0139oao/aster-core/listener/inbound"
 	"github.com/Miku0139oao/aster-core/transport/jls"
 	"github.com/Miku0139oao/aster-core/transport/restls"
@@ -329,4 +330,26 @@ func TestInboundSnell_V6_Validation(t *testing.T) {
 	assert.Error(t, newInbound(inbound.SnellOption{Version: 4, Mode: "unshaped"}), "mode is v6 only")
 	assert.Error(t, newInbound(inbound.SnellOption{Version: 7}), "unknown version must be rejected")
 	assert.NoError(t, newInbound(inbound.SnellOption{Version: 6, Mode: "unshaped"}))
+}
+
+func TestSnellObfsOptsHostIsOptional(t *testing.T) {
+	l, err := listener.ParseListener(map[string]any{
+		"type": "snell",
+		"name": "snell_obfs",
+		"psk":  userUUID,
+		"port": "0",
+		"obfs-opts": map[string]any{
+			"mode": "http",
+		},
+	})
+	if !assert.NoError(t, err) {
+		return
+	}
+	assert.NoError(t, l.Close())
+	option, ok := l.Config().(*inbound.SnellOption)
+	if !assert.True(t, ok) {
+		return
+	}
+	assert.Equal(t, "http", option.ObfsOpts.Mode)
+	assert.Empty(t, option.ObfsOpts.Host)
 }

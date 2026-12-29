@@ -88,7 +88,13 @@ type enrollmentTunnel struct {
 
 func (t *enrollmentTunnel) HandleTCPConn(conn net.Conn, metadata *C.Metadata) {
 	if metadata.NetWork == C.TCP && metadata.DstPort == 80 && strings.EqualFold(metadata.Host, t.controlHost) {
-		if err := tlsmirror.ServeEnrollmentControlConnection(context.Background(), conn, t.primaryKey); err != nil {
+		// ServeEnrollmentControlConnection leaves a watcher goroutine waiting on
+		// ctx.Done() for the lifetime of the context. Cancel it once Serve
+		// returns so that the watcher (and the retained server/listener) exits
+		// with the control connection.
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		if err := tlsmirror.ServeEnrollmentControlConnection(ctx, conn, t.primaryKey); err != nil {
 			log.Warnln("tlsmirror enrollment control connection failed: %s", err)
 			_ = conn.Close()
 		}

@@ -217,6 +217,34 @@ func checkARCInvariants[K comparable, V any](t *testing.T, a *ARC[K, V], capacit
 	}
 }
 
+// TestNonPositiveSizeDoesNotPanic checks that New without WithSize, or with a
+// non-positive size, falls back to a positive capacity instead of panicking on
+// the first Set.
+func TestNonPositiveSizeDoesNotPanic(t *testing.T) {
+	for name, cache := range map[string]*ARC[int, int]{
+		"default":  New[int, int](),
+		"zero":     New[int, int](WithSize[int, int](0)),
+		"negative": New[int, int](WithSize[int, int](-5)),
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := rand.New(rand.NewSource(1))
+			for i := 0; i < 200; i++ {
+				switch r.Intn(4) {
+				case 0:
+					cache.Set(i%4, i)
+				case 1:
+					cache.Get(i % 4)
+				case 2:
+					cache.Delete(i % 4)
+				default:
+					cache.SetWithExpire(i%4, i, time.Unix(int64(i), 0))
+				}
+				checkARCInvariants(t, cache, 1)
+			}
+		})
+	}
+}
+
 // TestInvariantsRandomized drives the cache with a deterministic random
 // sequence and checks ARC invariants after every operation.
 func TestInvariantsRandomized(t *testing.T) {

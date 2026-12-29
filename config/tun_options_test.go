@@ -175,3 +175,35 @@ func TestUnmarshalRawConfigTunUnknownDNSModeRoundTripsToParseTun(t *testing.T) {
 		t.Fatal("parseTun must reject the unknown dns-mode that UnmarshalRawConfig accepted")
 	}
 }
+
+func TestParseTunGSOMaxSizeValues(t *testing.T) {
+	for _, gsoMaxSize := range []uint32{0, 65536} {
+		t.Run(fmt.Sprintf("value=%d", gsoMaxSize), func(t *testing.T) {
+			general := &General{}
+			if err := parseTun(RawTun{GSOMaxSize: gsoMaxSize}, &DNS{}, general); err != nil {
+				t.Fatalf("parseTun rejected gso-max-size %d: %v", gsoMaxSize, err)
+			}
+			if general.Tun.GSOMaxSize != gsoMaxSize {
+				t.Fatalf("gso-max-size %d was not propagated: %d", gsoMaxSize, general.Tun.GSOMaxSize)
+			}
+		})
+	}
+}
+
+func TestParseTunGSOMaxSizeRejectsUnsupportedValues(t *testing.T) {
+	for _, gsoMaxSize := range []uint32{1, 32768, 65535, 65537, 131072} {
+		t.Run(fmt.Sprintf("value=%d", gsoMaxSize), func(t *testing.T) {
+			general := &General{}
+			err := parseTun(RawTun{GSOMaxSize: gsoMaxSize}, &DNS{}, general)
+			if err == nil {
+				t.Fatalf("parseTun accepted unsupported gso-max-size %d", gsoMaxSize)
+			}
+			if !strings.Contains(err.Error(), "gso-max-size") {
+				t.Fatalf("unexpected error for gso-max-size %d: %v", gsoMaxSize, err)
+			}
+			if general.Tun.GSOMaxSize != 0 || len(general.Tun.DNSHijack) != 0 {
+				t.Fatalf("invalid gso-max-size %d leaked into listener config: %+v", gsoMaxSize, general.Tun)
+			}
+		})
+	}
+}

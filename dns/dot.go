@@ -238,7 +238,7 @@ func exchangeLengthPrefixedConnContext(ctx context.Context, conn net.Conn, m *D.
 	buf := pool.Get(2 + MaxMsgSize)
 	defer pool.Put(buf)
 
-	packed, err := m.PackBuffer(buf[2:])
+	packed, err := packMsg(m, buf[2:])
 	if err != nil {
 		return nil, errWithCtx(ctx, err)
 	}

@@ -2,6 +2,7 @@ package inbound
 
 import (
 	"strings"
+	"sync"
 
 	C "github.com/Miku0139oao/aster-core/constant"
 	LC "github.com/Miku0139oao/aster-core/listener/config"
@@ -42,6 +43,7 @@ type Hysteria2RealmServer struct {
 	config *Hysteria2RealmServerOption
 	l      *hysteria2_realm.Listener
 	ts     LC.Hysteria2RealmServer
+	mu     sync.Mutex
 }
 
 func NewHysteria2RealmServer(options *Hysteria2RealmServerOption) (*Hysteria2RealmServer, error) {
@@ -77,6 +79,12 @@ func (t *Hysteria2RealmServer) Config() C.InboundConfig {
 
 // Address implements constant.InboundListener
 func (t *Hysteria2RealmServer) Address() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.addressLocked()
+}
+
+func (t *Hysteria2RealmServer) addressLocked() string {
 	var addrList []string
 	if t.l != nil {
 		for _, addr := range t.l.AddrList() {
@@ -88,17 +96,21 @@ func (t *Hysteria2RealmServer) Address() string {
 
 // Listen implements constant.InboundListener
 func (t *Hysteria2RealmServer) Listen(tunnel C.Tunnel) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	var err error
 	t.l, err = hysteria2_realm.New(t.ts, t.ListenConfig(), tunnel, t.Additions()...)
 	if err != nil {
 		return err
 	}
-	log.Infoln("Hysteria2_Realm[%s] proxy listening at: %s", t.Name(), t.Address())
+	log.Infoln("Hysteria2_Realm[%s] proxy listening at: %s", t.Name(), t.addressLocked())
 	return nil
 }
 
 // Close implements constant.InboundListener
 func (t *Hysteria2RealmServer) Close() error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	l := t.l
 	t.l = nil
 	if l == nil {
@@ -107,4 +119,4 @@ func (t *Hysteria2RealmServer) Close() error {
 	return l.Close()
 }
 
-var _ C.InboundListener = (*Hysteria2)(nil)
+var _ C.InboundListener = (*Hysteria2RealmServer)(nil)

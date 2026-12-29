@@ -10,6 +10,8 @@ import (
 
 	C "github.com/Miku0139oao/aster-core/constant"
 	"github.com/Miku0139oao/aster-core/constant/features"
+
+	"github.com/sirupsen/logrus"
 )
 
 type dropCountPacket struct {
@@ -398,5 +400,156 @@ func TestPacketSenderDestinationMappingsExpireAfterIdleTTL(t *testing.T) {
 	}
 	if got := single.RestoreReadFrom(targetA.AddrPort()); got != targetA.AddrPort() {
 		t.Fatalf("expired single reverse mapping restored %s", got)
+	}
+}
+
+func TestPacketSenderDestinationMappingsPruneOnHit(t *testing.T) {
+	originA := &C.Metadata{DstIP: netip.MustParseAddr("192.0.2.10"), DstPort: 53}
+	originB := &C.Metadata{DstIP: netip.MustParseAddr("192.0.2.11"), DstPort: 443}
+	targetA := &C.Metadata{DstIP: netip.MustParseAddr("198.51.100.10"), DstPort: 53}
+	targetB := &C.Metadata{DstIP: netip.MustParseAddr("198.51.100.11"), DstPort: 443}
+
+	sender := newPacketSender().(*packetSender)
+	t.Cleanup(sender.Close)
+	if !sender.addMapping(originA, targetA) || !sender.addMapping(originB, targetB) {
+		t.Fatal("initial mappings rejected")
+	}
+	keyA := metadataDestinationKey(originA)
+	mappingA := sender.originToTarget[keyA]
+	if mappingA == nil {
+		t.Fatal("second mapping did not promote origin map")
+	}
+	mappingA.lastUsed = time.Now().Add(-udpDestinationMappingTTL - time.Second)
+	sender.lastPrune = time.Now().Add(-udpDestinationMappingPruneInterval - time.Second)
+
+	if got := sender.targetAddress(originB); got == nil || got.AddrPort() != targetB.AddrPort() {
+		t.Fatalf("live mapping hit = %v", got)
+	}
+	if sender.originCount() != 1 {
+		t.Fatalf("origin count after hit-triggered prune = %d, want 1", sender.originCount())
+	}
+	if got := sender.targetAddress(originA); got != nil {
+		t.Fatalf("expired mapping still resolved after hit-triggered prune: %v", got)
+	}
+	if got := sender.RestoreReadFrom(targetA.AddrPort()); got != targetA.AddrPort() {
+		t.Fatalf("expired reverse mapping restored %s", got)
+	}
+}
+
+func TestPacketSenderEvictionUsesLeastRecentlyUsed(t *testing.T) {
+	sender := newPacketSender().(*packetSender)
+	t.Cleanup(sender.Close)
+	origins := make([]*C.Metadata, 0, maxUDPDestinationMappings)
+	for i := 0; i < maxUDPDestinationMappings; i++ {
+		origin := &C.Metadata{DstIP: netip.AddrFrom4([4]byte{10, byte(i >> 16), byte(i >> 8), byte(i)}), DstPort: uint16(i)}
+		target := &C.Metadata{DstIP: netip.AddrFrom4([4]byte{11, byte(i >> 16), byte(i >> 8), byte(i)}), DstPort: uint16(i)}
+		if !sender.addMapping(origin, target) {
+			t.Fatalf("mapping %d rejected before limit", i)
+		}
+		origins = append(origins, origin)
+	}
+	// Touch the oldest mapping so it is no longer the eviction candidate.
+	if got := sender.targetAddress(origins[0]); got == nil {
+		t.Fatal("oldest mapping missing before touch")
+	}
+	overflowOrigin := &C.Metadata{DstIP: netip.MustParseAddr("192.0.2.1"), DstPort: 1}
+	overflowTarget := &C.Metadata{DstIP: netip.MustParseAddr("198.51.100.1"), DstPort: 1}
+	if !sender.addMapping(overflowOrigin, overflowTarget) {
+		t.Fatal("mapping at the per-association cap was rejected")
+	}
+	if got := sender.targetAddress(origins[0]); got == nil {
+		t.Fatal("recently used mapping was evicted")
+	}
+	if got := sender.targetAddress(origins[1]); got != nil {
+		t.Fatalf("least recently used mapping survived eviction: %v", got)
+	}
+}
+
+func TestPacketSenderDestinationMappingGlobalBudget(t *testing.T) {
+	previousLimit := maxGlobalUDPDestinationMappings
+	baseline := udpDestinationMappingCount.Load()
+	maxGlobalUDPDestinationMappings = baseline + 3
+	t.Cleanup(func() {
+		maxGlobalUDPDestinationMappings = previousLimit
+		if got := udpDestinationMappingCount.Load(); got != baseline {
+			t.Errorf("destination mapping accounting leaked: count=%d, baseline=%d", got, baseline)
+		}
+	})
+	newMapping := func(originPort, targetPort uint16) (*C.Metadata, *C.Metadata) {
+		return &C.Metadata{DstIP: netip.MustParseAddr("192.0.2.1"), DstPort: originPort},
+			&C.Metadata{DstIP: netip.MustParseAddr("198.51.100.1"), DstPort: targetPort}
+	}
+	first := newPacketSender().(*packetSender)
+	t.Cleanup(first.Close)
+	second := newPacketSender().(*packetSender)
+	t.Cleanup(second.Close)
+
+	o1, t1 := newMapping(1000, 1)
+	o2, t2 := newMapping(1001, 2)
+	o3, t3 := newMapping(2000, 3)
+	o4, t4 := newMapping(2001, 4)
+	if !first.addMapping(o1, t1) || !first.addMapping(o2, t2) || !second.addMapping(o3, t3) {
+		t.Fatal("mapping rejected before the global budget was exhausted")
+	}
+	if second.addMapping(o4, t4) {
+		t.Fatal("mapping accepted beyond the global destination-mapping budget")
+	}
+	if got := second.originCount(); got != 1 {
+		t.Fatalf("second sender origin count = %d, want 1", got)
+	}
+	if got := udpDestinationMappingCount.Load(); got != baseline+3 {
+		t.Fatalf("global destination mapping count = %d, want %d", got, baseline+3)
+	}
+	first.Close()
+	if got := udpDestinationMappingCount.Load(); got != baseline+1 {
+		t.Fatalf("global count after close = %d, want %d", got, baseline+1)
+	}
+	if !second.addMapping(o4, t4) {
+		t.Fatal("mapping rejected after the budget was released by Close")
+	}
+}
+
+type countingLogWriter struct {
+	writes atomic.Uint64
+}
+
+func (w *countingLogWriter) Write(p []byte) (int, error) {
+	w.writes.Add(1)
+	return len(p), nil
+}
+
+func TestPacketSenderDestinationMappingLimitWarnIsSampled(t *testing.T) {
+	previousLimit := maxGlobalUDPDestinationMappings
+	maxGlobalUDPDestinationMappings = udpDestinationMappingCount.Load()
+	t.Cleanup(func() { maxGlobalUDPDestinationMappings = previousLimit })
+
+	sender := newPacketSender().(*packetSender)
+	t.Cleanup(sender.Close)
+
+	oldOut := logrus.StandardLogger().Out
+	writer := &countingLogWriter{}
+	logrus.SetOutput(writer)
+	t.Cleanup(func() { logrus.SetOutput(oldOut) })
+
+	baselineDrops := udpDestinationMappingDrops.Load()
+	const rejections = 100
+	var dropped atomic.Int64
+	for i := 0; i < rejections; i++ {
+		sender.processPacket(&stubUDPPacketConn{}, newDropCountAdapter(&dropped))
+	}
+	if got := dropped.Load(); got != rejections {
+		t.Fatalf("rejected packets = %d, want %d", got, rejections)
+	}
+	if got := udpDestinationMappingDrops.Load() - baselineDrops; got != rejections {
+		t.Fatalf("destination mapping drop count = %d, want %d", got, rejections)
+	}
+	wantLogs := uint64(0)
+	for k := baselineDrops + 1; k <= baselineDrops+rejections; k++ {
+		if k&(k-1) == 0 {
+			wantLogs++
+		}
+	}
+	if got := writer.writes.Load(); got != wantLogs {
+		t.Fatalf("limit warnings logged = %d, want %d sampled warnings", got, wantLogs)
 	}
 }

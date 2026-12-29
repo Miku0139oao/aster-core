@@ -92,7 +92,15 @@ func (gs *GEOSITE) GetRecodeSize() int {
 }
 
 func NewGEOSITE(country string, adapter string) (*GEOSITE, error) {
-	if err := geodata.InitGeoSite(); err != nil {
+	return NewGEOSITEWithSettings(geodata.CurrentSettings(), country, adapter)
+}
+
+// NewGEOSITEWithSettings builds a GEOSITE rule initializing and test-loading
+// the database with the given settings. Configuration parsing passes the
+// candidate settings here so parsing never depends on (or publishes) live
+// globals.
+func NewGEOSITEWithSettings(settings geodata.Settings, country string, adapter string) (*GEOSITE, error) {
+	if err := settings.InitGeoSite(); err != nil {
 		log.Errorln("can't initial GeoSite: %s", err)
 		return nil, err
 	}
@@ -103,9 +111,9 @@ func NewGEOSITE(country string, adapter string) (*GEOSITE, error) {
 		adapter: adapter,
 	}
 
-	matcher, err := geoSite.GetDomainMatcher() // test load
+	matcher, err := settings.LoadGeoSiteMatcher(country) // test load
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("load GeoSite data error, %w", err)
 	}
 
 	log.Infoln("Finished initial GeoSite rule %s => %s, records: %d", country, adapter, matcher.Count())

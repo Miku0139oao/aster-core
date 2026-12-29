@@ -6,7 +6,6 @@ import (
 	"net"
 	"sort"
 	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -45,14 +44,15 @@ var (
 	tproxyUDPListener  *tproxy.UDPListener
 	mixedListener      *mixed.Listener
 	mixedUDPLister     *socks.UDPListener
-	tunnelTCPListeners = map[string]*LT.Listener{}
-	tunnelUDPListeners = map[string]*LT.PacketConn{}
+	tunnelTCPListeners = map[tunnelKey]*LT.Listener{}
+	tunnelUDPListeners = map[tunnelKey]*LT.PacketConn{}
 	inboundListeners   = map[string]C.InboundListener{}
 	// Names registered in inboundListeners that are not serving, because a failed
 	// patch could not release them. Guarded by inboundMux.
 	unusableInboundListeners = map[string]struct{}{}
 	tunLister                tunListener
 	newTunListener           = func(config LC.Tun, tunnel C.Tunnel) (tunListener, error) { return sing_tun.New(config, tunnel) }
+	newMixedUDP              = socks.NewUDP
 	shadowSocksListener      C.MultiAddrListener
 	vmessListener            *sing_vmess.Listener
 	tuicListener             *tuic.Listener
@@ -73,6 +73,15 @@ var (
 	LastTunConf  LC.Tun
 	LastTuicConf LC.TuicServer
 )
+
+// tunnelKey identifies a tunnel listener by value; encoding the fields into a
+// string would alias entries whose target or proxy name contains '/'.
+type tunnelKey struct {
+	network string
+	addr    string
+	target  string
+	proxy   string
+}
 
 type tunListener interface {
 	OnReload()
@@ -289,7 +298,7 @@ func ReCreateShadowSocks(shadowSocksConfig string, tunnel C.Tunnel) {
 	}()
 
 	var ssConfig LC.ShadowsocksServer
-	if addr, cipher, password, err := embedSS.ParseSSURL(shadowSocksConfig); err == nil {
+	if addr, cipher, password, parseErr := embedSS.ParseSSURL(shadowSocksConfig); parseErr == nil {
 		ssConfig = LC.ShadowsocksServer{
 			Enable:   len(shadowSocksConfig) > 0,
 			Listen:   addr,
@@ -297,6 +306,8 @@ func ReCreateShadowSocks(shadowSocksConfig string, tunnel C.Tunnel) {
 			Cipher:   cipher,
 			Udp:      true,
 		}
+	} else if shadowSocksConfig != "" {
+		err = parseErr
 	}
 
 	shouldIgnore := false
@@ -343,12 +354,14 @@ func ReCreateVmess(vmessConfig string, tunnel C.Tunnel) {
 	}()
 
 	var vsConfig LC.VmessServer
-	if addr, username, password, err := sing_vmess.ParseVmessURL(vmessConfig); err == nil {
+	if addr, username, password, parseErr := sing_vmess.ParseVmessURL(vmessConfig); parseErr == nil {
 		vsConfig = LC.VmessServer{
 			Enable: len(vmessConfig) > 0,
 			Listen: addr,
 			Users:  []LC.VmessUser{{Username: username, UUID: password, AlterID: 1}},
 		}
+	} else if vmessConfig != "" {
+		err = parseErr
 	}
 
 	shouldIgnore := false
@@ -489,46 +502,38 @@ func ReCreateMixed(port int, tunnel C.Tunnel) {
 
 	addr := genAddr(BindAddress(), port, AllowLan())
 
-	shouldTCPIgnore := false
-	shouldUDPIgnore := false
-
 	if mixedListener != nil {
 		if mixedListener.RawAddress() != addr {
 			mixedListener.Close()
 			mixedListener = nil
-		} else {
-			shouldTCPIgnore = true
 		}
 	}
 	if mixedUDPLister != nil {
 		if mixedUDPLister.RawAddress() != addr {
 			mixedUDPLister.Close()
 			mixedUDPLister = nil
-		} else {
-			shouldUDPIgnore = true
 		}
-	}
-
-	if shouldTCPIgnore && shouldUDPIgnore {
-		return
 	}
 
 	if portIsZero(addr) {
 		return
 	}
 
-	mixedListener, err = mixed.New(addr, tunnel)
-	if err != nil {
-		return
+	if mixedListener == nil {
+		mixedListener, err = mixed.New(addr, tunnel)
+		if err != nil {
+			return
+		}
+		log.Infoln("Mixed(http+socks) proxy listening at: %s", mixedListener.Address())
 	}
 
-	mixedUDPLister, err = socks.NewUDP(addr, tunnel)
-	if err != nil {
-		mixedListener.Close()
-		return
+	if mixedUDPLister == nil {
+		var udpErr error
+		mixedUDPLister, udpErr = newMixedUDP(addr, tunnel)
+		if udpErr != nil {
+			log.Warnln("Failed to start Mixed UDP Listener: %s", udpErr)
+		}
 	}
-
-	log.Infoln("Mixed(http+socks) proxy listening at: %s", mixedListener.Address())
 }
 
 func ReCreateTun(tunConf LC.Tun, tunnel C.Tunnel) error {
@@ -608,46 +613,21 @@ func PatchTunnel(tunnels []LC.Tunnel, tunnel C.Tunnel) {
 	tunnelMux.Lock()
 	defer tunnelMux.Unlock()
 
-	type addrProxy struct {
-		network string
-		addr    string
-		target  string
-		proxy   string
+	oldElm := make([]tunnelKey, 0, len(tunnelTCPListeners)+len(tunnelUDPListeners))
+	for key := range tunnelTCPListeners {
+		oldElm = append(oldElm, key)
 	}
-
-	tcpOld := lo.Map(
-		lo.Keys(tunnelTCPListeners),
-		func(key string, _ int) addrProxy {
-			parts := strings.Split(key, "/")
-			return addrProxy{
-				network: "tcp",
-				addr:    parts[0],
-				target:  parts[1],
-				proxy:   parts[2],
-			}
-		},
-	)
-	udpOld := lo.Map(
-		lo.Keys(tunnelUDPListeners),
-		func(key string, _ int) addrProxy {
-			parts := strings.Split(key, "/")
-			return addrProxy{
-				network: "udp",
-				addr:    parts[0],
-				target:  parts[1],
-				proxy:   parts[2],
-			}
-		},
-	)
-	oldElm := lo.Union(tcpOld, udpOld)
+	for key := range tunnelUDPListeners {
+		oldElm = append(oldElm, key)
+	}
 
 	newElm := lo.FlatMap(
 		tunnels,
-		func(tunnel LC.Tunnel, _ int) []addrProxy {
+		func(tunnel LC.Tunnel, _ int) []tunnelKey {
 			return lo.Map(
 				tunnel.Network,
-				func(network string, _ int) addrProxy {
-					return addrProxy{
+				func(network string, _ int) tunnelKey {
+					return tunnelKey{
 						network: network,
 						addr:    tunnel.Address,
 						target:  tunnel.Target,
@@ -661,35 +641,37 @@ func PatchTunnel(tunnels []LC.Tunnel, tunnel C.Tunnel) {
 	needClose, needCreate := lo.Difference(oldElm, newElm)
 
 	for _, elm := range needClose {
-		key := fmt.Sprintf("%s/%s/%s", elm.addr, elm.target, elm.proxy)
 		if elm.network == "tcp" {
-			tunnelTCPListeners[key].Close()
-			delete(tunnelTCPListeners, key)
+			if l, ok := tunnelTCPListeners[elm]; ok {
+				l.Close()
+				delete(tunnelTCPListeners, elm)
+			}
 		} else {
-			tunnelUDPListeners[key].Close()
-			delete(tunnelUDPListeners, key)
+			if l, ok := tunnelUDPListeners[elm]; ok {
+				l.Close()
+				delete(tunnelUDPListeners, elm)
+			}
 		}
 	}
 
 	lc := inbound.NewListenConfig()
 	for _, elm := range needCreate {
-		key := fmt.Sprintf("%s/%s/%s", elm.addr, elm.target, elm.proxy)
 		if elm.network == "tcp" {
 			l, err := LT.New(elm.addr, elm.target, elm.proxy, lc, tunnel)
 			if err != nil {
 				log.Errorln("Start tunnel %s error: %s", elm.target, err.Error())
 				continue
 			}
-			tunnelTCPListeners[key] = l
-			log.Infoln("Tunnel(tcp/%s) proxy %s listening at: %s", elm.target, elm.proxy, tunnelTCPListeners[key].Address())
+			tunnelTCPListeners[elm] = l
+			log.Infoln("Tunnel(tcp/%s) proxy %s listening at: %s", elm.target, elm.proxy, l.Address())
 		} else {
 			l, err := LT.NewUDP(elm.addr, elm.target, elm.proxy, lc, tunnel)
 			if err != nil {
 				log.Errorln("Start tunnel %s error: %s", elm.target, err.Error())
 				continue
 			}
-			tunnelUDPListeners[key] = l
-			log.Infoln("Tunnel(udp/%s) proxy %s listening at: %s", elm.target, elm.proxy, tunnelUDPListeners[key].Address())
+			tunnelUDPListeners[elm] = l
+			log.Infoln("Tunnel(udp/%s) proxy %s listening at: %s", elm.target, elm.proxy, l.Address())
 		}
 	}
 }

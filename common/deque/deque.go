@@ -304,6 +304,9 @@ func (q *Deque[T]) Grow(n int) {
 		c <<= 1
 	}
 	if l == 0 {
+		if q.minCap == 0 {
+			q.minCap = minCapacity
+		}
 		q.buf = make([]T, c)
 		q.head = 0
 		q.tail = 0
@@ -649,6 +652,9 @@ func (q *Deque[T]) shrinkToFit() {
 		}
 
 		c := q.minCap
+		if c < minCapacity {
+			c = minCapacity
+		}
 		for c < q.count {
 			c <<= 1
 		}

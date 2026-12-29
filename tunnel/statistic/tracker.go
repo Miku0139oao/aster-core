@@ -219,8 +219,9 @@ func (tt *tcpTracker) ReadBuffer(buffer *buf.Buffer) (err error) {
 		if c.portalOffset >= len(c.portalResponse) {
 			return io.EOF
 		}
-		_, err = buffer.Write(c.portalResponse[c.portalOffset:])
-		c.portalOffset = len(c.portalResponse)
+		var n int
+		n, err = buffer.Write(c.portalResponse[c.portalOffset:])
+		c.portalOffset += n
 		return err
 	}
 	err = tt.Conn.ReadBuffer(buffer)

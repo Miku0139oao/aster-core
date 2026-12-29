@@ -26,6 +26,14 @@ var (
 // while keeping lengths read from untrusted protocol headers bounded.
 const maxSniffBufferSize = 64 * 1024
 
+// maxSniffRounds bounds how many times one connection re-runs the sniffers over
+// its buffered prefix. Every round parses from the start of the buffer, and
+// several sniffers ask for one more byte at a time, so a peer that dribbles
+// data could otherwise force O(n^2) parsing work up to maxSniffBufferSize.
+// When the budget is spent sniffing is abandoned and the connection is relayed
+// unchanged.
+const maxSniffRounds = 64
+
 type Dispatcher struct {
 	enable          bool
 	sniffers        []configuredSniffer
@@ -237,7 +245,10 @@ func (sd *Dispatcher) sniffDomain(conn *N.BufferedConn, metadata *C.Metadata) (s
 	// After the initial read, all candidates and retries share a fresh budget.
 	deadline := time.Now().Add(1 * time.Second)
 	want := conn.Buffered()
-	for len(candidates) > 0 {
+	for rounds := 0; len(candidates) > 0; rounds++ {
+		if rounds >= maxSniffRounds {
+			return "", SnifferConfig{}, ErrorSniffFailed
+		}
 		// Reject an unmet oversized request before Grow or Peek. Otherwise Peek
 		// fills the bounded buffer before reporting that the request cannot fit.
 		if want > maxSniffBufferSize && want > conn.Buffered() {

@@ -7,10 +7,12 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/Miku0139oao/aster-core/common/net/packet"
 	sudokuobfs "github.com/Miku0139oao/aster-core/transport/sudoku/obfs/sudoku"
 )
 
@@ -393,5 +395,242 @@ func TestUoTPacketConnReadFrom(t *testing.T) {
 	}
 	if udp := from.(*net.UDPAddr); udp.String() != "1.2.3.4:5353" || len(udp.IP) != net.IPv4len {
 		t.Fatalf("peer = %v (%d-byte IP), want 1.2.3.4:5353 as IPv4", from, len(udp.IP))
+	}
+}
+
+func TestUoTPacketConnWaitReadFromLargeDatagram(t *testing.T) {
+	const payloadLen = 12 * 1024
+	payload := bytes.Repeat([]byte{0x5a}, payloadLen)
+
+	// A domain peer is dropped; the large datagram that follows must be delivered
+	// whole rather than dropped as io.ErrShortBuffer by a fixed read buffer.
+	domainAddr, err := EncodeAddress("example.com:53")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ipAddr, err := EncodeAddress("8.8.8.8:53")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stream []byte
+	stream = binary.BigEndian.AppendUint16(stream, uint16(len(domainAddr)))
+	stream = binary.BigEndian.AppendUint16(stream, 3)
+	stream = append(stream, domainAddr...)
+	stream = append(stream, []byte("dns")...)
+	stream = binary.BigEndian.AppendUint16(stream, uint16(len(ipAddr)))
+	stream = binary.BigEndian.AppendUint16(stream, uint16(payloadLen))
+	stream = append(stream, ipAddr...)
+	stream = append(stream, payload...)
+
+	client, server := net.Pipe()
+	defer client.Close()
+	go func() {
+		_, _ = server.Write(stream)
+		_ = server.Close()
+	}()
+
+	pc := packet.NewEnhancePacketConn(NewUoTPacketConn(client))
+	data, put, from, err := pc.WaitReadFrom()
+	if err != nil {
+		t.Fatalf("WaitReadFrom: %v", err)
+	}
+	if put == nil {
+		t.Fatal("WaitReadFrom returned no put function")
+	}
+	if !bytes.Equal(data, payload) {
+		t.Fatalf("payload length = %d, want %d", len(data), payloadLen)
+	}
+	if udp, ok := from.(*net.UDPAddr); !ok || udp.String() != "8.8.8.8:53" {
+		t.Fatalf("peer = %v, want 8.8.8.8:53", from)
+	}
+	put()
+}
+
+type earlyMetaTestConn struct {
+	net.Conn
+}
+
+func (earlyMetaTestConn) HTTPMaskEarlyHandshakeUserHash() string { return "early-user-hash" }
+
+func isTimeoutErr(err error) bool {
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		return true
+	}
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
+}
+
+func newSessionIntentTestConfig() *ProtocolConfig {
+	const key = "session-intent-timeout-key"
+	cfg := DefaultConfig()
+	cfg.Key = key
+	cfg.Table = sudokuobfs.NewTable(key, "prefer_ascii")
+	cfg.DisableHTTPMask = true
+	cfg.HandshakeTimeoutSeconds = 1
+	return cfg
+}
+
+func TestReadServerSessionBoundedByHandshakeTimeout(t *testing.T) {
+	t.Run("kip", func(t *testing.T) {
+		serverConn, clientConn := net.Pipe()
+		t.Cleanup(func() {
+			_ = serverConn.Close()
+			_ = clientConn.Close()
+		})
+		serverCfg := newSessionIntentTestConfig()
+		clientCfg := newSessionIntentTestConfig()
+
+		clientDone := make(chan net.Conn, 1)
+		clientErr := make(chan error, 1)
+		go func() {
+			c, err := ClientHandshake(clientConn, clientCfg)
+			if err != nil {
+				clientErr <- err
+				return
+			}
+			clientDone <- c
+		}()
+
+		handshaked, meta, err := ServerHandshake(serverConn, serverCfg)
+		if err != nil {
+			t.Fatalf("server handshake: %v", err)
+		}
+		select {
+		case err := <-clientErr:
+			t.Fatalf("client handshake: %v", err)
+		case cConn := <-clientDone:
+			defer cConn.Close()
+		}
+
+		start := time.Now()
+		readErr := make(chan error, 1)
+		go func() {
+			_, readErr2 := ReadServerSession(handshaked, meta)
+			readErr <- readErr2
+		}()
+		select {
+		case err := <-readErr:
+			if err == nil {
+				t.Fatal("ReadServerSession accepted a silent client beyond the handshake timeout")
+			}
+			if !isTimeoutErr(err) {
+				t.Fatalf("ReadServerSession error = %v, want a timeout", err)
+			}
+			if elapsed := time.Since(start); elapsed > 3*time.Second {
+				t.Fatalf("ReadServerSession waited %v, want it bounded by the handshake timeout", elapsed)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("ReadServerSession blocked past the handshake timeout")
+		}
+	})
+
+	t.Run("early", func(t *testing.T) {
+		serverConn, clientConn := net.Pipe()
+		t.Cleanup(func() {
+			_ = serverConn.Close()
+			_ = clientConn.Close()
+		})
+		serverCfg := newSessionIntentTestConfig()
+
+		handshaked, meta, err := ServerHandshake(earlyMetaTestConn{Conn: serverConn}, serverCfg)
+		if err != nil {
+			t.Fatalf("early server handshake: %v", err)
+		}
+
+		start := time.Now()
+		readErr := make(chan error, 1)
+		go func() {
+			_, readErr2 := ReadServerSession(handshaked, meta)
+			readErr <- readErr2
+		}()
+		select {
+		case err := <-readErr:
+			if err == nil {
+				t.Fatal("ReadServerSession accepted a silent early-handshake client beyond the handshake timeout")
+			}
+			if !isTimeoutErr(err) {
+				t.Fatalf("ReadServerSession error = %v, want a timeout", err)
+			}
+			if elapsed := time.Since(start); elapsed > 3*time.Second {
+				t.Fatalf("ReadServerSession waited %v, want it bounded by the handshake timeout", elapsed)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("ReadServerSession blocked past the handshake timeout")
+		}
+	})
+}
+
+func TestReadServerSessionClearsDeadlineAfterIntent(t *testing.T) {
+	serverConn, clientConn := net.Pipe()
+	t.Cleanup(func() {
+		_ = serverConn.Close()
+		_ = clientConn.Close()
+	})
+	serverCfg := newSessionIntentTestConfig()
+	clientCfg := newSessionIntentTestConfig()
+
+	clientDone := make(chan net.Conn, 1)
+	clientErr := make(chan error, 1)
+	go func() {
+		c, err := ClientHandshake(clientConn, clientCfg)
+		if err != nil {
+			clientErr <- err
+			return
+		}
+		if err := WriteKIPMessage(c, KIPTypeStartUoT, nil); err != nil {
+			clientErr <- err
+			return
+		}
+		clientDone <- c
+	}()
+
+	handshaked, meta, err := ServerHandshake(serverConn, serverCfg)
+	if err != nil {
+		t.Fatalf("server handshake: %v", err)
+	}
+	session, err := ReadServerSession(handshaked, meta)
+	if err != nil {
+		t.Fatalf("read server session: %v", err)
+	}
+	var cConn net.Conn
+	select {
+	case err := <-clientErr:
+		t.Fatalf("client: %v", err)
+	case cConn = <-clientDone:
+		defer cConn.Close()
+	}
+	if session.Type != SessionTypeUoT {
+		t.Fatalf("session type = %v, want UoT", session.Type)
+	}
+
+	// Wait past the handshake timeout: the session deadline must have been cleared.
+	time.Sleep(1200 * time.Millisecond)
+	writeErr := make(chan error, 1)
+	go func() {
+		writeErr <- WriteKIPMessage(cConn, KIPTypeKeepAlive, nil)
+	}()
+	readErr := make(chan error, 1)
+	go func() {
+		msg, err := ReadKIPMessage(session.Conn)
+		if err == nil && msg.Type != KIPTypeKeepAlive {
+			err = fmt.Errorf("unexpected message type: %d", msg.Type)
+		}
+		readErr <- err
+	}()
+	select {
+	case err := <-readErr:
+		if err != nil {
+			t.Fatalf("read after session intent: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("read after session intent timed out")
+	}
+	select {
+	case err := <-writeErr:
+		if err != nil {
+			t.Fatalf("client keepalive write: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("client keepalive write did not finish")
 	}
 }

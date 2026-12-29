@@ -91,10 +91,14 @@ func LoadCertificates(certificate string) (*x509.CertPool, error) {
 		loadErr = C.Path.ErrNotSafePath(certificate)
 	} else {
 		certPEMBlock, err := os.ReadFile(certificate)
-		if pool.AppendCertsFromPEM(certPEMBlock) {
+		if err == nil && pool.AppendCertsFromPEM(certPEMBlock) {
 			return pool, nil
 		}
-		loadErr = err
+		if err != nil {
+			loadErr = err
+		} else {
+			loadErr = fmt.Errorf("no valid certificate found in %s", certificate)
+		}
 	}
 	if loadErr != nil {
 		return nil, fmt.Errorf("parse certificate failed, maybe format error:%s, or path error: %s", painTextErr.Error(), loadErr.Error())

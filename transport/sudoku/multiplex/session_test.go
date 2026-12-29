@@ -380,3 +380,249 @@ func TestSessionAnswersPingWithPong(t *testing.T) {
 		t.Fatal("session closed by ping")
 	}
 }
+
+func TestRequestPongCoalescesWhileWriteBlocked(t *testing.T) {
+	sessionConn, peerConn := net.Pipe()
+	session, err := NewServerSession(sessionConn)
+	if err != nil {
+		t.Fatalf("new server session: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = session.Close()
+		_ = peerConn.Close()
+	})
+	_ = peerConn.SetDeadline(time.Now().Add(5 * time.Second))
+
+	var ping [headerSize]byte
+	ping[0] = framePing
+	// Send several pings before reading anything, so the first pong write blocks on the pipe.
+	for i := 0; i < 16; i++ {
+		if _, err := peerConn.Write(ping[:]); err != nil {
+			t.Fatalf("write ping %d: %v", i, err)
+		}
+	}
+
+	var pong [headerSize]byte
+	if _, err := io.ReadFull(peerConn, pong[:]); err != nil {
+		t.Fatalf("read pong: %v", err)
+	}
+	if pong[0] != framePong {
+		t.Fatalf("frame type = %d, want PONG", pong[0])
+	}
+
+	_ = peerConn.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+	var extra [headerSize]byte
+	if n, err := peerConn.Read(extra[:]); err == nil || n != 0 {
+		t.Fatalf("pings queued during a pending pong produced an extra frame: n=%d err=%v type=%d", n, err, extra[0])
+	}
+}
+
+func TestStreamCloseResetsPeerWhilePeerMayWrite(t *testing.T) {
+	clientConn, serverConn := net.Pipe()
+	clientSession, err := NewClientSession(clientConn)
+	if err != nil {
+		t.Fatalf("new client session: %v", err)
+	}
+	serverSession, err := NewServerSession(serverConn)
+	if err != nil {
+		t.Fatalf("new server session: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = clientSession.Close()
+		_ = serverSession.Close()
+	})
+
+	clientStream, err := clientSession.OpenStream(nil)
+	if err != nil {
+		t.Fatalf("open stream: %v", err)
+	}
+	serverStream, _, err := serverSession.AcceptStream()
+	if err != nil {
+		t.Fatalf("accept stream: %v", err)
+	}
+	if err := serverStream.Close(); err != nil {
+		t.Fatalf("close server stream: %v", err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if _, err := clientStream.Write([]byte("x")); err != nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("client writes kept succeeding after the server closed the stream")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func TestStreamCloseAfterRemoteHalfClosePreservesEOF(t *testing.T) {
+	clientConn, serverConn := net.Pipe()
+	clientSession, err := NewClientSession(clientConn)
+	if err != nil {
+		t.Fatalf("new client session: %v", err)
+	}
+	serverSession, err := NewServerSession(serverConn)
+	if err != nil {
+		t.Fatalf("new server session: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = clientSession.Close()
+		_ = serverSession.Close()
+	})
+
+	clientStream, err := clientSession.OpenStream(nil)
+	if err != nil {
+		t.Fatalf("open stream: %v", err)
+	}
+	serverStream, _, err := serverSession.AcceptStream()
+	if err != nil {
+		t.Fatalf("accept stream: %v", err)
+	}
+	if _, err := clientStream.Write([]byte("request")); err != nil {
+		t.Fatalf("write request: %v", err)
+	}
+	if err := clientStream.(interface{ CloseWrite() error }).CloseWrite(); err != nil {
+		t.Fatalf("client close write: %v", err)
+	}
+	if got, err := io.ReadAll(serverStream); err != nil || string(got) != "request" {
+		t.Fatalf("server read = %q, %v", got, err)
+	}
+	if _, err := serverStream.Write([]byte("response")); err != nil {
+		t.Fatalf("server write: %v", err)
+	}
+	if err := serverStream.Close(); err != nil {
+		t.Fatalf("server close: %v", err)
+	}
+	got, err := io.ReadAll(clientStream)
+	if err != nil {
+		t.Fatalf("client read: %v", err)
+	}
+	if string(got) != "response" {
+		t.Fatalf("client read = %q, want response", got)
+	}
+}
+
+func TestSessionResetsDataForUnknownStream(t *testing.T) {
+	sessionConn, peerConn := net.Pipe()
+	session, err := NewServerSession(sessionConn)
+	if err != nil {
+		t.Fatalf("new server session: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = session.Close()
+		_ = peerConn.Close()
+	})
+	_ = peerConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+
+	var data [headerSize]byte
+	putHeader(data[:], frameData, 7, 1)
+	if _, err := peerConn.Write(append(data[:], 'x')); err != nil {
+		t.Fatalf("write data: %v", err)
+	}
+	var reply [headerSize]byte
+	if _, err := io.ReadFull(peerConn, reply[:]); err != nil {
+		t.Fatalf("read reset: %v", err)
+	}
+	if reply[0] != frameReset {
+		t.Fatalf("reply frame type = %d, want RESET", reply[0])
+	}
+	if streamID := binary.BigEndian.Uint32(reply[1:5]); streamID != 7 {
+		t.Fatalf("reply stream id = %d, want 7", streamID)
+	}
+}
+
+func TestReadLoopDoesNotBlockOnUnknownStreamReset(t *testing.T) {
+	sessionConn, peerConn := net.Pipe()
+	session, err := NewServerSession(sessionConn)
+	if err != nil {
+		t.Fatalf("new server session: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = session.Close()
+		_ = peerConn.Close()
+	})
+
+	// The peer never reads, so the RESET write for unknown stream 7 stays blocked
+	// on net.Pipe. That must not stop readLoop from handling later frames.
+	var data [headerSize]byte
+	putHeader(data[:], frameData, 7, 1)
+	if _, err := peerConn.Write(append(data[:], 'x')); err != nil {
+		t.Fatalf("write data: %v", err)
+	}
+
+	var open [headerSize]byte
+	putHeader(open[:], frameOpen, 9, 0)
+	go func() {
+		_, _ = peerConn.Write(open[:])
+	}()
+
+	accepted := make(chan error, 1)
+	go func() {
+		_, _, err := session.AcceptStream()
+		accepted <- err
+	}()
+	select {
+	case err := <-accepted:
+		if err != nil {
+			t.Fatalf("accept stream: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("readLoop blocked on reset write for an unknown stream")
+	}
+}
+
+func TestRegisterStreamRefusedAfterClose(t *testing.T) {
+	sessionConn, peerConn := net.Pipe()
+	t.Cleanup(func() {
+		_ = sessionConn.Close()
+		_ = peerConn.Close()
+	})
+	session := &Session{
+		conn:    sessionConn,
+		streams: make(map[uint32]*stream),
+		closed:  make(chan struct{}),
+	}
+	session.closeWithError(io.ErrClosedPipe)
+
+	if session.registerStream(newStream(session, 1)) {
+		t.Fatal("stream registered on a closed session")
+	}
+}
+
+func TestAcceptStreamRejectsEventAfterClose(t *testing.T) {
+	sessionConn, peerConn := net.Pipe()
+	t.Cleanup(func() {
+		_ = sessionConn.Close()
+		_ = peerConn.Close()
+	})
+	session := &Session{
+		conn:     sessionConn,
+		streams:  make(map[uint32]*stream),
+		acceptCh: make(chan acceptEvent, 1),
+		closed:   make(chan struct{}),
+	}
+	st := newStream(session, 1)
+	session.streams[1] = st
+	session.acceptCh <- acceptEvent{stream: st}
+	session.closeWithError(io.ErrClosedPipe)
+
+	conn, _, err := session.AcceptStream()
+	if err == nil || conn != nil {
+		t.Fatalf("AcceptStream after close = (%v, %v), want error", conn, err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		var buf [1]byte
+		_, readErr := st.Read(buf[:])
+		done <- readErr
+	}()
+	select {
+	case readErr := <-done:
+		if readErr == nil {
+			t.Fatal("stream Read returned nil error after close")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("stream Read blocked forever after session close")
+	}
+}

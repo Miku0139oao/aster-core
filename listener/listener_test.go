@@ -5,12 +5,18 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"strings"
 	"sync"
 	"testing"
+	"time"
 
+	"github.com/Miku0139oao/aster-core/adapter/inbound"
 	C "github.com/Miku0139oao/aster-core/constant"
 	LC "github.com/Miku0139oao/aster-core/listener/config"
 	IN "github.com/Miku0139oao/aster-core/listener/inbound"
+	"github.com/Miku0139oao/aster-core/listener/socks"
+	LT "github.com/Miku0139oao/aster-core/listener/tunnel"
+	"github.com/Miku0139oao/aster-core/log"
 
 	"github.com/stretchr/testify/require"
 )
@@ -681,6 +687,128 @@ func TestReCreateMixedAcceptsIPv6BindAddress(t *testing.T) {
 	require.NotNil(t, mixedListener, "an IPv6 bind address must not be silently treated as port zero")
 	require.Equal(t, fmt.Sprintf("[::1]:%d", port), mixedListener.RawAddress())
 	require.Equal(t, port, GetPorts().MixedPort)
+}
+
+func TestPatchTunnelKeepsProxyNamesContainingSlash(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	port := ln.Addr().(*net.TCPAddr).Port
+	require.NoError(t, ln.Close())
+
+	tunnelMux.Lock()
+	oldTCP, oldUDP := tunnelTCPListeners, tunnelUDPListeners
+	tunnelTCPListeners = map[tunnelKey]*LT.Listener{}
+	tunnelUDPListeners = map[tunnelKey]*LT.PacketConn{}
+	tunnelMux.Unlock()
+	t.Cleanup(func() {
+		tunnelMux.Lock()
+		for _, l := range tunnelTCPListeners {
+			_ = l.Close()
+		}
+		for _, l := range tunnelUDPListeners {
+			_ = l.Close()
+		}
+		tunnelTCPListeners, tunnelUDPListeners = oldTCP, oldUDP
+		tunnelMux.Unlock()
+	})
+
+	tunnels := []LC.Tunnel{{
+		Network: []string{"tcp"},
+		Address: fmt.Sprintf("127.0.0.1:%d", port),
+		Target:  "10.0.0.1:80",
+		Proxy:   "HK/01",
+	}}
+	PatchTunnel(tunnels, recreateStubTunnel{})
+	require.Len(t, tunnelTCPListeners, 1)
+	first := tunnelTCPListeners[tunnelKey{network: "tcp", addr: tunnels[0].Address, target: "10.0.0.1:80", proxy: "HK/01"}]
+	require.NotNil(t, first)
+
+	// An unchanged reload must neither recreate nor panic on the old entry.
+	PatchTunnel(tunnels, recreateStubTunnel{})
+	require.Len(t, tunnelTCPListeners, 1)
+	require.Same(t, first, tunnelTCPListeners[tunnelKey{network: "tcp", addr: tunnels[0].Address, target: "10.0.0.1:80", proxy: "HK/01"}])
+
+	// Removing the tunnel must close the exact entry, not a truncated key.
+	PatchTunnel(nil, recreateStubTunnel{})
+	require.Empty(t, tunnelTCPListeners)
+}
+
+func freeTCPPort(t *testing.T) int {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	port := ln.Addr().(*net.TCPAddr).Port
+	require.NoError(t, ln.Close())
+	return port
+}
+
+func TestReCreateMixedKeepsTCPAndRetriesUDP(t *testing.T) {
+	mixedMux.Lock()
+	oldTCP, oldUDP, oldNewUDP := mixedListener, mixedUDPLister, newMixedUDP
+	mixedListener, mixedUDPLister = nil, nil
+	mixedMux.Unlock()
+	t.Cleanup(func() {
+		mixedMux.Lock()
+		if mixedListener != nil {
+			_ = mixedListener.Close()
+		}
+		if mixedUDPLister != nil {
+			_ = mixedUDPLister.Close()
+		}
+		mixedListener, mixedUDPLister, newMixedUDP = oldTCP, oldUDP, oldNewUDP
+		mixedMux.Unlock()
+	})
+
+	port := freeTCPPort(t)
+
+	prevAllow, prevBind := AllowLan(), BindAddress()
+	SetAllowLan(false)
+	SetBindAddress("*")
+	t.Cleanup(func() {
+		SetAllowLan(prevAllow)
+		SetBindAddress(prevBind)
+	})
+
+	newMixedUDP = func(string, C.Tunnel, ...inbound.Addition) (*socks.UDPListener, error) {
+		return nil, errors.New("udp bind failed")
+	}
+	ReCreateMixed(port, recreateStubTunnel{})
+	require.NotNil(t, mixedListener, "a UDP bind failure must not tear down the TCP mixed listener")
+	require.Nil(t, mixedUDPLister)
+	require.Equal(t, port, GetPorts().MixedPort)
+	firstTCP := mixedListener
+
+	// Bind the retry on an OS-assigned UDP port: the mixed port may fall inside
+	// a Windows excluded UDP port range.
+	newMixedUDP = func(_ string, tunnel C.Tunnel, _ ...inbound.Addition) (*socks.UDPListener, error) {
+		return socks.NewUDP("127.0.0.1:0", tunnel)
+	}
+	ReCreateMixed(port, recreateStubTunnel{})
+	require.Same(t, firstTCP, mixedListener, "a later reload must retry UDP without replacing TCP")
+	require.NotNil(t, mixedUDPLister)
+}
+
+func TestReCreateShadowSocksAndVmessLogMalformedConfig(t *testing.T) {
+	sub := log.SubscribeLevel(log.ERROR)
+	require.NotNil(t, sub)
+	t.Cleanup(func() { log.UnSubscribe(sub) })
+
+	ReCreateShadowSocks("ss://%zz", recreateStubTunnel{})
+	ReCreateVmess("vmess://%zz", recreateStubTunnel{})
+
+	var payloads []string
+	timeout := time.After(2 * time.Second)
+	for len(payloads) < 2 {
+		select {
+		case event := <-sub:
+			if strings.Contains(event.Payload, "Start ShadowSocks server error") ||
+				strings.Contains(event.Payload, "Start Vmess server error") {
+				payloads = append(payloads, event.Payload)
+			}
+		case <-timeout:
+			t.Fatalf("malformed ss-config/vmess-config parse errors were not logged, got %q", payloads)
+		}
+	}
 }
 
 func TestGetPortsAndTuicConfConcurrentWithRecreate(t *testing.T) {

@@ -5,6 +5,8 @@ import (
 	"net"
 	"testing"
 	"time"
+
+	"github.com/Miku0139oao/aster-core/common/structure"
 )
 
 // TestVmessMKCPBranchDialsUDP covers the mkcp branch of Vmess.dialContext: the
@@ -43,4 +45,33 @@ func TestVmessMKCPBranchDialsUDP(t *testing.T) {
 	if len(networks) != 1 || networks[0] != "udp" {
 		t.Fatalf("dialed networks = %v, want [udp]", networks)
 	}
+}
+
+// TestVmessMekyaOutboundIgnoresServerOnlyMaxSessions pins that max-sessions is
+// not an outbound option: the Mekya client never read it, yet out-of-range
+// values rejected the proxy at startup and valid values were a no-op.
+func TestVmessMekyaOutboundIgnoresServerOnlyMaxSessions(t *testing.T) {
+	decoder := structure.NewDecoder(structure.Option{TagName: "proxy", WeaklyTypedInput: true, KeyReplacer: structure.DefaultKeyReplacer})
+	var option VmessOption
+	err := decoder.Decode(map[string]any{
+		"name":    "test",
+		"server":  "1.2.3.4",
+		"port":    443,
+		"uuid":    "b831381d-6324-4d53-ad4f-8cda48b3081c",
+		"alterId": 0,
+		"cipher":  "auto",
+		"network": "mekya",
+		"mekya-opts": map[string]any{
+			"max-sessions": 5000,
+		},
+	}, &option)
+	if err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+
+	v, err := NewVmess(option)
+	if err != nil {
+		t.Fatalf("NewVmess rejected a server-only mekya-opts.max-sessions value: %v", err)
+	}
+	defer v.Close()
 }

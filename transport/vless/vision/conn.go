@@ -112,49 +112,66 @@ func (vc *Conn) Read(b []byte) (int, error) {
 	return vc.ExtendedReader.Read(b)
 }
 
-func (vc *Conn) ReadBuffer(buffer *buf.Buffer) error {
-	if vc.readRemainingBuffer != nil {
-		_, err := buffer.ReadOnceFrom(vc.readRemainingBuffer)
-		if vc.readRemainingBuffer.IsEmpty() {
-			vc.readRemainingBuffer.Release()
-			vc.readRemainingBuffer = nil
-		}
-		return err
-	}
-	if vc.readRemainingContent > 0 {
-		readSize := xrayBufSize          // at least read xrayBufSize
-		if buffer.FreeLen() > readSize { // input buffer larger than xrayBufSize, read as much as possible
-			readSize = buffer.FreeLen()
-		}
-		if readSize > vc.readRemainingContent { // don't read out of bounds
-			readSize = vc.readRemainingContent
-		}
+// maxEmptyContinueFrames bounds the consecutive zero-length PaddingContinue
+// frames accepted by a single read, so a peer streaming empty headers cannot
+// keep ReadBuffer looping.
+const maxEmptyContinueFrames = 1024
 
-		readBuffer := buffer
-		if buffer.FreeLen() < readSize {
-			readBuffer = buf.NewSize(readSize)
-			vc.readRemainingBuffer = readBuffer
-		}
-		n, err := vc.ExtendedReader.Read(readBuffer.FreeBytes()[:readSize])
-		readBuffer.Truncate(n)
-		vc.readRemainingContent -= n
-		vc.FilterTLS(readBuffer.Bytes())
+func (vc *Conn) ReadBuffer(buffer *buf.Buffer) error {
+	emptyContinueFrames := 0
+	for {
 		if vc.readRemainingBuffer != nil {
-			innerErr := vc.ReadBuffer(buffer) // back to top but not losing err
-			if err != nil {
-				err = innerErr
+			_, err := buffer.ReadOnceFrom(vc.readRemainingBuffer)
+			if vc.readRemainingBuffer.IsEmpty() {
+				vc.readRemainingBuffer.Release()
+				vc.readRemainingBuffer = nil
 			}
-		}
-		return err
-	}
-	if vc.readRemainingPadding > 0 {
-		n, err := io.CopyN(io.Discard, vc.ExtendedReader, int64(vc.readRemainingPadding))
-		if err != nil {
 			return err
 		}
-		vc.readRemainingPadding -= int(n)
-	}
-	if vc.readProcess.Load() {
+		if vc.readRemainingContent > 0 {
+			readSize := xrayBufSize          // at least read xrayBufSize
+			if buffer.FreeLen() > readSize { // input buffer larger than xrayBufSize, read as much as possible
+				readSize = buffer.FreeLen()
+			}
+			if readSize > vc.readRemainingContent { // don't read out of bounds
+				readSize = vc.readRemainingContent
+			}
+
+			readBuffer := buffer
+			split := buffer.FreeLen() < readSize
+			if split {
+				readBuffer = buf.NewSize(readSize)
+				vc.readRemainingBuffer = readBuffer
+			}
+			n, err := vc.ExtendedReader.Read(readBuffer.FreeBytes()[:readSize])
+			readBuffer.Truncate(n)
+			vc.readRemainingContent -= n
+			vc.FilterTLS(readBuffer.Bytes())
+			if split {
+				// Hand the caller what fits and keep the rest buffered. Do not
+				// recurse into the top branch: it would turn a failed outer read
+				// into io.EOF and drop the outer error when the inner copy fails.
+				_, innerErr := buffer.ReadOnceFrom(vc.readRemainingBuffer)
+				if vc.readRemainingBuffer.IsEmpty() {
+					vc.readRemainingBuffer.Release()
+					vc.readRemainingBuffer = nil
+				}
+				if err == nil {
+					err = innerErr
+				}
+			}
+			return err
+		}
+		if vc.readRemainingPadding > 0 {
+			n, err := io.CopyN(io.Discard, vc.ExtendedReader, int64(vc.readRemainingPadding))
+			if err != nil {
+				return err
+			}
+			vc.readRemainingPadding -= int(n)
+		}
+		if !vc.readProcess.Load() {
+			return vc.ExtendedReader.ReadBuffer(buffer)
+		}
 		switch vc.lastCommand() {
 		case commandPaddingContinue:
 			// if vc.isTLS || vc.packetsToFilter > 0 {
@@ -189,11 +206,17 @@ func (vc *Conn) ReadBuffer(buffer *buf.Buffer) error {
 				log.Debugln("XTLS Vision read padding: command=%d, payloadLen=%d, paddingLen=%d",
 					command, vc.readRemainingContent, vc.readRemainingPadding)
 			}
-			return vc.ReadBuffer(buffer)
+			if command == commandPaddingContinue && vc.readRemainingContent == 0 && vc.readRemainingPadding == 0 {
+				emptyContinueFrames++
+				if emptyContinueFrames > maxEmptyContinueFrames {
+					return fmt.Errorf("XTLS Vision received too many empty padding frames: %d", emptyContinueFrames)
+				}
+			} else {
+				emptyContinueFrames = 0
+			}
 			//}
 		case commandPaddingEnd:
 			vc.readProcess.Store(false)
-			return vc.ReadBuffer(buffer)
 		case commandPaddingDirect:
 			needReturn := false
 			if vc.input != nil {
@@ -246,7 +269,6 @@ func (vc *Conn) ReadBuffer(buffer *buf.Buffer) error {
 			return err
 		}
 	}
-	return vc.ExtendedReader.ReadBuffer(buffer)
 }
 
 func (vc *Conn) Write(p []byte) (int, error) {

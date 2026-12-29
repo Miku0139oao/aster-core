@@ -14,6 +14,8 @@ import (
 	"net/url"
 	"time"
 
+	"github.com/Miku0139oao/aster-core/common/contextutils"
+
 	connectip "github.com/metacubex/connect-ip-go"
 	"github.com/metacubex/http"
 	"github.com/metacubex/quic-go"
@@ -26,6 +28,19 @@ const (
 	ConnectSNI = "consumer-masque.cloudflareclient.com"
 	ConnectURI = "https://cloudflareaccess.com"
 )
+
+// ParseConnectURI parses connectUri as a CONNECT-IP URI template and rejects
+// template variables, which would request IP flow forwarding (not supported).
+func ParseConnectURI(connectUri string) (*uritemplate.Template, error) {
+	template, err := uritemplate.New(connectUri)
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse connect-ip URI template: %w", err)
+	}
+	if len(template.Varnames()) > 0 {
+		return nil, errors.New("connect-ip: IP flow forwarding not supported")
+	}
+	return template, nil
+}
 
 type IpConn interface {
 	ReadPacket() (b []byte, err error)
@@ -107,6 +122,11 @@ func GenerateCert(privKey *ecdsa.PrivateKey) ([][]byte, error) {
 // Endpoint address is used to check whether the authentication/connection is successful or not.
 // Requires modified connect-ip-go for now to support Cloudflare's non RFC compliant implementation.
 func ConnectTunnel(ctx context.Context, quicConn *quic.Conn, connectUri string) (*http3.Transport, *connectip.Conn, error) {
+	template, err := ParseConnectURI(connectUri)
+	if err != nil {
+		return nil, nil, err
+	}
+
 	tr := &http3.Transport{
 		EnableDatagrams: true,
 		AdditionalSettings: map[uint64]uint64{
@@ -125,7 +145,6 @@ func ConnectTunnel(ctx context.Context, quicConn *quic.Conn, connectUri string) 
 		"User-Agent": []string{""},
 	}
 
-	template := uritemplate.MustNew(connectUri)
 	ipConn, rsp, err := dialEx(ctx, hconn, template, "cf-connect-ip", additionalHeaders, true)
 	if err != nil {
 		_ = tr.Close()
@@ -203,6 +222,24 @@ func dialEx(ctx context.Context, conn *http3.ClientConn, template *uritemplate.T
 	if err != nil {
 		return nil, nil, fmt.Errorf("connect-ip: failed to open request stream: %w", err)
 	}
+	// SendRequestHeader and ReadResponse don't observe ctx, so abort the stream
+	// when ctx is done to avoid blocking forever on a stalled server.
+	callbackDone := make(chan struct{})
+	stop := contextutils.AfterFunc(ctx, func() {
+		defer close(callbackDone)
+		abortRequestStream(rstr)
+	})
+	finishError := func(err error) (*connectip.Conn, *http.Response, error) {
+		if stop() {
+			abortRequestStream(rstr)
+		} else {
+			<-callbackDone
+		}
+		if ctx.Err() != nil {
+			return nil, nil, context.Cause(ctx)
+		}
+		return nil, nil, err
+	}
 	if err := rstr.SendRequestHeader(&http.Request{
 		Method: http.MethodConnect,
 		Proto:  requestProtocol,
@@ -210,14 +247,23 @@ func dialEx(ctx context.Context, conn *http3.ClientConn, template *uritemplate.T
 		Header: headers,
 		URL:    u,
 	}); err != nil {
-		return nil, nil, fmt.Errorf("connect-ip: failed to send request: %w", err)
+		return finishError(fmt.Errorf("connect-ip: failed to send request: %w", err))
 	}
 	// TODO: optimistically return the connection
 	rsp, err := rstr.ReadResponse()
 	if err != nil {
-		return nil, nil, fmt.Errorf("connect-ip: failed to read response: %w", err)
+		return finishError(fmt.Errorf("connect-ip: failed to read response: %w", err))
+	}
+	if !stop() {
+		<-callbackDone
+		abortRequestStream(rstr)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, nil, context.Cause(ctx)
+		}
+		return nil, nil, context.Canceled
 	}
 	if rsp.StatusCode < 200 || rsp.StatusCode > 299 {
+		abortRequestStream(rstr)
 		return nil, rsp, fmt.Errorf("connect-ip: server responded with %d", rsp.StatusCode)
 	}
 	return connectip.NewProxiedConn(rstr), rsp, nil

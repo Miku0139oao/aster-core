@@ -64,8 +64,8 @@ type call[T any] struct {
 	err error
 
 	// These fields are read and written with the singleflight
-	// mutex held before the WaitGroup is done, and are read but
-	// not written after the WaitGroup is done.
+	// mutex held. When a completed call is retained (StoreResult),
+	// they may still be updated after the WaitGroup is done.
 	dups  int
 	chans []chan<- Result[T]
 }
@@ -114,8 +114,8 @@ func (g *Group[T]) Do(key string, fn func() (T, error)) (v T, err error, shared 
 	g.m[key] = c
 	g.mu.Unlock()
 
-	g.doCall(c, key, fn)
-	return c.val, c.err, c.dups > 0
+	shared = g.doCall(c, key, fn)
+	return c.val, c.err, shared
 }
 
 // DoChan is like Do but returns a channel that will receive the
@@ -144,8 +144,10 @@ func (g *Group[T]) DoChan(key string, fn func() (T, error)) <-chan Result[T] {
 	return ch
 }
 
-// doCall handles the single call for a key.
-func (g *Group[T]) doCall(c *call[T], key string, fn func() (T, error)) {
+// doCall handles the single call for a key. It returns whether the call was
+// shared with other callers, computed while the mutex is held so that later
+// duplicate lookups (possible when StoreResult is set) cannot race with it.
+func (g *Group[T]) doCall(c *call[T], key string, fn func() (T, error)) (shared bool) {
 	normalReturn := false
 	recovered := false
 
@@ -159,8 +161,11 @@ func (g *Group[T]) doCall(c *call[T], key string, fn func() (T, error)) {
 
 		g.mu.Lock()
 		defer g.mu.Unlock()
+		shared = c.dups > 0
 		c.wg.Done()
-		if g.m[key] == c && !g.StoreResult {
+		if g.m[key] == c && (!g.StoreResult || c.err != nil) {
+			// Do not retain failed calls, so that a later Do retries fn
+			// instead of returning the cached error forever.
 			delete(g.m, key)
 		}
 
@@ -206,6 +211,8 @@ func (g *Group[T]) doCall(c *call[T], key string, fn func() (T, error)) {
 	if !normalReturn {
 		recovered = true
 	}
+
+	return
 }
 
 // Forget tells the singleflight to forget about a key.  Future calls

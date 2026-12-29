@@ -19,6 +19,10 @@ const (
 	InitialPacketSize             = 1280
 	InitialCongestionWindow       = 32
 	DefaultBBRMaxCongestionWindow = 10000
+
+	// minBBRCongestionWindowPackets is the minimum congestion window, in
+	// packets, that BBR allows (e.g. during PROBE_RTT).
+	minBBRCongestionWindowPackets = 4
 )
 
 func GetInitialPacketSize(quicConn *quic.Conn) congestion.ByteCount {
@@ -254,7 +258,12 @@ func NewBBRSender(
 		minRttSinceLastProbeRtt:   InfiniteRTT,
 		maxDatagramSize:           initialMaxDatagramSize,
 	}
-	b.pacer = newPacer(b.BandwidthEstimate)
+	// Start in STARTUP mode with the STARTUP pacing and CWND gains applied.
+	b.EnterStartupMode(monotime.Time(0))
+	// initialCongestionWindow is in bytes; InitialRtt is used until an RTT
+	// sample is available.
+	b.pacingRate = BandwidthFromDelta(initialCongestionWindow, InitialRtt)
+	b.pacer = newExactPacer(func() Bandwidth { return b.pacingRate })
 	return b
 }
 
@@ -263,7 +272,10 @@ func (b *bbrSender) maxCongestionWindow() congestion.ByteCount {
 }
 
 func (b *bbrSender) minCongestionWindow() congestion.ByteCount {
-	return b.maxDatagramSize * b.initialCongestionWindow
+	// initialCongestionWindow is a byte count, so it must not be multiplied by
+	// the datagram size again. The minimum is a small packet-count floor and is
+	// clamped to the maximum window.
+	return minByteCount(b.maxDatagramSize*minBBRCongestionWindowPackets, b.maxCongestionWindow())
 }
 
 func (b *bbrSender) SetRTTStatsProvider(provider congestion.RTTStatsProvider) {
@@ -608,9 +620,12 @@ func (b *bbrSender) UpdateRecoveryState(hasLosses, isRoundStart bool) {
 
 func (b *bbrSender) UpdateAckAggregationBytes(ackTime monotime.Time, ackedBytes congestion.ByteCount) congestion.ByteCount {
 	// Compute how many bytes are expected to be delivered, assuming max bandwidth
-	// is correct.
-	expectedAckedBytes := congestion.ByteCount(b.maxBandwidth.GetBest()) *
-		congestion.ByteCount(ackTime.Sub(b.aggregationEpochStartTime))
+	// is correct. maxBandwidth is in bits/s and the epoch duration is in
+	// nanoseconds, so convert to bytes.
+	expectedAckedBytes := bytesFromBandwidthAndTimeDelta(
+		Bandwidth(b.maxBandwidth.GetBest()),
+		ackTime.Sub(b.aggregationEpochStartTime),
+	)
 	// Reset the current aggregation epoch as soon as the ack arrival rate is less
 	// than or equal to the max bandwidth.
 	if b.aggregationEpochBytes <= expectedAckedBytes {
@@ -661,8 +676,12 @@ func (b *bbrSender) UpdateGainCyclePhase(now monotime.Time, priorInFlight conges
 }
 
 func (b *bbrSender) GetTargetCongestionWindow(gain float64) congestion.ByteCount {
-	bdp := congestion.ByteCount(b.GetMinRtt()) * congestion.ByteCount(b.BandwidthEstimate())
-	congestionWindow := congestion.ByteCount(gain * float64(bdp))
+	bdp := bdpFromRttAndBandwidth(b.GetMinRtt(), b.BandwidthEstimate())
+	cwnd := gain * float64(bdp)
+	if cwnd > float64(MaxByteCount) {
+		cwnd = float64(MaxByteCount)
+	}
+	congestionWindow := congestion.ByteCount(cwnd)
 
 	// BDP estimate will be zero if no bandwidth samples are available yet.
 	if congestionWindow == 0 {
@@ -670,6 +689,35 @@ func (b *bbrSender) GetTargetCongestionWindow(gain float64) congestion.ByteCount
 	}
 
 	return maxByteCount(congestionWindow, b.minCongestionWindow())
+}
+
+// bdpFromRttAndBandwidth calculates the bandwidth-delay product in bytes from
+// an RTT (in nanoseconds) and a bandwidth estimate (in bits/s).
+func bdpFromRttAndBandwidth(rtt time.Duration, bandwidth Bandwidth) congestion.ByteCount {
+	if bandwidth == infBandwidth {
+		// The bandwidth is unknown until an RTT sample is available.
+		return 0
+	}
+	// Evaluate in float64 to avoid overflowing int64 for large values.
+	bdp := float64(rtt) * float64(bandwidth) / float64(BytesPerSecond) / float64(time.Second)
+	if bdp >= float64(MaxByteCount) {
+		return MaxByteCount
+	}
+	return congestion.ByteCount(bdp)
+}
+
+// bytesFromBandwidthAndTimeDelta calculates the number of bytes delivered by a
+// bandwidth (in bits/s) over a time delta.
+func bytesFromBandwidthAndTimeDelta(bandwidth Bandwidth, delta time.Duration) congestion.ByteCount {
+	if delta <= 0 || bandwidth == 0 {
+		return 0
+	}
+	// Evaluate in float64 to avoid overflowing int64 for large values.
+	bytes := float64(bandwidth) * float64(delta) / float64(BytesPerSecond) / float64(time.Second)
+	if bytes >= float64(MaxByteCount) {
+		return MaxByteCount
+	}
+	return congestion.ByteCount(bytes)
 }
 
 func (b *bbrSender) CheckIfFullBandwidthReached() {
@@ -786,11 +834,14 @@ func (b *bbrSender) OnExitStartup(now monotime.Time) {
 }
 
 func (b *bbrSender) CalculatePacingRate() {
-	if b.BandwidthEstimate() == 0 {
+	bandwidthEstimate := b.BandwidthEstimate()
+	if bandwidthEstimate == 0 || bandwidthEstimate == infBandwidth {
+		// Wait until a real bandwidth estimate is available; keep the current
+		// pacing rate in the meantime.
 		return
 	}
 
-	targetRate := Bandwidth(b.pacingGain * float64(b.BandwidthEstimate()))
+	targetRate := Bandwidth(b.pacingGain * float64(bandwidthEstimate))
 	if b.isAtFullBandwidth {
 		b.pacingRate = targetRate
 		return

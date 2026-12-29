@@ -71,6 +71,12 @@ func NewClient(serverAddr string, serverPorts string, protocol string, auth []by
 }
 
 func (c *Client) connectToServer(dialer utils.PacketDialer) error {
+	// Close the previous session before replacing it, otherwise it stays alive
+	// (kept by keepalive pings and the handleMessage goroutine) and is leaked.
+	if c.quicSession != nil {
+		_ = c.quicSession.CloseWithError(closeErrorCodeGeneric, "")
+		c.quicSession = nil
+	}
 	qs, err := c.transport.QUICDial(c.protocol, c.serverAddr, c.serverPorts, c.tlsConfig, c.quicConfig, c.obfuscator, c.hopInterval, dialer)
 	if err != nil {
 		return err
@@ -154,40 +160,53 @@ func (c *Client) handleMessage(qs *quic.Conn, sessionMap map[uint32]chan *udpMes
 	}
 }
 
-func (c *Client) openStreamWithReconnect(dialer utils.PacketDialer) (*quic.Conn, *wrappedQUICStream, error) {
+func (c *Client) openStreamWithReconnect(dialer utils.PacketDialer) (*quic.Conn, map[uint32]chan *udpMessage, *wrappedQUICStream, error) {
 	c.reconnectMutex.Lock()
 	defer c.reconnectMutex.Unlock()
 	if c.closed {
-		return nil, nil, ErrClosed
+		return nil, nil, nil, ErrClosed
 	}
 	if c.quicSession == nil {
 		if err := c.connectToServer(dialer); err != nil {
 			// Still error, oops
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 	}
 	stream, err := c.quicSession.OpenStream()
 	if err == nil {
-		// All good
-		return c.quicSession, &wrappedQUICStream{stream}, nil
+		// All good.
+		// Snapshot the session map while holding reconnectMutex so it is the map
+		// belonging to this connection (reconnect reassigns both together).
+		c.udpSessionMutex.RLock()
+		sessionMap := c.udpSessionMap
+		c.udpSessionMutex.RUnlock()
+		return c.quicSession, sessionMap, &wrappedQUICStream{stream}, nil
 	}
-	// Something is wrong
-	if nErr, ok := err.(net.Error); ok && nErr.Temporary() {
-		// Temporary error, just return
-		return nil, nil, err
+	// The peer's stream limit is exhausted, but the connection itself is healthy:
+	// do not reconnect (that would leak the current session).
+	var limitErr *quic.StreamLimitReachedError
+	if errors.As(err, &limitErr) {
+		return nil, nil, nil, err
 	}
-	// Permanent error, need to reconnect
+	// The connection is dead (e.g. stateless reset, application close, idle
+	// timeout); reconnect.
 	if err := c.connectToServer(dialer); err != nil {
 		// Still error, oops
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	// We are not going to try again even if it still fails the second time
 	stream, err = c.quicSession.OpenStream()
-	return c.quicSession, &wrappedQUICStream{stream}, err
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	c.udpSessionMutex.RLock()
+	sessionMap := c.udpSessionMap
+	c.udpSessionMutex.RUnlock()
+	return c.quicSession, sessionMap, &wrappedQUICStream{stream}, nil
 }
 
 func (c *Client) DialTCP(host string, port uint16, dialer utils.PacketDialer) (net.Conn, error) {
-	session, stream, err := c.openStreamWithReconnect(dialer)
+	session, _, stream, err := c.openStreamWithReconnect(dialer)
 	if err != nil {
 		return nil, err
 	}
@@ -226,7 +245,7 @@ func (c *Client) DialTCP(host string, port uint16, dialer utils.PacketDialer) (n
 }
 
 func (c *Client) DialUDP(dialer utils.PacketDialer) (UDPConn, error) {
-	session, stream, err := c.openStreamWithReconnect(dialer)
+	session, sessionMap, stream, err := c.openStreamWithReconnect(dialer)
 	if err != nil {
 		return nil, err
 	}
@@ -250,13 +269,11 @@ func (c *Client) DialUDP(dialer utils.PacketDialer) (UDPConn, error) {
 		return nil, fmt.Errorf("connection rejected: %s", sr.Message)
 	}
 
-	// Create a session in the map
+	// Create a session in the map belonging to this connection.
+	// The map was snapshotted together with the session, so registration and
+	// CloseFunc both use the same map that handleMessage looks in.
 	c.udpSessionMutex.Lock()
 	nCh := make(chan *udpMessage, 1024)
-	// Store the current session map for CloseFunc below
-	// to ensures that we are adding and removing sessions on the same map,
-	// as reconnecting will reassign the map
-	sessionMap := c.udpSessionMap
 	sessionMap[sr.UDPSessionID] = nCh
 	c.udpSessionMutex.Unlock()
 

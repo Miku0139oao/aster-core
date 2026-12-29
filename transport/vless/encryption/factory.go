@@ -75,19 +75,19 @@ func NewServer(decryption string) (*ServerInstance, error) {
 		case "random":
 			xorMode = 2
 		default:
-			return nil, fmt.Errorf("invaild vless decryption value: %s", decryption)
+			return nil, fmt.Errorf("invalid vless decryption value: unsupported xor mode")
 		}
 		t := strings.SplitN(strings.TrimSuffix(s[2], "s"), "-", 2)
 		i, err := strconv.Atoi(t[0])
 		if err != nil {
-			return nil, fmt.Errorf("invaild vless decryption value: %s", decryption)
+			return nil, fmt.Errorf("invalid vless decryption value: invalid seconds range")
 		}
 		secondsFrom := int64(i)
 		secondsTo := int64(0)
 		if len(t) == 2 {
 			i, err = strconv.Atoi(t[1])
 			if err != nil {
-				return nil, fmt.Errorf("invaild vless decryption value: %s", decryption)
+				return nil, fmt.Errorf("invalid vless decryption value: invalid seconds range")
 			}
 			secondsTo = int64(i)
 		}
@@ -100,10 +100,10 @@ func NewServer(decryption string) (*ServerInstance, error) {
 			}
 			b, err := base64.RawURLEncoding.DecodeString(r)
 			if err != nil {
-				return nil, fmt.Errorf("invaild vless decryption value: %s", decryption)
+				return nil, fmt.Errorf("invalid vless decryption value: invalid base64 key")
 			}
 			if len(b) != X25519PrivateKeySize && len(b) != MLKEM768SeedLength {
-				return nil, fmt.Errorf("invaild vless decryption value: %s", decryption)
+				return nil, fmt.Errorf("invalid vless decryption value: unexpected key length %d", len(b))
 			}
 			nfsSKeysBytes = append(nfsSKeysBytes, b)
 		}
@@ -114,5 +114,5 @@ func NewServer(decryption string) (*ServerInstance, error) {
 		}
 		return server, nil
 	}
-	return nil, fmt.Errorf("invaild vless decryption value: %s", decryption)
+	return nil, fmt.Errorf("invalid vless decryption value: unexpected format")
 }

@@ -118,7 +118,11 @@ func (t *Tuic) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (_
 }
 
 func (t *Tuic) dial(ctx context.Context) (quicConn *quic.Conn, err error) {
-	_, quicConn, err = common.DialQuic(ctx, t.addr, t.DialOptions(), t.dialer, t.tlsConfig, t.quicConfig, t.option.ReduceRtt)
+	tlsConfig := t.tlsConfig.Clone()
+	if err = t.echConfig.ClientHandle(ctx, tlsConfig); err != nil {
+		return nil, err
+	}
+	_, quicConn, err = common.DialQuic(ctx, t.addr, t.DialOptions(), t.dialer, tlsConfig, t.quicConfig, t.option.ReduceRtt)
 	if err != nil {
 		return nil, err
 	}

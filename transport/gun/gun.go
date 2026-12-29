@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/url"
 	"strings"
@@ -102,33 +103,37 @@ func (g *Conn) Read(b []byte) (n int, err error) {
 }
 
 func (g *Conn) read(b []byte) (n int, err error) {
-	if g.remain > 0 {
-		size := g.remain
-		if len(b) < size {
-			size = len(b)
+	for {
+		if g.remain > 0 {
+			size := g.remain
+			if len(b) < size {
+				size = len(b)
+			}
+
+			n, err = g.reader.Read(b[:size])
+			g.remain -= n
+			return
 		}
 
-		n, err = g.reader.Read(b[:size])
-		g.remain -= n
-		return
-	}
-
-	// 0x00 grpclength(uint32) 0x0A uleb128 payload
-	var discard [6]byte
-	_, err = io.ReadFull(g.reader, discard[:])
-	if err != nil {
-		if err == io.ErrUnexpectedEOF {
-			err = io.EOF
+		// 0x00 grpclength(uint32) 0x0A uleb128 payload
+		var discard [6]byte
+		_, err = io.ReadFull(g.reader, discard[:])
+		if err != nil {
+			if err == io.ErrUnexpectedEOF {
+				err = io.EOF
+			}
+			return 0, err
 		}
-		return 0, err
-	}
 
-	protobufPayloadLen, err := ReadUVariant(g.reader)
-	if err != nil {
-		return 0, ErrInvalidLength
+		protobufPayloadLen, err := ReadUVariant(g.reader)
+		if err != nil {
+			return 0, ErrInvalidLength
+		}
+		if protobufPayloadLen > math.MaxInt {
+			return 0, ErrInvalidLength
+		}
+		g.remain = int(protobufPayloadLen)
 	}
-	g.remain = int(protobufPayloadLen)
-	return g.read(b)
 }
 
 func (g *Conn) Write(b []byte) (n int, err error) {
@@ -260,6 +265,10 @@ func (t *Transport) Close() error {
 	return nil
 }
 
+func negotiatedALPN(conn net.Conn) string {
+	return tlsC.GetTLSConnectionState(conn).NegotiatedProtocol
+}
+
 func NewTransport(dialFn DialFn, tlsConfig *vmess.TLSConfig, gunCfg *Config) *Transport {
 	dialFunc := func(ctx context.Context, network, addr string) (net.Conn, error) {
 		ctx, cancel := context.WithTimeout(ctx, C.DefaultTLSTimeout)
@@ -280,8 +289,7 @@ func NewTransport(dialFn DialFn, tlsConfig *vmess.TLSConfig, gunCfg *Config) *Tr
 		}
 
 		if tlsConfig.ShadowTLS == nil && tlsConfig.Restls == nil && tlsConfig.Reality == nil && tlsConfig.TLSMirror == nil { // shadowtls, restls, reality and tlsmirror don't return the negotiated ALPN
-			state := tlsC.GetTLSConnectionState(conn)
-			if p := state.NegotiatedProtocol; p != Http2NextProtoTLS {
+			if p := negotiatedALPN(conn); p != Http2NextProtoTLS {
 				_ = conn.Close()
 				return nil, fmt.Errorf("http2: unexpected ALPN protocol %s, want %s", p, Http2NextProtoTLS)
 			}
@@ -368,6 +376,14 @@ func (t *Transport) Dial() (net.Conn, error) {
 			response, err := t.transport.RoundTrip(request)
 			if err != nil {
 				return nil, err
+			}
+			if response.StatusCode != http.StatusOK {
+				_ = response.Body.Close()
+				return nil, fmt.Errorf("gun: unexpected HTTP status: %s", response.Status)
+			}
+			if contentType := response.Header.Get("Content-Type"); !strings.HasPrefix(contentType, "application/grpc") {
+				_ = response.Body.Close()
+				return nil, fmt.Errorf("gun: unexpected response %s with Content-Type %q, want application/grpc", response.Status, contentType)
 			}
 			return response.Body, nil
 		},

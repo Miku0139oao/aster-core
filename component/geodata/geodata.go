@@ -12,11 +12,27 @@ type loader struct {
 }
 
 func (l *loader) LoadGeoSite(list string) ([]*router.Domain, error) {
-	return l.LoadSiteByPath(C.GeositeName, list)
+	return l.LoadSiteByPath(geoSiteAsset(), list)
 }
 
 func (l *loader) LoadGeoIP(country string) ([]*router.CIDR, error) {
-	return l.LoadIPByPath(C.GeoipName, country)
+	return l.LoadIPByPath(geoIPAsset(), country)
+}
+
+// geoSiteAsset returns the basename resolved by InitGeoSite, falling back to
+// the constant default only when initialization has not recorded one.
+func geoSiteAsset() string {
+	if name := geoSiteAssetName.Load(); name != "" {
+		return name
+	}
+	return C.GeositeName
+}
+
+func geoIPAsset() string {
+	if name := geoIPAssetName.Load(); name != "" {
+		return name
+	}
+	return C.GeoipName
 }
 
 var loaders map[string]func() LoaderImplementation

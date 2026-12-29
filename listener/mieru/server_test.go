@@ -171,6 +171,72 @@ func TestHandleUDPClosesEndpoint(t *testing.T) {
 	}
 }
 
+// TestHandleUnsupportedCommandClosesConn guards against leaking the accepted
+// mieru stream when the client sends a SOCKS5 command the server does not
+// support (for example BIND).
+func TestHandleUnsupportedCommandClosesConn(t *testing.T) {
+	client, server := newPipePair(t)
+	tunnel := newRecordingTunnel()
+
+	closed := make(chan struct{})
+	var once sync.Once
+	server.Conn = &closeNotifyConn{Conn: server.Conn, onClose: func() { once.Do(func() { close(closed) }) }}
+
+	request := &mierumodel.Request{
+		Command: mieruconstant.Socks5BindCmd,
+		DstAddr: mierumodel.AddrSpec{IP: net.IPv4(1, 2, 3, 4), Port: 443},
+	}
+	go Handle(server, tunnel, request)
+
+	reply := make([]byte, 10)
+	if err := readFullDeadline(client, reply, time.Second); err != nil {
+		t.Fatalf("failed to read socks5 reply: %v", err)
+	}
+	if reply[1] != mieruconstant.Socks5ReplyCommandNotSupported {
+		t.Fatalf("socks5 reply code = %d, want %d", reply[1], mieruconstant.Socks5ReplyCommandNotSupported)
+	}
+
+	select {
+	case <-closed:
+	case <-time.After(time.Second):
+		t.Fatal("unsupported SOCKS5 command did not close the accepted connection")
+	}
+}
+
+// TestHandleUDPAssociateTerminatesOnShortBuffer guards against re-reading a
+// stream after PacketOverStreamTunnel reported io.ErrShortBuffer: the payload
+// is left undrained, so continuing would corrupt every following datagram.
+func TestHandleUDPAssociateTerminatesOnShortBuffer(t *testing.T) {
+	fake := &fakeAssociateConn{reads: []associateRead{
+		{err: io.ErrShortBuffer},
+		{data: bytes.Join([][]byte{
+			{0, 0, 0, 1, 1, 2, 3, 4, 0, 53},
+			[]byte("payload"),
+		}, nil)},
+	}}
+	tunnel := newRecordingTunnel()
+
+	done := make(chan struct{})
+	go func() {
+		handleUDPAssociate(fake, tunnel, inbound.WithInUser("alice"))
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("handleUDPAssociate did not return after a framing error")
+	}
+	if !fake.isClosed() {
+		t.Fatal("UDP endpoint was not closed after a framing error")
+	}
+	select {
+	case metadata := <-tunnel.udpMetadata:
+		t.Fatalf("datagram read from a desynchronized stream was delivered to the tunnel: %+v", metadata)
+	default:
+	}
+}
+
 type closeNotifyConn struct {
 	net.Conn
 	onClose func()

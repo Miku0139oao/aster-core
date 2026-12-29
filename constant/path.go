@@ -136,7 +136,8 @@ func (p *path) MMDB() string {
 			if strings.EqualFold(fi.Name(), "Country.mmdb") ||
 				strings.EqualFold(fi.Name(), "geoip.db") ||
 				strings.EqualFold(fi.Name(), "geoip.metadb") {
-				GeoipName = fi.Name()
+				// Return the resolved path without mutating the package-level
+				// GeoipName: callers on other goroutines read it concurrently.
 				return P.Join(p.homeDir, fi.Name())
 			}
 		}
@@ -155,7 +156,6 @@ func (p *path) ASN() string {
 			continue
 		} else {
 			if strings.EqualFold(fi.Name(), "ASN.mmdb") {
-				ASNName = fi.Name()
 				return P.Join(p.homeDir, fi.Name())
 			}
 		}
@@ -201,7 +201,6 @@ func (p *path) GeoIP() string {
 			continue
 		} else {
 			if strings.EqualFold(fi.Name(), "GeoIP.dat") {
-				GeoipName = fi.Name()
 				return P.Join(p.homeDir, fi.Name())
 			}
 		}
@@ -220,7 +219,6 @@ func (p *path) GeoSite() string {
 			continue
 		} else {
 			if strings.EqualFold(fi.Name(), "GeoSite.dat") {
-				GeositeName = fi.Name()
 				return P.Join(p.homeDir, fi.Name())
 			}
 		}

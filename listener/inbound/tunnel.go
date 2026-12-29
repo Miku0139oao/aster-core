@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 
 	C "github.com/Miku0139oao/aster-core/constant"
 	LT "github.com/Miku0139oao/aster-core/listener/tunnel"
@@ -25,6 +26,7 @@ type Tunnel struct {
 	config *TunnelOption
 	ttl    []*LT.Listener
 	tul    []*LT.PacketConn
+	mu     sync.Mutex
 }
 
 func NewTunnel(options *TunnelOption) (*Tunnel, error) {
@@ -45,6 +47,8 @@ func (t *Tunnel) Config() C.InboundConfig {
 
 // Close implements constant.InboundListener
 func (t *Tunnel) Close() error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	tcpListeners, udpListeners := t.ttl, t.tul
 	t.ttl, t.tul = nil, nil
 	return closeTunnelListeners(tcpListeners, udpListeners)
@@ -72,6 +76,12 @@ func closeTunnelListeners(tcpListeners []*LT.Listener, udpListeners []*LT.Packet
 
 // Address implements constant.InboundListener
 func (t *Tunnel) Address() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.addressLocked()
+}
+
+func (t *Tunnel) addressLocked() string {
 	var addrList []string
 	for _, l := range t.ttl {
 		addrList = append(addrList, "tcp://"+l.Address())
@@ -84,6 +94,8 @@ func (t *Tunnel) Address() string {
 
 // Listen implements constant.InboundListener
 func (t *Tunnel) Listen(tunnel C.Tunnel) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	lc := t.ListenConfig()
 	var tcpListeners []*LT.Listener
 	var udpListeners []*LT.PacketConn
@@ -110,7 +122,7 @@ func (t *Tunnel) Listen(tunnel C.Tunnel) error {
 	}
 	t.ttl = tcpListeners
 	t.tul = udpListeners
-	log.Infoln("Tunnel[%s](%s)proxy listening at: %s", t.Name(), t.config.Target, t.Address())
+	log.Infoln("Tunnel[%s](%s)proxy listening at: %s", t.Name(), t.config.Target, t.addressLocked())
 	return nil
 }
 

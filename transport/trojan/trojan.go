@@ -98,8 +98,8 @@ func ReadPacket(r io.Reader, payload []byte) (net.Addr, int, int, error) {
 	if err != nil {
 		return nil, 0, 0, errors.New("read addr error")
 	}
-	uAddr := addr.UDPAddr()
-	if uAddr == nil {
+	netAddr := socksAddrToNetAddr(addr)
+	if netAddr == nil {
 		return nil, 0, 0, errors.New("parse addr error")
 	}
 
@@ -126,7 +126,27 @@ func ReadPacket(r io.Reader, payload []byte) (net.Addr, int, int, error) {
 		return nil, 0, 0, errors.New("read packet error")
 	}
 
-	return uAddr, length, total - length, nil
+	return netAddr, length, total - length, nil
+}
+
+// domainAddr carries a SOCKS5 domain (ATYP=3) address as a net.Addr without
+// resolving it. socks5.Addr.UDPAddr cannot represent domains, and the Trojan
+// UDP header permits them, so they are preserved for later resolution.
+type domainAddr socks5.Addr
+
+func (a domainAddr) Network() string { return "udp" }
+
+func (a domainAddr) String() string { return socks5.Addr(a).String() }
+
+func socksAddrToNetAddr(addr socks5.Addr) net.Addr {
+	if uAddr := addr.UDPAddr(); uAddr != nil {
+		return uAddr
+	}
+	if len(addr) > 0 && addr[0] == socks5.AtypDomainName {
+		// addr may alias the caller's packet buffer in ReadPacket.
+		return domainAddr(append(socks5.Addr(nil), addr...))
+	}
+	return nil
 }
 
 var _ N.EnhancePacketConn = (*PacketConn)(nil)
@@ -186,11 +206,10 @@ func (pc *PacketConn) WaitReadFrom() (data []byte, put func(), addr net.Addr, er
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	udpAddr := destination.UDPAddr()
-	if udpAddr == nil {
+	addr = socksAddrToNetAddr(destination)
+	if addr == nil {
 		return nil, nil, nil, errors.New("parse addr error")
 	}
-	addr = udpAddr
 
 	data = pool.Get(pool.UDPBufferSize)
 	put = func() {

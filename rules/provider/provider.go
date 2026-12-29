@@ -241,9 +241,15 @@ func rulesParseYAML(buf []byte, strategy ruleStrategy) (ruleStrategy, error) {
 	schema := &RulePayload{}
 	if err := yaml.Unmarshal(bytes.TrimSpace(buf), schema); err == nil {
 		// Files with both payload and rules used to be scraped line-by-line
-		// and could ingest both sections. Keep that fallback path.
+		// and could ingest both sections. The full unmarshal already decoded
+		// both lists, so use them directly instead of the line scanner (which
+		// cannot handle single-line flow documents).
 		if len(schema.Payload) > 0 && len(schema.Rules) > 0 {
-			return rulesParseYAMLLines(buf, strategy)
+			rules := make([]string, 0, len(schema.Payload)+len(schema.Rules))
+			rules = append(rules, schema.Payload...)
+			rules = append(rules, schema.Rules...)
+			insertParsedRules(strategy, rules)
+			return strategy, nil
 		}
 		rules := schema.Payload
 		if len(rules) == 0 {

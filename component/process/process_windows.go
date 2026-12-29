@@ -27,6 +27,9 @@ var (
 	queryProcName uintptr
 
 	once sync.Once
+	// win32InitErr records an initWin32API failure so lookups return
+	// ErrPlatformNotSupport instead of calling a null function pointer.
+	win32InitErr error
 
 	lastTableSize [4]uint32
 
@@ -75,11 +78,15 @@ func findProcessName(network string, ip netip.Addr, srcPort int) (uint32, string
 	once.Do(func() {
 		err := initWin32API()
 		if err != nil {
+			win32InitErr = err
 			log.Errorln("Initialize PROCESS-NAME failed: %s", err.Error())
 			log.Warnln("All PROCESS-NAMES rules will be skipped")
 			return
 		}
 	})
+	if win32InitErr != nil {
+		return 0, "", ErrPlatformNotSupport
+	}
 	isV4 := !ip.Is6()
 	family := windows.AF_INET
 	if !isV4 {
@@ -255,6 +262,9 @@ func getTransportTable(fn uintptr, family int, class int) ([]byte, error) {
 }
 
 func fillTransportTable(s *tableScratch, fn uintptr, family int, class int) (int, error) {
+	if fn == 0 {
+		return 0, ErrPlatformNotSupport
+	}
 	slot := tableSlot(family, class)
 	size := atomic.LoadUint32(&lastTableSize[slot])
 	if size < 256 {
@@ -319,18 +329,6 @@ func portToNativeUint32(port uint16) uint32 {
 }
 
 func getExecPathFromPID(pid uint32) (string, error) {
-	if path, ok := lookupPidPath(pid); ok {
-		return path, nil
-	}
-	path, err := queryExecPathFromPID(pid)
-	if err != nil {
-		return "", err
-	}
-	storePidPath(pid, path)
-	return path, nil
-}
-
-func queryExecPathFromPID(pid uint32) (string, error) {
 	// kernel process starts with a colon in order to distinguish with normal processes
 	switch pid {
 	case 0:
@@ -340,12 +338,38 @@ func queryExecPathFromPID(pid uint32) (string, error) {
 		// reserved pid for windows kernel image
 		return ":System", nil
 	}
+	if queryProcName == 0 {
+		return "", ErrPlatformNotSupport
+	}
 	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
 	if err != nil {
 		return "", err
 	}
 	defer windows.CloseHandle(h)
 
+	start := processStartTime(h)
+	if path, ok := lookupPidPath(pid, start); ok {
+		return path, nil
+	}
+	path, err := execPathByHandle(h)
+	if err != nil {
+		return "", err
+	}
+	storePidPath(pid, path, start)
+	return path, nil
+}
+
+// processStartTime returns the process creation time as a unique per-instance
+// identity, or 0 when it cannot be queried.
+func processStartTime(h windows.Handle) uint64 {
+	var creationTime, exitTime, kernelTime, userTime windows.Filetime
+	if err := windows.GetProcessTimes(h, &creationTime, &exitTime, &kernelTime, &userTime); err != nil {
+		return 0
+	}
+	return uint64(creationTime.HighDateTime)<<32 | uint64(creationTime.LowDateTime)
+}
+
+func execPathByHandle(h windows.Handle) (string, error) {
 	buf := make([]uint16, syscall.MAX_LONG_PATH)
 	size := uint32(len(buf))
 	r1, _, err := syscall.Syscall6(

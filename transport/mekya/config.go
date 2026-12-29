@@ -14,7 +14,7 @@ const (
 	defaultMaxWriteDurationMs             = 100
 	defaultMaxSimultaneousWriteConnection = 128
 	defaultPacketWritingBuffer            = 256
-	defaultMaxSessions                    = 256
+	defaultMaxSessions                    = 1024
 	maximumRequestSize                    = 8 << 20
 	maximumWriteSize                      = 64 << 20
 	maximumPacketWritingBuffer            = 65_536

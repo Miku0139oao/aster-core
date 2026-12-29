@@ -96,31 +96,43 @@ func ipCidrToSubIpCidr(ipNet *net.IPNet) ([]net.IP, int, bool, error) {
 
 func subIpCidr(ip net.IP, maskSize int, isIpv4 bool) ([]net.IP, int, error) {
 	var subIpCidrList []net.IP
-	groupSize := 8
-	if !isIpv4 {
-		groupSize = 16
+	if isIpv4 {
+		if maskSize%8 == 0 {
+			return append(subIpCidrList, ip), maskSize, nil
+		}
+
+		lastByteMaskSize := maskSize % 8
+		lastByteMaskIndex := maskSize / 8
+		subIpCidrNum := 0xFF >> lastByteMaskSize
+		for i := 0; i <= subIpCidrNum; i++ {
+			subIpCidr := make([]byte, len(ip))
+			copy(subIpCidr, ip)
+			subIpCidr[lastByteMaskIndex] += byte(i)
+			subIpCidrList = append(subIpCidrList, subIpCidr)
+		}
+
+		return subIpCidrList, (lastByteMaskIndex + 1) * 8, nil
 	}
 
-	if maskSize%groupSize == 0 {
+	if maskSize%16 == 0 {
 		return append(subIpCidrList, ip), maskSize, nil
 	}
 
-	lastByteMaskSize := maskSize % 8
-	lastByteMaskIndex := maskSize / 8
-	subIpCidrNum := 0xFF >> lastByteMaskSize
-	for i := 0; i <= subIpCidrNum; i++ {
+	// IPv6 mask not aligned to a 16-bit group: enumerate every value of the
+	// straddling group so the remaining bits in both of its bytes are covered.
+	groupIndex := maskSize / 16
+	baseValue := getIpv6GroupValue(ip[groupIndex*2], ip[groupIndex*2+1])
+	subIpCidrNum := 1 << (16 - maskSize%16)
+	for i := 0; i < subIpCidrNum; i++ {
 		subIpCidr := make([]byte, len(ip))
 		copy(subIpCidr, ip)
-		subIpCidr[lastByteMaskIndex] += byte(i)
+		groupValue := baseValue | uint32(i)
+		subIpCidr[groupIndex*2] = byte(groupValue >> 8)
+		subIpCidr[groupIndex*2+1] = byte(groupValue)
 		subIpCidrList = append(subIpCidrList, subIpCidr)
 	}
 
-	newMaskSize := (lastByteMaskIndex + 1) * 8
-	if !isIpv4 {
-		newMaskSize = (lastByteMaskIndex/2 + 1) * 16
-	}
-
-	return subIpCidrList, newMaskSize, nil
+	return subIpCidrList, (groupIndex + 1) * 16, nil
 }
 
 func addIpCidr(trie *IpCidrTrie, isIpv4 bool, ip net.IP, groupSize int) {
@@ -132,6 +144,15 @@ func addIpCidr(trie *IpCidrTrie, isIpv4 bool, ip net.IP, groupSize int) {
 }
 
 func addIpv4Cidr(trie *IpCidrTrie, ip net.IP, groupSize int) {
+	if trie.ipv4Trie.Mark {
+		return
+	}
+	if groupSize == 0 {
+		// Default route (0.0.0.0/0): mark the root so every address matches.
+		trie.ipv4Trie.Mark = true
+		return
+	}
+
 	preNode := trie.ipv4Trie
 	node := preNode.getChild(uint32(ip[0]))
 	if node == nil {
@@ -173,6 +194,15 @@ func addIpv4Cidr(trie *IpCidrTrie, ip net.IP, groupSize int) {
 }
 
 func addIpv6Cidr(trie *IpCidrTrie, ip net.IP, groupSize int) {
+	if trie.ipv6Trie.Mark {
+		return
+	}
+	if groupSize == 0 {
+		// Default route (::/0): mark the root so every address matches.
+		trie.ipv6Trie.Mark = true
+		return
+	}
+
 	preNode := trie.ipv6Trie
 	node := preNode.getChild(getIpv6GroupValue(ip[0], ip[1]))
 	if node == nil {
@@ -185,10 +215,6 @@ func addIpv6Cidr(trie *IpCidrTrie, ip net.IP, groupSize int) {
 	}
 
 	for i := 2; i < groupSize; i += 2 {
-		if ip[i] == 0 && ip[i+1] == 0 {
-			node.Mark = true
-		}
-
 		if node.Mark {
 			return
 		}
@@ -228,6 +254,12 @@ func cleanChild(node *IpCidrNode) {
 }
 
 func search(root *IpCidrNode, groupValues []uint32) *IpCidrNode {
+	if root.Mark {
+		return root
+	}
+	if len(groupValues) == 0 {
+		return nil
+	}
 	node := root.getChild(groupValues[0])
 	if node == nil || node.Mark {
 		return node

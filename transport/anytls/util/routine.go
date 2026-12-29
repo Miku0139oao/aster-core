@@ -9,20 +9,23 @@ import (
 )
 
 func StartRoutine(ctx context.Context, d time.Duration, f func()) {
-	go func() {
-		defer func() {
-			if r := recover(); r != nil {
-				log.Errorln("[BUG] %v %s", r, string(debug.Stack()))
-			}
-		}()
-		for {
-			time.Sleep(d)
-			f()
-			select {
-			case <-ctx.Done():
-				return
-			default:
-			}
+	go startRoutine(ctx, d, f)
+}
+
+func startRoutine(ctx context.Context, d time.Duration, f func()) {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Errorln("[BUG] %v %s", r, string(debug.Stack()))
 		}
 	}()
+	ticker := time.NewTicker(d)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			f()
+		}
+	}
 }

@@ -65,7 +65,12 @@ func (c *L4Client) dialConn(ctx context.Context) (*http3.ClientConn, error) {
 	}
 	defer c.runLock.Release(1)
 	if c.clientConn != nil {
-		return c.clientConn, nil
+		if c.clientConn.Context().Err() != nil {
+			_ = c.clientConn.CloseWithError(0, "client closed")
+			c.clientConn = nil
+		} else {
+			return c.clientConn, nil
+		}
 	}
 
 	if err = c.runCtx.Err(); err != nil {
@@ -94,7 +99,12 @@ func (c *L4Client) DialContext(ctx context.Context, network, address string) (ne
 	}
 	stream, err := clientConn.OpenRequestStream(ctx)
 	if err != nil {
-		_ = c.closeConn(clientConn) // close underlay connection if we failed to open a stream
+		// OpenRequestStream honors ctx while waiting for stream credit, so only
+		// tear down the shared connection when the connection itself failed.
+		if clientConn.Context().Err() != nil || errors.Is(err, net.ErrClosed) ||
+			(!errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded)) {
+			_ = c.closeConn(clientConn)
+		}
 		return nil, err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodConnect, "https://"+address, nil)

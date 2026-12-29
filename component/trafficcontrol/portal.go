@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"html/template"
 	"net"
@@ -73,7 +74,11 @@ func (m *Manager) preparePortal(config PortalConfig) (*portalService, error) {
 		_ = listener.Close()
 		return nil, err
 	}
-	service.server = &http.Server{Handler: http.HandlerFunc(m.servePortal), ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16 << 10}
+	// ReadTimeout bounds how long net/http may drain an unread request body
+	// after the handler returns (finishRequest closes the request body without
+	// the header deadline), so a client that stalls its body cannot pin the
+	// handler goroutine indefinitely or block shutdown.
+	service.server = &http.Server{Handler: http.HandlerFunc(m.servePortal), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16 << 10}
 	return service, nil
 }
 
@@ -131,10 +136,16 @@ func closePortalService(service *portalService) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	err := service.server.Shutdown(ctx)
-	if err == http.ErrServerClosed {
+	if err == nil || errors.Is(err, http.ErrServerClosed) {
 		return nil
 	}
-	return err
+	// Shutdown timed out waiting for active connections (for example a client
+	// stalled while sending a request body). Force-close them so the portal
+	// cannot block the caller's final checkpoint and shutdown.
+	if closeErr := service.server.Close(); closeErr != nil {
+		return errors.Join(err, closeErr)
+	}
+	return nil
 }
 
 func (m *Manager) stopPortal() error {
@@ -153,7 +164,7 @@ func (s *Session) PortalURL() string {
 	now := s.manager.now()
 	for _, policy := range binding.policies {
 		if policy.state.OverQuota.Load() {
-			policy.refreshQuota(now)
+			s.manager.refreshQuota(policy, now)
 		}
 		if policy.state.OverQuota.Load() && policy.spec.Quota.Portal {
 			ids = append(ids, policy.spec.ID)
@@ -185,6 +196,14 @@ func (m *Manager) signedPortalURL(ids []string, expires time.Time) string {
 }
 
 func (m *Manager) servePortal(writer http.ResponseWriter, request *http.Request) {
+	// The portal only serves bodyless GET/HEAD requests. Rejecting bodies up
+	// front avoids the server draining up to maxPostHandlerReadBytes from a
+	// stalled client after the handler returns.
+	if request.ContentLength != 0 || len(request.TransferEncoding) > 0 {
+		writer.Header().Set("Connection", "close")
+		http.Error(writer, "不支援的請求內容。", http.StatusBadRequest)
+		return
+	}
 	writer.Header().Set("Cache-Control", "no-store, max-age=0")
 	writer.Header().Set("Pragma", "no-cache")
 	writer.Header().Set("X-Content-Type-Options", "nosniff")

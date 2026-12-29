@@ -24,6 +24,12 @@ const (
 	// (rekey) cycle. OpenVPN servers typically rekey every hour; the
 	// renegotiation itself should complete in seconds.
 	renegotiateTimeout = 30 * time.Second
+
+	// maxControlPayloadSize bounds the TLS application data accumulated while
+	// parsing the key method 2 server record or the pushed options. OpenVPN
+	// control strings are far smaller; the cap prevents a misbehaving peer
+	// from growing these buffers without limit.
+	maxControlPayloadSize = 16 * 1024
 )
 
 type Client struct {
@@ -31,6 +37,7 @@ type Client struct {
 	mux    *PacketMux
 
 	control *ControlChannel
+	tlsLock sync.Mutex
 	tlsConn *tls.Conn
 	data    *DataChannel
 	push    *PushReply
@@ -114,20 +121,24 @@ func (c *Client) Handshake(ctx context.Context) (*PushReply, error) {
 	if err != nil {
 		return nil, err
 	}
+	stopRetransmit := c.startControlRetransmit(ctx)
 	controlConn := NewControlConn(c.control)
-	c.tlsConn = tls.Client(controlConn, tlsConfig)
+	tlsConn := tls.Client(controlConn, tlsConfig)
+	c.setTLSConn(tlsConn)
 	if deadline, ok := ctx.Deadline(); ok {
-		_ = c.tlsConn.SetDeadline(deadline)
+		_ = tlsConn.SetDeadline(deadline)
 	}
-	if err := c.tlsConn.HandshakeContext(ctx); err != nil {
+	if err := tlsConn.HandshakeContext(ctx); err != nil {
+		stopRetransmit()
 		return nil, fmt.Errorf("openvpn tls handshake: %w", err)
 	}
 
-	push, err := c.doKeyExchange(ctx)
+	push, err := c.doKeyExchange(ctx, tlsConn)
+	stopRetransmit()
 	if err != nil {
 		return nil, err
 	}
-	_ = c.tlsConn.SetDeadline(time.Time{})
+	_ = tlsConn.SetDeadline(time.Time{})
 	go c.watchControl()
 	return push, nil
 }
@@ -136,7 +147,7 @@ func (c *Client) Handshake(ctx context.Context) (*PushReply, error) {
 // control channel and creates a fresh data channel. It is used both for the
 // initial handshake and for subsequent TLS renegotiations (rekeys).
 // On success, c.data is atomically replaced with the new DataChannel.
-func (c *Client) doKeyExchange(ctx context.Context) (*PushReply, error) {
+func (c *Client) doKeyExchange(ctx context.Context, tlsConn *tls.Conn) (*PushReply, error) {
 	primaryCipher := c.config.Cipher
 	if len(c.config.DataCiphers) > 0 {
 		primaryCipher = normalizeCipher(c.config.DataCiphers[0])
@@ -155,10 +166,10 @@ func (c *Client) doKeyExchange(ctx context.Context) (*PushReply, error) {
 	if err != nil {
 		return nil, err
 	}
-	if _, err := c.tlsConn.Write(clientBytes); err != nil {
+	if _, err := tlsConn.Write(clientBytes); err != nil {
 		return nil, fmt.Errorf("write key method 2 client record: %w", err)
 	}
-	serverRecord, err := c.readServerKeyMethod(ctx)
+	serverRecord, err := c.readServerKeyMethod(ctx, tlsConn)
 	if err != nil {
 		return nil, err
 	}
@@ -173,12 +184,15 @@ func (c *Client) doKeyExchange(ctx context.Context) (*PushReply, error) {
 		return nil, fmt.Errorf("derive data channel keys: %w", err)
 	}
 
-	if _, err := c.tlsConn.Write([]byte(PushRequest + "\x00")); err != nil {
+	if _, err := tlsConn.Write([]byte(PushRequest + "\x00")); err != nil {
 		return nil, fmt.Errorf("write push request: %w", err)
 	}
-	push, err := c.readPushReply(ctx)
+	push, err := c.readPushReply(ctx, tlsConn)
 	if err != nil {
 		return nil, err
+	}
+	if push == nil {
+		return nil, errors.New("openvpn push reply is empty")
 	}
 	c.push = push
 
@@ -213,7 +227,9 @@ func (c *Client) WriteIPPacket(ctx context.Context, packet []byte) error {
 }
 
 func (c *Client) WritePing(ctx context.Context) error {
-	return c.writeDataPacket(ctx, openVPNPingPacket, false)
+	// OpenVPN sends pings through the compression layer, so comp-lzo pings
+	// carry the same framing (0xFA when not compressed) as data packets.
+	return c.writeDataPacket(ctx, openVPNPingPacket, true)
 }
 
 func (c *Client) writeDataPacket(ctx context.Context, packet []byte, compress bool) error {
@@ -269,16 +285,21 @@ func (c *Client) ReadIPPacket(ctx context.Context) ([]byte, error) {
 			continue
 		}
 		c.markReceive()
+		// OpenVPN runs pings through the compression layer: with comp-lzo the
+		// peer prepends 0xFA (or compresses) before sending the 16-byte ping
+		// string, and OpenVPN checks for the ping only after decompression.
+		if c.config.CompLZO == CompLzoYes && len(plain) > 0 {
+			plain, err = lzo1xDecompressSafe(plain)
+			if err != nil {
+				// OpenVPN drops packets that fail LZO decompression instead of
+				// tearing down the tunnel.
+				releasePooledPacket(packet, pooled)
+				continue
+			}
+		}
 		if IsPingPacket(plain) {
 			releasePooledPacket(packet, pooled)
 			continue
-		}
-		if c.config.CompLZO == CompLzoYes && len(plain) > 0 {
-			plain, err = lzo1xDecompressSafe(plain)
-		}
-		if err != nil {
-			releasePooledPacket(packet, pooled)
-			return nil, err
 		}
 		// AEAD decryption allocates a fresh plaintext buffer, so the pooled
 		// input can be recycled immediately. CBC decryption (and pass-through
@@ -321,11 +342,11 @@ var errRenegotiateNoTLS = errors.New("cannot renegotiate: tls connection not est
 // renegotiate performs a single TLS renegotiation cycle in reply to a server
 // soft reset advertising serverKeyID:
 // 1. Send our own soft reset at the server-advertised key epoch
-// 2. Renegotiate the TLS session on the existing tlsConn
+// 2. Run a brand-new TLS handshake for the new key epoch
 // 3. Exchange fresh key method 2 records and derive new data channel keys
 // 4. Atomically replace c.data with the new DataChannel
 func (c *Client) renegotiate(serverKeyID uint8) error {
-	if c.tlsConn == nil {
+	if c.getTLSConn() == nil {
 		return errRenegotiateNoTLS
 	}
 	renegCtx, cancel := context.WithTimeout(c.runCtx, renegotiateTimeout)
@@ -335,14 +356,84 @@ func (c *Client) renegotiate(serverKeyID uint8) error {
 		return fmt.Errorf("send soft reset: %w", err)
 	}
 
-	if err := c.tlsConn.HandshakeContext(renegCtx); err != nil {
+	tlsConfig, err := c.tlsConfig()
+	if err != nil {
+		return err
+	}
+	// OpenVPN signals a rekey with a soft reset and expects the client to
+	// start a brand-new TLS session (new key state, new SSL session) by
+	// sending a ClientHello. HandshakeContext on the already-completed
+	// tls.Conn is a no-op in crypto/tls, so build a fresh client over a new
+	// ControlConn for the new epoch and swap it in only once the rekey
+	// succeeds.
+	next := tls.Client(NewControlConn(c.control), tlsConfig)
+	defer func() { _ = next.SetDeadline(time.Time{}) }()
+	if deadline, ok := renegCtx.Deadline(); ok {
+		_ = next.SetDeadline(deadline)
+	}
+
+	stopRetransmit := c.startControlRetransmit(renegCtx)
+	if err := next.HandshakeContext(renegCtx); err != nil {
+		stopRetransmit()
 		return fmt.Errorf("tls renegotiation: %w", err)
 	}
 
-	if _, err := c.doKeyExchange(renegCtx); err != nil {
+	if _, err := c.doKeyExchange(renegCtx, next); err != nil {
+		stopRetransmit()
 		return fmt.Errorf("rekey exchange: %w", err)
 	}
+	stopRetransmit()
+
+	// Clear the renegotiation deadlines; otherwise the control channel's
+	// stored read deadline leaks into the post-rekey watch loop.
+	_ = next.SetDeadline(time.Time{})
+	c.setTLSConn(next)
 	return nil
+}
+
+// startControlRetransmit runs the reliable-layer retransmission timer while a
+// UDP handshake or rekey exchange is in progress. OpenVPN retransmits
+// unacknowledged control packets every tls-timeout; without this a single
+// dropped datagram stalls the handshake until the context deadline. On TCP the
+// stream provides reliability and no timer is started. The returned function
+// stops the driver and waits for it to exit.
+func (c *Client) startControlRetransmit(ctx context.Context) func() {
+	if c.config == nil || c.config.Proto != ProtoUDP || c.control == nil {
+		return func() {}
+	}
+	retransmitCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(ControlRetransmitDelay)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-retransmitCtx.Done():
+				return
+			case <-ticker.C:
+				// A failed datagram write is retried on the next tick; the
+				// handshake context or stop ends the driver.
+				_ = c.control.RetransmitPending(retransmitCtx)
+			}
+		}
+	}()
+	return func() {
+		cancel()
+		<-done
+	}
+}
+
+func (c *Client) setTLSConn(conn *tls.Conn) {
+	c.tlsLock.Lock()
+	c.tlsConn = conn
+	c.tlsLock.Unlock()
+}
+
+func (c *Client) getTLSConn() *tls.Conn {
+	c.tlsLock.Lock()
+	defer c.tlsLock.Unlock()
+	return c.tlsConn
 }
 
 func (c *Client) SinceSend() time.Duration {
@@ -370,8 +461,8 @@ func (c *Client) Close() error {
 	if c.cancel != nil {
 		c.cancel()
 	}
-	if c.tlsConn != nil {
-		_ = c.tlsConn.Close()
+	if tlsConn := c.getTLSConn(); tlsConn != nil {
+		_ = tlsConn.Close()
 	}
 	if c.mux != nil {
 		return c.mux.Close()
@@ -408,54 +499,61 @@ func (c *Client) waitServerReset(ctx context.Context) error {
 	}
 }
 
-func (c *Client) readServerKeyMethod(ctx context.Context) (*KeyMethod2Record, error) {
+func (c *Client) readServerKeyMethod(ctx context.Context, tlsConn *tls.Conn) (*KeyMethod2Record, error) {
 	var buf []byte
 	tmp := make([]byte, 4096)
 	for {
 		if deadline, ok := ctx.Deadline(); ok {
-			_ = c.tlsConn.SetReadDeadline(deadline)
+			_ = tlsConn.SetReadDeadline(deadline)
 		}
-		n, err := c.tlsConn.Read(tmp)
+		n, err := tlsConn.Read(tmp)
 		if err != nil {
 			return nil, fmt.Errorf("read key method 2 server record: %w", err)
+		}
+		if len(buf)+n > maxControlPayloadSize {
+			return nil, fmt.Errorf("read key method 2 server record: control payload exceeds %d bytes", maxControlPayloadSize)
 		}
 		buf = append(buf, tmp[:n]...)
 		record, err := ParseServerKeyMethod2Record(buf)
 		if err == nil {
 			return record, nil
 		}
-		if !strings.Contains(err.Error(), "truncated") && !errors.Is(err, ioStringEOF) {
+		if !strings.Contains(err.Error(), "truncated") && !errors.Is(err, ioStringEOF) && !errors.Is(err, errKeyMethodTruncated) {
 			return nil, err
 		}
 	}
 }
 
-func (c *Client) readPushReply(ctx context.Context) (*PushReply, error) {
+func (c *Client) readPushReply(ctx context.Context, tlsConn *tls.Conn) (*PushReply, error) {
 	var buf []byte
 	tmp := make([]byte, 4096)
 	for {
 		if deadline, ok := ctx.Deadline(); ok {
-			_ = c.tlsConn.SetReadDeadline(deadline)
+			_ = tlsConn.SetReadDeadline(deadline)
 		}
-		n, err := c.tlsConn.Read(tmp)
+		n, err := tlsConn.Read(tmp)
 		if err != nil {
-			if errors.Is(err, io.EOF) && len(buf) > 0 {
-				break
+			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+				return nil, fmt.Errorf("read push reply: %w: truncated control message %q", err, buf)
 			}
 			return nil, fmt.Errorf("read push reply: %w", err)
 		}
+		if len(buf)+n > maxControlPayloadSize {
+			return nil, fmt.Errorf("read push reply: control payload exceeds %d bytes", maxControlPayloadSize)
+		}
 		buf = append(buf, tmp[:n]...)
-		if bytes.Contains(buf, []byte("\x00")) || strings.Contains(string(buf), "PUSH_REPLY") {
-			msg := string(buf)
-			if idx := strings.IndexByte(msg, 0); idx >= 0 {
-				msg = msg[:idx]
+		// OpenVPN control messages are NUL-terminated strings. Once the
+		// terminator is present the message is complete: either it is a valid
+		// PUSH_REPLY or an OpenVPN status/error string such as AUTH_FAILED,
+		// RESTART or EXIT, which must be reported instead of ignored.
+		if idx := bytes.IndexByte(buf, 0); idx >= 0 {
+			reply, err := ParsePushReply(string(buf[:idx]))
+			if err != nil {
+				return nil, fmt.Errorf("read push reply: %w", err)
 			}
-			if reply, err := ParsePushReply(msg); err == nil {
-				return reply, nil
-			}
+			return reply, nil
 		}
 	}
-	return nil, ctx.Err()
 }
 
 func (c *Client) tlsConfig() (*tls.Config, error) {

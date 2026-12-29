@@ -77,3 +77,29 @@ func TestWriteKIPMessageIsOneWrite(t *testing.T) {
 		t.Fatalf("round trip: %+v, %v", msg, err)
 	}
 }
+
+func TestWriteKIPMessagePayloadLengthBound(t *testing.T) {
+	if kipMaxPayload != 65535 {
+		t.Fatalf("kipMaxPayload = %d, want 65535 (uint16 header length)", kipMaxPayload)
+	}
+
+	var w countingWriter
+	if err := WriteKIPMessage(&w, KIPTypeOpenTCP, make([]byte, kipMaxPayload)); err != nil {
+		t.Fatalf("write max payload: %v", err)
+	}
+	msg, err := ReadKIPMessage(bytes.NewReader(w.Bytes()))
+	if err != nil {
+		t.Fatalf("read max payload: %v", err)
+	}
+	if msg.Type != KIPTypeOpenTCP || len(msg.Payload) != kipMaxPayload {
+		t.Fatalf("max payload round trip: type=%d len=%d, want type=%d len=%d", msg.Type, len(msg.Payload), KIPTypeOpenTCP, kipMaxPayload)
+	}
+
+	var rejected countingWriter
+	if err := WriteKIPMessage(&rejected, KIPTypeOpenTCP, make([]byte, kipMaxPayload+1)); err == nil {
+		t.Fatal("payload whose length does not fit the uint16 header must be rejected")
+	}
+	if rejected.writes != 0 || rejected.Len() != 0 {
+		t.Fatal("oversized payload was partially written")
+	}
+}

@@ -10,6 +10,7 @@ import (
 	"github.com/Miku0139oao/aster-core/common/utils"
 	"github.com/Miku0139oao/aster-core/log"
 
+	jlsTLS "github.com/metacubex/jls-tls"
 	"github.com/metacubex/tls"
 	utls "github.com/metacubex/utls"
 	"github.com/mroth/weightedrand/v2"
@@ -247,7 +248,7 @@ func UConfig(config *tls.Config) *utls.Config {
 			return config.VerifyConnection(tlsConnectionState(state))
 		}
 	}
-	config.EncryptedClientHelloConfigList = cfg.EncryptedClientHelloConfigList
+	cfg.EncryptedClientHelloConfigList = config.EncryptedClientHelloConfigList
 	if config.EncryptedClientHelloRejectionVerify != nil {
 		cfg.EncryptedClientHelloRejectionVerify = func(state utls.ConnectionState) error {
 			return config.EncryptedClientHelloRejectionVerify(tlsConnectionState(state))
@@ -319,6 +320,29 @@ func GetTLSConnectionState(conn net.Conn) (tlsState tls.ConnectionState) {
 	case interface{ ConnectionState() utls.ConnectionState }:
 		state := tlsConn.ConnectionState()
 		return tlsConnectionState(state)
+	case interface{ ConnectionState() jlsTLS.ConnectionState }:
+		state := tlsConn.ConnectionState()
+		return jlsConnectionState(state)
 	}
 	return
+}
+
+func jlsConnectionState(state jlsTLS.ConnectionState) (tlsState tls.ConnectionState) {
+	return tls.ConnectionState{
+		Version:                     state.Version,
+		HandshakeComplete:           state.HandshakeComplete,
+		DidResume:                   state.DidResume,
+		CipherSuite:                 state.CipherSuite,
+		CurveID:                     tls.CurveID(state.CurveID),
+		NegotiatedProtocol:          state.NegotiatedProtocol,
+		NegotiatedProtocolIsMutual:  state.NegotiatedProtocolIsMutual,
+		ServerName:                  state.ServerName,
+		PeerCertificates:            state.PeerCertificates,
+		VerifiedChains:              state.VerifiedChains,
+		SignedCertificateTimestamps: state.SignedCertificateTimestamps,
+		OCSPResponse:                state.OCSPResponse,
+		TLSUnique:                   state.TLSUnique,
+		ECHAccepted:                 state.ECHAccepted,
+		HelloRetryRequest:           state.HelloRetryRequest,
+	}
 }

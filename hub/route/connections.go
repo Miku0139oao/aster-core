@@ -45,7 +45,7 @@ func getConnections(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer conn.Close()
-	defer trackHijackedConn(conn)()
+	defer trackHijackedConn(conn, hijackedGeneration(r))()
 	wsDone := wsReadPump(conn)
 
 	// The first snapshot is sent immediately for this client; subsequent

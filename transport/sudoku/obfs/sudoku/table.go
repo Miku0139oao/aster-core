@@ -168,8 +168,8 @@ func tableHintFingerprint(key string, mode string, uplinkPattern string, downlin
 		"sudoku-table-hint",
 		key,
 		mode,
-		strings.ToLower(strings.TrimSpace(uplinkPattern)),
-		strings.ToLower(strings.TrimSpace(downlinkPattern)),
+		normalizeCustomPattern(uplinkPattern),
+		normalizeCustomPattern(downlinkPattern),
 	}, "\x00")))
 	return binary.BigEndian.Uint32(sum[:4])
 }

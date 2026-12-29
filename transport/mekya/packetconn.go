@@ -55,10 +55,10 @@ func (c *wrappedPacketConn) addSession(session *serverSession) error {
 
 func (c *wrappedPacketConn) readSession(session *serverSession) {
 	defer session.Close()
-	buf := make([]byte, 2000)
+	buf := make([]byte, 64*1024)
 	for {
 		n, err := session.Read(buf)
-		if err != nil || n > len(buf) {
+		if err != nil {
 			return
 		}
 		payload := append([]byte(nil), buf[:n]...)

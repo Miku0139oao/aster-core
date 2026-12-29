@@ -40,7 +40,7 @@ func dialUDP(network string, lAddr, rAddr netip.AddrPort) (uc *net.UDPConn, err 
 	}
 
 	defer func() {
-		if err != nil {
+		if err != nil && fd >= 0 {
 			syscall.Close(fd)
 		}
 	}()
@@ -62,6 +62,9 @@ func dialUDP(network string, lAddr, rAddr netip.AddrPort) (uc *net.UDPConn, err 
 	}
 
 	fdFile := os.NewFile(uintptr(fd), fmt.Sprintf("net-udp-dial-%s", rAddr.String()))
+	// fdFile now owns fd; clear the raw descriptor so the early-return cleanup
+	// cannot close the same numeric descriptor a second time after fdFile.Close.
+	fd = -1
 	defer fdFile.Close()
 
 	c, err := net.FileConn(fdFile)

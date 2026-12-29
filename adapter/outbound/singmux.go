@@ -149,6 +149,7 @@ func NewSingMux(option SingMuxOption, proxy ProxyAdapter) (ProxyAdapter, error) 
 		},
 	})
 	if err != nil {
+		_ = proxy.Close()
 		return nil, err
 	}
 	outbound := &SingMux{

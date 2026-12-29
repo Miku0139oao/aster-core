@@ -396,6 +396,31 @@ func TestNewMasqueRejectsInvalidIPStack(t *testing.T) {
 	}
 }
 
+func TestNewMasqueRejectsInvalidURI(t *testing.T) {
+	base := MasqueOption{
+		Name:       "masque",
+		Server:     "162.159.198.1",
+		Port:       443,
+		PrivateKey: "MHcCAQEEILI1eOtnbEIh89Fj4yNDuFR6UjayCKI3NdLl3DhetimWoAoGCCqGSM49AwEHoUQDQgAEgyXrE8v+hHsHy3ewSb3WcRjYgCrM9T9hiE0Uv6k2DZ1+4kefrDT9v1Q/8wdRigTf6t6gGNUV8W+IUMdrfUt+9g==",
+		PublicKey:  "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEIaU7MToJm9NKp8YfGxR6r+/h4mcG7SxI8tsW8OR1A5tv/zCzVbCRRh2t87/kxnP6lAy0lkr7qYwu+ox+k3dr6w==",
+		Ip:         "172.16.0.2",
+	}
+	for _, uri := range []string{
+		"https://cloudflareaccess.com/{",
+		"https://cloudflareaccess.com/{id}",
+	} {
+		option := base
+		option.URI = uri
+		_, err := NewMasque(option)
+		if err == nil {
+			t.Fatalf("NewMasque accepted invalid uri %q", uri)
+		}
+		if !strings.Contains(err.Error(), "invalid masque uri") {
+			t.Fatalf("uri %q error = %q, want an invalid masque uri error", uri, err)
+		}
+	}
+}
+
 func TestNewOpenVPNRejectsInvalidIPStack(t *testing.T) {
 	_, err := NewOpenVPN(OpenVPNOption{
 		Name:    "openvpn",

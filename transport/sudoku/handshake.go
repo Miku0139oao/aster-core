@@ -37,6 +37,9 @@ type ServerSession struct {
 
 type HandshakeMeta struct {
 	UserHash string
+	// SessionReadTimeout bounds how long ReadServerSession waits for the
+	// post-handshake session-intent message. Zero disables the bound.
+	SessionReadTimeout time.Duration
 }
 
 // SuspiciousError indicates a potential probing attempt or protocol violation.
@@ -425,13 +428,13 @@ func ServerHandshake(rawConn net.Conn, cfg *ProtocolConfig) (net.Conn, *Handshak
 	if err := cfg.Validate(); err != nil {
 		return nil, nil, fmt.Errorf("invalid config: %w", err)
 	}
-	if userHash, ok := httpmask.EarlyHandshakeUserHash(rawConn); ok {
-		return rawConn, &HandshakeMeta{UserHash: userHash}, nil
-	}
 
 	handshakeTimeout := time.Duration(cfg.HandshakeTimeoutSeconds) * time.Second
 	if handshakeTimeout <= 0 {
 		handshakeTimeout = 5 * time.Second
+	}
+	if userHash, ok := httpmask.EarlyHandshakeUserHash(rawConn); ok {
+		return rawConn, &HandshakeMeta{UserHash: userHash, SessionReadTimeout: handshakeTimeout}, nil
 	}
 
 	bufReader := bufio.NewReader(rawConn)
@@ -478,7 +481,9 @@ func ServerHandshake(rawConn net.Conn, cfg *ProtocolConfig) (net.Conn, *Handshak
 	}
 
 	userHashHex := hex.EncodeToString(ch.UserHash[:])
-	if !globalHandshakeReplay.allow(userHashHex, ch.Nonce, time.Now()) {
+	// Replay state is keyed by server key material: the client-supplied UserHash
+	// is unauthenticated and would let one peer grow the replay user map without bound.
+	if !globalHandshakeReplay.allow(replayIdentityKey(seed), ch.Nonce, time.Now()) {
 		return nil, nil, &SuspiciousError{Err: fmt.Errorf("replay"), Conn: &prefixedRecorderConn{Conn: sConn, prefix: httpHeaderData}}
 	}
 	resolvedTable, err := ResolveClientHelloTable(selectedTable, cfg.tableCandidates(), ch)
@@ -523,7 +528,7 @@ func ServerHandshake(rawConn net.Conn, cfg *ProtocolConfig) (net.Conn, *Handshak
 	}
 
 	sConn.StopRecording()
-	return rc, &HandshakeMeta{UserHash: userHashHex}, nil
+	return rc, &HandshakeMeta{UserHash: userHashHex, SessionReadTimeout: handshakeTimeout}, nil
 }
 
 // ReadServerSession consumes the first post-handshake KIP control message and returns the session intent.
@@ -534,6 +539,12 @@ func ReadServerSession(conn net.Conn, meta *HandshakeMeta) (*ServerSession, erro
 	userHash := ""
 	if meta != nil {
 		userHash = meta.UserHash
+	}
+	if meta != nil && meta.SessionReadTimeout > 0 {
+		// Bound the wait for the session intent so an authenticated peer cannot
+		// complete the handshake and then hold the connection forever.
+		_ = conn.SetReadDeadline(time.Now().Add(meta.SessionReadTimeout))
+		defer func() { _ = conn.SetReadDeadline(time.Time{}) }()
 	}
 
 	first, err := readFirstSessionMessage(conn)

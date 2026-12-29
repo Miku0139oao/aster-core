@@ -19,7 +19,6 @@ import (
 	"github.com/Miku0139oao/aster-core/component/age"
 	"github.com/Miku0139oao/aster-core/component/generator"
 	"github.com/Miku0139oao/aster-core/component/geodata"
-	"github.com/Miku0139oao/aster-core/component/updater"
 	"github.com/Miku0139oao/aster-core/config"
 	C "github.com/Miku0139oao/aster-core/constant"
 	"github.com/Miku0139oao/aster-core/constant/features"
@@ -215,10 +214,6 @@ func main() {
 
 	if err := hub.Parse(configBytes, options...); err != nil {
 		log.Fatalln("Parse config error: %s", err.Error())
-	}
-
-	if updater.GeoAutoUpdate() {
-		updater.RegisterGeoUpdater()
 	}
 
 	if postDown != "" {

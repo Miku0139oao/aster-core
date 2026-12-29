@@ -71,29 +71,33 @@ func Verify(path string) bool {
 }
 
 // ensureIPLoaded lazily opens the configured MMDB the first time a lookup
-// needs it.
-func ensureIPLoaded() {
+// needs it. It reports failure instead of terminating the process so a
+// misrouted lookup (for example during a geodata mode switch) degrades to a
+// rule miss.
+func ensureIPLoaded() error {
 	ipMu.RLock()
 	loaded := ipLoaded
 	ipMu.RUnlock()
 	if loaded {
-		return
+		return nil
 	}
 
 	ipMu.Lock()
 	defer ipMu.Unlock()
 	if ipLoaded {
-		return
+		return nil
 	}
 	mmdbPath := C.Path.MMDB()
 	log.Infoln("Load MMDB file: %s", mmdbPath)
 	mmdb, err := maxminddb.Open(mmdbPath)
 	if err != nil {
-		log.Fatalln("Can't load MMDB: %s", err.Error())
+		log.Warnln("Can't load MMDB: %s", err.Error())
+		return fmt.Errorf("can't load MMDB: %w", err)
 	}
 	ipReader = mmdb
 	ipType = classifyIPDatabase(mmdb)
 	ipLoaded = true
+	return nil
 }
 
 // IPInstance returns a handle for querying the live IP database. LookupCode
@@ -103,27 +107,29 @@ func IPInstance() IPReader {
 	return IPReader{}
 }
 
-func ensureASNLoaded() {
+func ensureASNLoaded() error {
 	asnMu.RLock()
 	loaded := asnLoaded
 	asnMu.RUnlock()
 	if loaded {
-		return
+		return nil
 	}
 
 	asnMu.Lock()
 	defer asnMu.Unlock()
 	if asnLoaded {
-		return
+		return nil
 	}
 	asnPath := C.Path.ASN()
 	log.Infoln("Load ASN file: %s", asnPath)
 	asn, err := maxminddb.Open(asnPath)
 	if err != nil {
-		log.Fatalln("Can't load ASN: %s", err.Error())
+		log.Warnln("Can't load ASN: %s", err.Error())
+		return fmt.Errorf("can't load ASN: %w", err)
 	}
 	asnReader = asn
 	asnLoaded = true
+	return nil
 }
 
 // ASNInstance returns a handle for querying the live ASN database. LookupASN

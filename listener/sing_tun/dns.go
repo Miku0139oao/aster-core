@@ -141,7 +141,7 @@ func relayDnsPacket(ctx context.Context, readBuff *buf.Buffer, rwOptions network
 	if len(writeBuff.FreeBytes()) < resolver.SafeDnsPacketSize { // only create a new buffer when space don't enough
 		writeBuff = rwOptions.NewPacketBuffer()
 	}
-	msg, err := resolver.RelayDnsPacket(ctx, inData, writeBuff.FreeBytes())
+	msg, err := resolver.RelayDnsPacketUDP(ctx, inData, writeBuff.FreeBytes())
 	if writeBuff != readBuff {
 		readBuff.Release()
 	}

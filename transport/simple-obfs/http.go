@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/rand"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -12,6 +13,19 @@ import (
 
 	"github.com/metacubex/http"
 	"github.com/metacubex/randv2"
+)
+
+const (
+	// maxHTTPObfsHeader bounds the first HTTP obfuscation request body and
+	// response header accepted in either direction. The first encrypted chunk
+	// (salt/IV + one small payload) is far below this; an unauthenticated peer
+	// must not be able to force unbounded buffering.
+	maxHTTPObfsHeader = 64 * 1024
+)
+
+var (
+	errHTTPObfsHeaderTooLarge = errors.New("obfs: HTTP header too large")
+	errHTTPObfsBodyTooLarge   = errors.New("obfs: HTTP body too large")
 )
 
 // HTTPObfs is shadowsocks http simple-obfs implementation
@@ -37,16 +51,29 @@ func (ho *HTTPObfs) Read(b []byte) (int, error) {
 	}
 
 	if ho.firstResponse {
-		buf := pool.Get(pool.RelayBufferSize)
-		n, err := ho.Conn.Read(buf)
-		if err != nil {
-			pool.Put(buf)
-			return 0, err
-		}
-		idx := bytes.Index(buf[:n], []byte("\r\n\r\n"))
-		if idx == -1 {
-			pool.Put(buf)
-			return 0, io.EOF
+		buf := pool.Get(maxHTTPObfsHeader)
+		n := 0
+		idx := -1
+		for {
+			if n == len(buf) {
+				pool.Put(buf)
+				return 0, errHTTPObfsHeaderTooLarge
+			}
+			m, err := ho.Conn.Read(buf[n:])
+			if m > 0 {
+				n += m
+				if i := bytes.Index(buf[:n], []byte("\r\n\r\n")); i != -1 {
+					idx = i
+					break
+				}
+			}
+			if err != nil {
+				pool.Put(buf)
+				if err == io.EOF {
+					err = io.ErrUnexpectedEOF
+				}
+				return 0, err
+			}
 		}
 		ho.firstResponse = false
 		length := n - (idx + 4)

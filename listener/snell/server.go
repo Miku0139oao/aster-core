@@ -21,6 +21,7 @@ import (
 	"github.com/Miku0139oao/aster-core/listener/jls"
 	"github.com/Miku0139oao/aster-core/listener/restls"
 	"github.com/Miku0139oao/aster-core/listener/shadowtls"
+	"github.com/Miku0139oao/aster-core/log"
 	"github.com/Miku0139oao/aster-core/transport/shadowsocks/shadowaead"
 	obfs "github.com/Miku0139oao/aster-core/transport/simple-obfs"
 	"github.com/Miku0139oao/aster-core/transport/snell"
@@ -295,7 +296,10 @@ func (l *Listener) handleUDP(stream *snell.Snell, clientID string, tunnel C.Tunn
 		}
 		request, err := snell.ParseUDPRequest(frame)
 		if err != nil {
-			return err
+			// Drop the malformed datagram instead of tearing down the whole
+			// UDP association; the stream framing is still intact.
+			log.Debugln("[Snell] drop malformed UDP datagram from %s: %v", stream.RemoteAddr(), err)
+			continue
 		}
 		metadata := l.metadata(C.UDP, request.Host, request.Port, stream, clientID, additions...)
 		if request.Ip.IsValid() {

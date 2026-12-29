@@ -4,6 +4,7 @@ import (
 	"encoding"
 	"fmt"
 	"math"
+	"math/big"
 	"reflect"
 	"regexp"
 	"sort"
@@ -840,19 +841,28 @@ func (p *overrideExprParser) parseUnary() (overrideValueExpr, error) {
 }
 
 func (p *overrideExprParser) parseNumber(token overrideToken) (overrideValueExpr, error) {
-	if strings.ContainsAny(token.text, ".eE") {
-		value, err := strconv.ParseFloat(token.text, 64)
+	text := token.text
+	sign, unsigned := "", text
+	if strings.HasPrefix(unsigned, "-") || strings.HasPrefix(unsigned, "+") {
+		sign, unsigned = unsigned[:1], unsigned[1:]
+	}
+	// Check the hex prefix before looking for '.', 'e' or 'E' so that hex
+	// digits like 0x1E are not mistaken for scientific notation.
+	if strings.HasPrefix(unsigned, "0x") || strings.HasPrefix(unsigned, "0X") {
+		value, err := strconv.ParseInt(sign+unsigned[2:], 16, 64)
+		if err != nil {
+			return nil, p.errorf(token, "invalid number %q", token.text)
+		}
+		return overrideLiteralExpr{value: int(value)}, nil
+	}
+	if strings.ContainsAny(text, ".eE") {
+		value, err := strconv.ParseFloat(text, 64)
 		if err != nil {
 			return nil, p.errorf(token, "invalid number %q", token.text)
 		}
 		return overrideLiteralExpr{value: value}, nil
 	}
-	base := 10
-	text := token.text
-	if strings.HasPrefix(text, "0x") || strings.HasPrefix(text, "0X") {
-		base, text = 16, text[2:]
-	}
-	value, err := strconv.ParseInt(text, base, 64)
+	value, err := strconv.ParseInt(text, 10, 64)
 	if err != nil {
 		return nil, p.errorf(token, "invalid number %q", token.text)
 	}
@@ -2294,11 +2304,15 @@ func (e overrideFunctionExpr) eval(input any) (any, error) {
 		}
 		depth := -1
 		if len(args) == 1 {
-			number, integer, ok := overrideNumber(args[0])
-			if !ok || !integer || number < 0 {
+			number, ok := overrideNumber(args[0])
+			if !ok || !number.isInteger || number.intValue.Sign() < 0 {
 				return nil, fmt.Errorf("flatten depth must be a non-negative integer")
 			}
-			depth = int(number)
+			if number.intValue.IsInt64() && int64(int(number.intValue.Int64())) == number.intValue.Int64() {
+				depth = int(number.intValue.Int64())
+			} else {
+				depth = math.MaxInt
+			}
 		}
 		return flattenOverrideArray(values, depth), nil
 	case "any", "all":
@@ -2333,7 +2347,7 @@ func (e overrideFunctionExpr) eval(input any) (any, error) {
 		case map[string]any:
 			return len(value), nil
 		default:
-			if _, _, ok := overrideNumber(input); ok {
+			if _, ok := overrideNumber(input); ok {
 				return len(fmt.Sprint(input)), nil
 			}
 			if _, ok := input.(bool); ok {
@@ -2384,11 +2398,14 @@ func (e overrideFunctionExpr) eval(input any) (any, error) {
 			_, ok := value[key]
 			return ok, nil
 		case []any:
-			number, integer, ok := overrideNumber(args[0])
-			if !ok || !integer {
+			number, ok := overrideNumber(args[0])
+			if !ok || !number.isInteger || !number.intValue.IsInt64() {
 				return false, nil
 			}
-			index := int(number)
+			if int64(int(number.intValue.Int64())) != number.intValue.Int64() {
+				return false, nil
+			}
+			index := int(number.intValue.Int64())
 			if index < 0 {
 				index += len(value)
 			}
@@ -2537,7 +2554,7 @@ func (e overrideFunctionExpr) eval(input any) (any, error) {
 		if err := argCount(0); err != nil {
 			return nil, err
 		}
-		if _, _, ok := overrideNumber(input); ok {
+		if _, ok := overrideNumber(input); ok {
 			return input, nil
 		}
 		value, ok := input.(string)
@@ -2688,24 +2705,24 @@ func evaluateOverrideBinary(operator string, left, right any) (any, error) {
 			}
 		}
 		if value, ok := left.(string); ok {
-			count, integer, numeric := overrideNumber(right)
-			if !numeric || !integer || count < 0 {
+			count, ok := overrideNumber(right)
+			if !ok || !count.isInteger || count.intValue.Sign() < 0 {
 				return nil, fmt.Errorf("string multiplier must be a non-negative integer")
 			}
-			if count > 10000000 {
+			if !count.intValue.IsInt64() || count.intValue.Int64() > 10000000 {
 				return nil, fmt.Errorf("string multiplier cannot exceed 10 million")
 			}
-			return strings.Repeat(value, int(count)), nil
+			return strings.Repeat(value, int(count.intValue.Int64())), nil
 		}
 		if value, ok := right.(string); ok {
-			count, integer, numeric := overrideNumber(left)
-			if !numeric || !integer || count < 0 {
+			count, ok := overrideNumber(left)
+			if !ok || !count.isInteger || count.intValue.Sign() < 0 {
 				return nil, fmt.Errorf("string multiplier must be a non-negative integer")
 			}
-			if count > 10000000 {
+			if !count.intValue.IsInt64() || count.intValue.Int64() > 10000000 {
 				return nil, fmt.Errorf("string multiplier cannot exceed 10 million")
 			}
-			return strings.Repeat(value, int(count)), nil
+			return strings.Repeat(value, int(count.intValue.Int64())), nil
 		}
 		return evaluateOverrideNumbers(operator, left, right)
 	case "/":
@@ -2731,56 +2748,117 @@ func evaluateOverrideBinary(operator string, left, right any) (any, error) {
 	return nil, fmt.Errorf("unsupported operator %q", operator)
 }
 
+// overrideNumeric is the exact numeric view used by override expressions.
+// Integers are kept as big.Int so large int64/uint64 values do not lose
+// precision; floats use float64.
+type overrideNumeric struct {
+	isInteger  bool
+	intValue   *big.Int
+	floatValue float64
+}
+
+func newOverrideInt(value int64) overrideNumeric {
+	return overrideNumeric{isInteger: true, intValue: big.NewInt(value)}
+}
+
+func newOverrideUint(value uint64) overrideNumeric {
+	return overrideNumeric{isInteger: true, intValue: new(big.Int).SetUint64(value)}
+}
+
+func (n overrideNumeric) float64() float64 {
+	if !n.isInteger {
+		return n.floatValue
+	}
+	if n.intValue.IsInt64() {
+		return float64(n.intValue.Int64())
+	}
+	if n.intValue.Sign() > 0 && n.intValue.IsUint64() {
+		return float64(n.intValue.Uint64())
+	}
+	value, _ := new(big.Float).SetInt(n.intValue).Float64()
+	return value
+}
+
+func (n overrideNumeric) equal(other overrideNumeric) bool {
+	if n.isInteger != other.isInteger {
+		return false
+	}
+	if n.isInteger {
+		return n.intValue.Cmp(other.intValue) == 0
+	}
+	return n.floatValue == other.floatValue
+}
+
+func overrideIntValue(value *big.Int) (any, error) {
+	if value.IsInt64() {
+		if converted := int64(int(value.Int64())); converted == value.Int64() {
+			return int(converted), nil
+		}
+	}
+	if value.IsUint64() {
+		return value.Uint64(), nil
+	}
+	return nil, fmt.Errorf("integer overflow")
+}
+
+func compareOverrideNumbers(left, right overrideNumeric) int {
+	if left.isInteger && right.isInteger {
+		return left.intValue.Cmp(right.intValue)
+	}
+	leftFloat, rightFloat := left.float64(), right.float64()
+	switch {
+	case leftFloat < rightFloat:
+		return -1
+	case leftFloat > rightFloat:
+		return 1
+	default:
+		return 0
+	}
+}
+
 func evaluateOverrideNumbers(operator string, left, right any) (any, error) {
-	leftNumber, leftInteger, leftOK := overrideNumber(left)
-	rightNumber, rightInteger, rightOK := overrideNumber(right)
+	leftNumber, leftOK := overrideNumber(left)
+	rightNumber, rightOK := overrideNumber(right)
 	if !leftOK || !rightOK {
 		return nil, fmt.Errorf("operator %s cannot be used with %s and %s", operator, overrideType(left), overrideType(right))
 	}
 	switch operator {
 	case "+":
-		if leftInteger && rightInteger {
-			return int(leftNumber) + int(rightNumber), nil
+		if leftNumber.isInteger && rightNumber.isInteger {
+			return overrideIntValue(new(big.Int).Add(leftNumber.intValue, rightNumber.intValue))
 		}
-		return leftNumber + rightNumber, nil
+		return leftNumber.float64() + rightNumber.float64(), nil
 	case "-":
-		if leftInteger && rightInteger {
-			return int(leftNumber) - int(rightNumber), nil
+		if leftNumber.isInteger && rightNumber.isInteger {
+			return overrideIntValue(new(big.Int).Sub(leftNumber.intValue, rightNumber.intValue))
 		}
-		return leftNumber - rightNumber, nil
+		return leftNumber.float64() - rightNumber.float64(), nil
 	case "*":
-		if leftInteger && rightInteger {
-			return int(leftNumber) * int(rightNumber), nil
+		if leftNumber.isInteger && rightNumber.isInteger {
+			return overrideIntValue(new(big.Int).Mul(leftNumber.intValue, rightNumber.intValue))
 		}
-		return leftNumber * rightNumber, nil
+		return leftNumber.float64() * rightNumber.float64(), nil
 	case "/":
-		return leftNumber / rightNumber, nil
+		return leftNumber.float64() / rightNumber.float64(), nil
 	case "%":
-		if leftInteger && rightInteger {
-			if rightNumber == 0 {
+		if leftNumber.isInteger && rightNumber.isInteger {
+			if rightNumber.intValue.Sign() == 0 {
 				return nil, fmt.Errorf("cannot modulo by zero")
 			}
-			return int(leftNumber) % int(rightNumber), nil
+			return overrideIntValue(new(big.Int).Rem(leftNumber.intValue, rightNumber.intValue))
 		}
-		return math.Mod(leftNumber, rightNumber), nil
+		return math.Mod(leftNumber.float64(), rightNumber.float64()), nil
 	}
 	return nil, fmt.Errorf("unsupported numeric operator %q", operator)
 }
 
 func compareOverrideValues(left, right any) (int, error) {
-	if leftNumber, _, ok := overrideNumber(left); ok {
-		rightNumber, _, ok := overrideNumber(right)
+	if leftNumber, ok := overrideNumber(left); ok {
+		rightNumber, ok := overrideNumber(right)
 		if !ok {
 			return 0, fmt.Errorf("cannot compare number and %s", overrideType(right))
 		}
-		switch {
-		case leftNumber < rightNumber:
-			return -1, nil
-		case leftNumber > rightNumber:
-			return 1, nil
-		default:
-			return 0, nil
-		}
+		return compareOverrideNumbers(leftNumber, rightNumber), nil
 	}
 	leftString, leftOK := left.(string)
 	rightString, rightOK := right.(string)
@@ -2802,7 +2880,7 @@ func compareOverrideSortValues(left, right any) (int, error) {
 		case []any, map[string]any:
 			return 4
 		default:
-			if _, _, ok := overrideNumber(value); ok {
+			if _, ok := overrideNumber(value); ok {
 				return 2
 			}
 			return 4
@@ -2862,41 +2940,41 @@ func overrideUniqueKey(value any) (string, error) {
 	return string(encoded), err
 }
 
-func overrideNumber(value any) (float64, bool, bool) {
+func overrideNumber(value any) (overrideNumeric, bool) {
 	switch number := value.(type) {
 	case int:
-		return float64(number), true, true
+		return newOverrideInt(int64(number)), true
 	case int8:
-		return float64(number), true, true
+		return newOverrideInt(int64(number)), true
 	case int16:
-		return float64(number), true, true
+		return newOverrideInt(int64(number)), true
 	case int32:
-		return float64(number), true, true
+		return newOverrideInt(int64(number)), true
 	case int64:
-		return float64(number), true, true
+		return newOverrideInt(number), true
 	case uint:
-		return float64(number), true, true
+		return newOverrideUint(uint64(number)), true
 	case uint8:
-		return float64(number), true, true
+		return newOverrideUint(uint64(number)), true
 	case uint16:
-		return float64(number), true, true
+		return newOverrideUint(uint64(number)), true
 	case uint32:
-		return float64(number), true, true
+		return newOverrideUint(uint64(number)), true
 	case uint64:
-		return float64(number), true, true
+		return newOverrideUint(number), true
 	case float32:
-		return float64(number), false, true
+		return overrideNumeric{floatValue: float64(number)}, true
 	case float64:
-		return number, false, true
+		return overrideNumeric{floatValue: number}, true
 	default:
-		return 0, false, false
+		return overrideNumeric{}, false
 	}
 }
 
 func overrideEqual(left, right any) bool {
-	if leftNumber, leftInteger, ok := overrideNumber(left); ok {
-		rightNumber, rightInteger, ok := overrideNumber(right)
-		return ok && leftInteger == rightInteger && leftNumber == rightNumber
+	if leftNumber, ok := overrideNumber(left); ok {
+		rightNumber, ok := overrideNumber(right)
+		return ok && leftNumber.equal(rightNumber)
 	}
 	return reflect.DeepEqual(left, right)
 }
@@ -2908,10 +2986,10 @@ func overrideYQEqual(left, right any) bool {
 	if left == nil || right == nil {
 		return left == nil && right == nil
 	}
-	leftNumber, leftInteger, leftNumeric := overrideNumber(left)
-	rightNumber, rightInteger, rightNumeric := overrideNumber(right)
+	leftNumber, leftNumeric := overrideNumber(left)
+	rightNumber, rightNumeric := overrideNumber(right)
 	if leftNumeric && rightNumeric {
-		return leftInteger == rightInteger && leftNumber == rightNumber
+		return leftNumber.equal(rightNumber)
 	}
 	return fmt.Sprint(left) == fmt.Sprint(right)
 }
@@ -2921,7 +2999,7 @@ func isOverrideScalar(value any) bool {
 	case nil, bool, string:
 		return true
 	}
-	_, _, ok := overrideNumber(value)
+	_, ok := overrideNumber(value)
 	return ok
 }
 
@@ -2988,9 +3066,8 @@ func overrideType(value any) string {
 	case float32, float64:
 		return "!!float"
 	}
-	_, integer, numeric := overrideNumber(value)
-	if numeric {
-		if integer {
+	if number, ok := overrideNumber(value); ok {
+		if number.isInteger {
 			return "!!int"
 		}
 		return "!!float"

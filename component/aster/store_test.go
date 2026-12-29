@@ -69,6 +69,15 @@ func TestLoadStoreRejectsInvalidPrimaryWithoutBackup(t *testing.T) {
 	require.Error(t, err)
 }
 
+func TestLoadStoreRejectsMissingVersion(t *testing.T) {
+	for _, data := range []string{`{}`, `{"listeners":{}}`} {
+		path := filepath.Join(t.TempDir(), "aster-state.json")
+		require.NoError(t, os.WriteFile(path, []byte(data), 0o600))
+		_, _, err := loadStore(path)
+		require.ErrorIs(t, err, errUnsupportedStoreVersion)
+	}
+}
+
 func TestLoadStoreRejectsVersionDowngradeThroughBackup(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "aster-state.json")
 	store := validTestStore(t, "valid-backup")

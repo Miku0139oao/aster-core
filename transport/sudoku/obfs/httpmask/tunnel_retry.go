@@ -61,9 +61,16 @@ func isDialError(err error) bool {
 	return false
 }
 
-func isRetryableHTTPTransportError(err error) bool {
-	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+// isRetryableHTTPTransportError reports whether err is a transient HTTP transport failure. ctx is the
+// caller's context: a deadline error is retryable only while ctx itself is still live, because both
+// per-request timeouts and transport timeouts (for example ResponseHeaderTimeout) are transient while a
+// caller deadline is final.
+func isRetryableHTTPTransportError(ctx context.Context, err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) {
 		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return ctx != nil && ctx.Err() == nil
 	}
 	var statusErr *httpStatusError
 	if errors.As(err, &statusErr) {
@@ -71,7 +78,7 @@ func isRetryableHTTPTransportError(err error) bool {
 	}
 	var urlErr *url.Error
 	if errors.As(err, &urlErr) {
-		return isRetryableHTTPTransportError(urlErr.Err)
+		return isRetryableHTTPTransportError(ctx, urlErr.Err)
 	}
 	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
 		errors.Is(err, io.ErrClosedPipe) || errors.Is(err, net.ErrClosed) ||
@@ -79,7 +86,22 @@ func isRetryableHTTPTransportError(err error) bool {
 		errors.Is(err, syscall.ECONNABORTED) {
 		return true
 	}
-	if strings.Contains(strings.ToLower(err.Error()), "server closed idle connection") {
+	// HTTP/2 stream resets and GOAWAY arrive as unexported error values that only surface through
+	// exported aliases (metacubex/http), string sentinels, or Error() text.
+	var streamErr http.Http2StreamError
+	var goAwayErr http.Http2GoAwayError
+	if errors.As(err, &streamErr) || errors.As(err, &goAwayErr) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	if strings.Contains(msg, "server closed idle connection") ||
+		strings.Contains(msg, "http2: client conn is closed") ||
+		strings.Contains(msg, "http2: client conn not usable") ||
+		strings.Contains(msg, "http2: client connection lost") ||
+		strings.Contains(msg, "http2: transport received server's graceful shutdown goaway") ||
+		strings.Contains(msg, "http2: transport received goaway") ||
+		strings.Contains(msg, "http2: server sent goaway") ||
+		strings.Contains(msg, "stream error: stream id ") {
 		return true
 	}
 	var netErr net.Error
@@ -99,7 +121,7 @@ func resetTimer(t *time.Timer, d time.Duration) {
 	t.Reset(d)
 }
 
-func retryPersistent(closed <-chan struct{}, closedErr func() error, minBackoff, maxBackoff time.Duration, fn func() error) error {
+func retryPersistent(ctx context.Context, closed <-chan struct{}, closedErr func() error, minBackoff, maxBackoff time.Duration, fn func() error) error {
 	if minBackoff < 0 {
 		minBackoff = 0
 	}
@@ -110,7 +132,7 @@ func retryPersistent(closed <-chan struct{}, closedErr func() error, minBackoff,
 	for {
 		if err := fn(); err == nil {
 			return nil
-		} else if isDialError(err) || isRetryableHTTPTransportError(err) {
+		} else if isDialError(err) || isRetryableHTTPTransportError(ctx, err) {
 			select {
 			case <-time.After(backoff):
 			case <-closed:

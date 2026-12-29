@@ -53,9 +53,16 @@ type TunnelDialOptions struct {
 	PathRoot     string
 	// AuthKey is used only for WebSocket anti-probing authentication. Stream and
 	// poll use the authenticated Sudoku session token and upload sequence.
-	AuthKey        string
+	AuthKey string
+	// EarlyHandshake is single-use state built by the caller. It is only used on
+	// the first authorization attempt; prefer EarlyHandshakeFactory so retries and
+	// the auto stream->poll fallback get fresh state.
 	EarlyHandshake *ClientEarlyHandshake
-	Upgrade        func(raw net.Conn) (net.Conn, error)
+	// EarlyHandshakeFactory builds single-use early handshake state for every
+	// authorization attempt. Each accepted attempt consumes its nonce on the
+	// server, so retries and the auto stream->poll fallback must never reuse it.
+	EarlyHandshakeFactory func() (*ClientEarlyHandshake, error)
+	Upgrade               func(raw net.Conn) (net.Conn, error)
 	// DialContext is required so embedders can preserve their routing and proxy behavior.
 	DialContext func(context.Context, string, string) (net.Conn, error)
 }
@@ -122,7 +129,7 @@ func (c *TunnelClient) DialTunnel(ctx context.Context, opts TunnelDialOptions) (
 		if streamErr == nil {
 			return conn, nil
 		}
-		conn, pollErr := dialPollWithClient(ctx, client, c.client.transport.dialer, c.target, opts)
+		conn, pollErr := dialPollWithClient(ctx, client, c.client.transport.dialer, c.target, autoFallbackOptions(opts))
 		if pollErr == nil {
 			return conn, nil
 		}
@@ -155,7 +162,7 @@ func DialTunnel(ctx context.Context, serverAddress string, opts TunnelDialOption
 		if streamErr == nil {
 			return conn, nil
 		}
-		conn, pollErr := dialPollFn(ctx, serverAddress, opts)
+		conn, pollErr := dialPollFn(ctx, serverAddress, autoFallbackOptions(opts))
 		if pollErr == nil {
 			return conn, nil
 		}
@@ -163,6 +170,15 @@ func DialTunnel(ctx context.Context, serverAddress string, opts TunnelDialOption
 	default:
 		return dialStreamFn(ctx, serverAddress, opts)
 	}
+}
+
+// autoFallbackOptions returns the options for the poll attempt after a failed
+// stream attempt. A legacy directly supplied EarlyHandshake is single-use and
+// was already spent by the stream attempt's first authorization request, so
+// the poll fallback must not present it again.
+func autoFallbackOptions(opts TunnelDialOptions) TunnelDialOptions {
+	opts.EarlyHandshake = nil
+	return opts
 }
 
 const autoProbeTimeout = 20 * time.Second

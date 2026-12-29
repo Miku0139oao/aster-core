@@ -13,7 +13,6 @@ func handleVShareLink(names map[string]int, url *url.URL, scheme string, proxy m
 	// Xray VMessAEAD / VLESS share link standard
 	// https://github.com/XTLS/Xray-core/discussions/716
 	query := url.Query()
-	proxy["name"] = uniqueName(names, url.Fragment)
 	if url.Hostname() == "" {
 		return errors.New("url.Hostname() is empty")
 	}
@@ -163,7 +162,25 @@ func handleVShareLink(names map[string]int, url *url.URL, scheme string, proxy m
 		proxy["xhttp-opts"] = xhttpOpts
 	}
 
+	// Allocate the name only after validation succeeds so rejected links do
+	// not consume a name slot.
+	proxy["name"] = uniqueName(names, url.Fragment)
 	return nil
+}
+
+// xhttpScalarString returns the string form of an xray extra JSON scalar that
+// may be encoded either as a string or as a number.
+func xhttpScalarString(v any) (string, bool) {
+	switch val := v.(type) {
+	case string:
+		if val == "" {
+			return "", false
+		}
+		return val, true
+	case float64:
+		return strconv.FormatInt(int64(val), 10), true
+	}
+	return "", false
 }
 
 // parseXHTTPExtra maps xray-core extra JSON fields to mihomo xhttp-opts fields.
@@ -172,15 +189,8 @@ func parseXHTTPExtra(extra map[string]any, opts map[string]any) {
 	xmuxToReuse := func(xmux map[string]any) map[string]any {
 		reuse := make(map[string]any)
 		set := func(src, dst string) {
-			if v, ok := xmux[src]; ok {
-				switch val := v.(type) {
-				case string:
-					if val != "" {
-						reuse[dst] = val
-					}
-				case float64:
-					reuse[dst] = strconv.FormatInt(int64(val), 10)
-				}
+			if val, ok := xhttpScalarString(xmux[src]); ok {
+				reuse[dst] = val
 			}
 		}
 		set("maxConnections", "max-connections")
@@ -188,8 +198,10 @@ func parseXHTTPExtra(extra map[string]any, opts map[string]any) {
 		set("cMaxReuseTimes", "c-max-reuse-times")
 		set("hMaxRequestTimes", "h-max-request-times")
 		set("hMaxReusableSecs", "h-max-reusable-secs")
-		if v, ok := xmux["hKeepAlivePeriod"].(float64); ok {
-			reuse["h-keep-alive-period"] = int(v)
+		if s, ok := xhttpScalarString(xmux["hKeepAlivePeriod"]); ok {
+			if v, err := strconv.Atoi(s); err == nil {
+				reuse["h-keep-alive-period"] = v
+			}
 		}
 		return reuse
 	}
@@ -198,7 +210,7 @@ func parseXHTTPExtra(extra map[string]any, opts map[string]any) {
 		opts["no-grpc-header"] = true
 	}
 
-	if v, ok := extra["xPaddingBytes"].(string); ok && v != "" {
+	if v, ok := xhttpScalarString(extra["xPaddingBytes"]); ok {
 		opts["x-padding-bytes"] = v
 	}
 
@@ -266,16 +278,16 @@ func parseXHTTPExtra(extra map[string]any, opts map[string]any) {
 		opts["uplink-data-key"] = v
 	}
 
-	if v, ok := extra["uplinkChunkSize"].(float64); ok {
-		opts["uplink-chunk-size"] = int(v)
+	if v, ok := xhttpScalarString(extra["uplinkChunkSize"]); ok {
+		opts["uplink-chunk-size"] = v
 	}
 
-	if v, ok := extra["scMaxEachPostBytes"].(float64); ok {
-		opts["sc-max-each-post-bytes"] = int(v)
+	if v, ok := xhttpScalarString(extra["scMaxEachPostBytes"]); ok {
+		opts["sc-max-each-post-bytes"] = v
 	}
 
-	if v, ok := extra["scMinPostsIntervalMs"].(float64); ok {
-		opts["sc-min-posts-interval-ms"] = int(v)
+	if v, ok := xhttpScalarString(extra["scMinPostsIntervalMs"]); ok {
+		opts["sc-min-posts-interval-ms"] = v
 	}
 
 	// xmux in root extra → reuse-settings
@@ -398,10 +410,15 @@ func splitHysteria2Ports(line string) (string, string) {
 	if at := strings.LastIndex(auth, "@"); at >= 0 {
 		userinfo, auth = auth[:at+1], auth[at+1:]
 	}
-	if strings.Contains(auth, "]") {
-		return line, ""
+	colon := -1
+	if strings.HasPrefix(auth, "[") {
+		// Bracketed IPv6 literal: the port separator is the ':' right after ']'.
+		if end := strings.Index(auth, "]"); end >= 0 && end+1 < len(auth) && auth[end+1] == ':' {
+			colon = end + 1
+		}
+	} else {
+		colon = strings.LastIndex(auth, ":")
 	}
-	colon := strings.LastIndex(auth, ":")
 	if colon < 0 {
 		return line, ""
 	}

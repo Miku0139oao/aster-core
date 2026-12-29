@@ -7,6 +7,7 @@ import (
 	"io"
 	"testing"
 
+	"github.com/metacubex/chacha"
 	"golang.org/x/crypto/hkdf"
 )
 
@@ -156,6 +157,42 @@ func TestEncrypterUsableAfterPoolReuse(t *testing.T) {
 				t.Fatalf("aead key corrupted after scratch reuse: got %q", got)
 			}
 		})
+	}
+}
+
+func TestXChacha8Poly1305UsesXChaCha8(t *testing.T) {
+	psk := bytes.Repeat([]byte{0x5a}, 32)
+	salt := bytes.Repeat([]byte{0x6b}, 32)
+
+	subkey := make([]byte, 32)
+	if _, err := io.ReadFull(hkdf.New(sha1.New, psk, salt, []byte("ss-subkey")), subkey); err != nil {
+		t.Fatal(err)
+	}
+	ref, err := chacha.NewXChaCha8IETFPoly1305(subkey)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ciph, err := XChacha8Poly1305(psk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	aead, err := ciph.Encrypter(salt)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	nonce := make([]byte, aead.NonceSize())
+	plain := []byte("xchacha8-poly1305")
+	got, err := aead.Open(nil, nonce, ref.Seal(nil, nonce, plain, nil), nil)
+	if err != nil {
+		t.Fatalf("XChacha8Poly1305 cannot open XChaCha8-Poly1305 seal: %v", err)
+	}
+	if !bytes.Equal(got, plain) {
+		t.Fatalf("plaintext mismatch: got %q", got)
+	}
+	if _, err := ref.Open(nil, nonce, aead.Seal(nil, nonce, plain, nil), nil); err != nil {
+		t.Fatalf("XChaCha8-Poly1305 cannot open XChacha8Poly1305 seal: %v", err)
 	}
 }
 

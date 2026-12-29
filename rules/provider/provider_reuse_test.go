@@ -198,3 +198,56 @@ func TestReusedRuleProviderRetriesFailedInitial(t *testing.T) {
 	require.NoError(t, p2.Initial())
 	require.Equal(t, 1, p2.Count())
 }
+
+// A parse function bound to configuration state (candidate geodata settings)
+// must not be reused across different state, even though the bound closure has
+// the same code pointer.
+func TestParseRuleProviderWithParseKeySeparatesBoundParsers(t *testing.T) {
+	SetTunnel(tunnelPkg.Tunnel)
+	t.Cleanup(func() { SetTunnel(nil) })
+
+	oldHome := C.Path.HomeDir()
+	home := t.TempDir()
+	C.SetHomeDir(home)
+	t.Cleanup(func() { C.SetHomeDir(oldHome) })
+
+	if err := os.WriteFile(filepath.Join(home, "parsekey-rules.yaml"), []byte(
+		"payload:\n  - IP-CIDR,14.0.0.0/8,DIRECT\n",
+	), 0o600); err != nil {
+		t.Fatalf("write parsekey-rules.yaml: %v", err)
+	}
+
+	boundParse := func(key string) func(string, string, string, []string, map[string][]C.Rule) (C.Rule, error) {
+		return func(tp, payload, target string, params []string, subRules map[string][]C.Rule) (C.Rule, error) {
+			return reuseTestRule{payload: key + ":" + payload}, nil
+		}
+	}
+	noBundle := func(string) resource.BundleFile { return nil }
+	mapping := map[string]any{
+		"type":     "file",
+		"behavior": "classical",
+		"format":   "yaml",
+		"path":     "parsekey-rules.yaml",
+	}
+	name := "parsekey-" + strings.ReplaceAll(t.Name(), "/", "-")
+
+	p1Raw, err := ParseRuleProviderWithParseKey(name, mapping, boundParse("a"), "a", noBundle)
+	require.NoError(t, err)
+	p1 := p1Raw.(*RuleSetProvider)
+	t.Cleanup(func() { _ = p1.Close() })
+	require.NoError(t, p1.Initial())
+
+	// Same parse key reuses the provider.
+	p2Raw, err := ParseRuleProviderWithParseKey(name, mapping, boundParse("a"), "a", noBundle)
+	require.NoError(t, err)
+	require.Same(t, p1, p2Raw)
+
+	// Different bound state builds a fresh provider with the new parser.
+	p3Raw, err := ParseRuleProviderWithParseKey(name, mapping, boundParse("b"), "b", noBundle)
+	require.NoError(t, err)
+	p3 := p3Raw.(*RuleSetProvider)
+	t.Cleanup(func() { _ = p3.Close() })
+	require.NotSame(t, p1, p3)
+	require.NoError(t, p3.Initial())
+	require.Equal(t, 1, p3.Count())
+}

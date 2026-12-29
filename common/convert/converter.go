@@ -2,7 +2,6 @@ package convert
 
 import (
 	"bytes"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/url"
@@ -21,7 +20,7 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
 	proxies := make([]map[string]any, 0, len(arr))
 	names := make(map[string]int, 200)
 
-	for _, line := range arr {
+	for idx, line := range arr {
 		line = strings.TrimRight(line, " \r")
 		if line == "" {
 			continue
@@ -109,7 +108,7 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
 				if auth := query.Get("auth"); auth != "" {
 					hysteria2["password"] = auth
 				}
-			} else if auth := urlHysteria2.User.String(); auth != "" {
+			} else if auth, _ := url.PathUnescape(urlHysteria2.User.String()); auth != "" {
 				hysteria2["password"] = auth
 			}
 
@@ -199,6 +198,9 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
 				wsOpts := make(map[string]any)
 
 				headers["User-Agent"] = RandUserAgent()
+				if host := query.Get("host"); host != "" {
+					headers["Host"] = host
+				}
 
 				wsOpts["path"] = query.Get("path")
 				wsOpts["headers"] = headers
@@ -239,7 +241,7 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
 			vless := make(map[string]any, 20)
 			err = handleVShareLink(names, urlVLess, scheme, vless)
 			if err != nil {
-				log.Warnln("error:%s line:%s", err.Error(), line)
+				log.Warnln("error:%s scheme:%s line:%d", err.Error(), scheme, idx+1)
 				continue
 			}
 			if flow := query.Get("flow"); flow != "" {
@@ -264,7 +266,7 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
 				vmess := make(map[string]any, 20)
 				err = handleVShareLink(names, urlVMess, scheme, vmess)
 				if err != nil {
-					log.Warnln("error:%s line:%s", err.Error(), line)
+					log.Warnln("error:%s scheme:%s line:%d", err.Error(), scheme, idx+1)
 					continue
 				}
 				vmess["alterId"] = 0
@@ -415,46 +417,42 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
 				continue
 			}
 
-			name := uniqueName(names, urlSS.Fragment)
-			port := urlSS.Port()
-
-			if port == "" {
-				dcBuf, err := encRaw.DecodeString(urlSS.Host)
+			fragment := urlSS.Fragment
+			if urlSS.Port() == "" {
+				// Legacy ss://BASE64(method:password@host:port)#tag links.
+				dcBuf, err := TryDecodeBase64(urlSS.Host)
 				if err != nil {
 					continue
 				}
 
 				urlSS, err = url.Parse("ss://" + string(dcBuf))
-				if err != nil {
+				if err != nil || urlSS.Port() == "" {
 					continue
 				}
 			}
 
 			var (
 				cipherRaw = urlSS.User.Username()
-				cipher    string
+				cipher    = cipherRaw
 				password  string
+				found     bool
 			)
-			cipher = cipherRaw
 			if password, found = urlSS.User.Password(); !found {
-				dcBuf, err := base64.RawURLEncoding.DecodeString(cipherRaw)
+				// SIP002: the userinfo is base64(method:password), either
+				// standard or URL-safe with optional padding.
+				dcBuf, err := TryDecodeBase64(cipherRaw)
 				if err != nil {
-					dcBuf, _ = enc.DecodeString(cipherRaw)
-				}
-				cipher, password, found = strings.Cut(string(dcBuf), ":")
-				if !found {
 					continue
 				}
-				err = VerifyMethod(cipher, password)
-				if err != nil {
-					dcBuf, _ = encRaw.DecodeString(cipherRaw)
-					cipher, password, _ = strings.Cut(string(dcBuf), ":")
+				cipher, password, found = strings.Cut(string(dcBuf), ":")
+				if !found || VerifyMethod(cipher, password) != nil {
+					continue
 				}
 			}
 
 			ss := make(map[string]any, 10)
 
-			ss["name"] = name
+			ss["name"] = uniqueName(names, fragment)
 			ss["type"] = scheme
 			ss["server"] = urlSS.Hostname()
 			ss["port"] = urlSS.Port()
@@ -573,16 +571,16 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
 				remarks = fmt.Sprintf("%s:%s", server, portStr)
 			}
 			name := uniqueName(names, remarks)
-			encodeStr := link.User.String()
 			var username, password string
-			if encodeStr != "" {
-				decodeStr := string(DecodeBase64([]byte(encodeStr)))
-				splitStr := strings.Split(decodeStr, ":")
-
-				// todo: should use url.QueryUnescape ?
-				username = splitStr[0]
-				if len(splitStr) == 2 {
-					password = splitStr[1]
+			if link.User != nil {
+				username = link.User.Username()
+				if pwd, ok := link.User.Password(); ok {
+					password = pwd
+				} else if decoded, err := TryDecodeBase64(link.User.String()); err == nil {
+					// Some share links base64-encode the whole user:pass userinfo.
+					if u, p, ok := strings.Cut(string(decoded), ":"); ok {
+						username, password = u, p
+					}
 				}
 			}
 			socks := make(map[string]any, 10)
@@ -744,13 +742,18 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
 }
 
 func uniqueName(names map[string]int, name string) string {
-	if index, ok := names[name]; ok {
-		index++
-		names[name] = index
-		name = fmt.Sprintf("%s-%02d", name, index)
-	} else {
-		index = 0
-		names[name] = index
+	index, ok := names[name]
+	if !ok {
+		names[name] = 0
+		return name
 	}
-	return name
+	for {
+		index++
+		candidate := fmt.Sprintf("%s-%02d", name, index)
+		if _, exists := names[candidate]; !exists {
+			names[name] = index
+			names[candidate] = 0
+			return candidate
+		}
+	}
 }

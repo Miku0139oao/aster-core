@@ -453,6 +453,14 @@ func decryptQUICInitialPacket(b []byte, hdrLen, packetEnd int, key *quicInitialK
 		return nil, -1, errNotQUIC
 	}
 
+	// The header-protection mask, the unprotected header and the plaintext are
+	// laid out back to back in cache. Reject a packet that would not fit instead
+	// of letting Extend panic on an oversized UDP datagram; the caller ignores
+	// this Initial and keeps walking the datagram.
+	if key.hpBlock.BlockSize()+packetEnd > cache.Cap() {
+		return nil, -1, errQUICDecryptionFailed
+	}
+
 	if hdrLen+4+16 > packetEnd {
 		return nil, -1, errNotQUIC
 	}

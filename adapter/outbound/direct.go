@@ -30,7 +30,8 @@ func (d *Direct) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn,
 	opts = append(opts, dialer.WithResolver(resolver.DirectHostResolver))
 	var c net.Conn
 	var err error
-	if metadata.Host == "" && metadata.DstIP.IsValid() {
+	// DialContextTo skips parseAddr, so mirror its ipv6-disabled guard here.
+	if metadata.Host == "" && metadata.DstIP.IsValid() && (!resolver.DisableIPv6() || metadata.DstIP.Unmap().Is4()) {
 		c, err = dialer.DialContextTo(ctx, "tcp", metadata.DstIP, metadata.DstPort, opts...)
 	} else {
 		c, err = dialer.DialContext(ctx, "tcp", metadata.RemoteAddress(), opts...)

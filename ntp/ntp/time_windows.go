@@ -8,6 +8,7 @@ import (
 )
 
 func setSystemTime(nowTime time.Time) error {
+	nowTime = nowTime.UTC()
 	var systemTime windows.Systemtime
 	systemTime.Year = uint16(nowTime.Year())
 	systemTime.Month = uint16(nowTime.Month())
@@ -20,11 +21,15 @@ func setSystemTime(nowTime time.Time) error {
 	dllKernel32 := windows.NewLazySystemDLL("kernel32.dll")
 	proc := dllKernel32.NewProc("SetSystemTime")
 
-	_, _, err := proc.Call(
+	// Proc.Call always returns a non-nil error built from GetLastError, which
+	// is undefined on success; the BOOL return value decides the outcome.
+	r1, _, err := proc.Call(
 		uintptr(unsafe.Pointer(&systemTime)),
 	)
-
-	if err != nil && err.Error() != "The operation completed successfully." {
+	if r1 == 0 {
+		if err == nil || err == windows.Errno(0) {
+			err = windows.GetLastError()
+		}
 		return err
 	}
 

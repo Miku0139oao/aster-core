@@ -211,14 +211,43 @@ func (t tunnel) RuleProviders() map[string]P.RuleProvider {
 	return routingState.Load().ruleProviders
 }
 
+// externalRuleProviderRefs holds rule-provider names consumed outside tunnel
+// rules: sniffer force-domain / skip-domain / skip-src-address /
+// skip-dst-address matchers and dns.fake-ip-filter / dns.nameserver-policy.
+// Those matchers bind the provider object at parse time and observe refreshes
+// in place, so they can change host and routing decisions without any tunnel
+// rule edit.
+var externalRuleProviderRefs stdatomic.Pointer[map[string]struct{}]
+
+// UpdateExternalRuleProviderReferences replaces the set of rule-provider names
+// that are consumed outside tunnel rules (sniffer matchers, dns.fake-ip-filter
+// and dns.nameserver-policy). RuleProviderReferenced reports them as
+// referenced so provider refreshes still flush learned kernel-direct state.
+func UpdateExternalRuleProviderReferences(names []string) {
+	set := make(map[string]struct{}, len(names))
+	for _, name := range names {
+		if name != "" {
+			set[name] = struct{}{}
+		}
+	}
+	externalRuleProviderRefs.Store(&set)
+}
+
 // RuleProviderReferenced reports whether any active rule (including rules
-// nested inside logical rules or sub-rules) references the named rule provider.
-// A provider update that no rule consumes cannot change routing decisions, so
-// callers can skip flushing learned kernel-direct state for it.
+// nested inside logical rules or sub-rules) references the named rule provider,
+// or whether a matcher outside tunnel rules (sniffer, dns fake-ip-filter /
+// nameserver-policy) consumes it. A provider update that nothing consumes
+// cannot change routing decisions, so callers can skip flushing learned
+// kernel-direct state for it.
 func RuleProviderReferenced(name string) bool {
 	state := routingState.Load()
 	if state == nil {
 		return true
+	}
+	if refs := externalRuleProviderRefs.Load(); refs != nil {
+		if _, ok := (*refs)[name]; ok {
+			return true
+		}
 	}
 	contains := func(rules []C.Rule) bool {
 		for _, rule := range rules {

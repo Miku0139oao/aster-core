@@ -16,6 +16,12 @@ const (
 	brutalNegotiationMinPayloadLen      = 8         // rx
 	brutalNegotiationMaxPayloadLen      = 64
 
+	// brutalNegotiationMaxRx bounds the receive rate (bytes per second) accepted
+	// from the peer. It matches the clamp in congestion_v2.NewBrutalSender (1 TiB/s,
+	// far beyond any real link) so out-of-range values are rejected at the
+	// negotiation boundary instead of silently clamped downstream.
+	brutalNegotiationMaxRx uint64 = 1 << 40
+
 	brutalNegotiationFlagRxAuto byte = 1 << 0
 	brutalNegotiationTimeout         = 10 * time.Second
 )
@@ -23,6 +29,7 @@ const (
 var (
 	errInvalidBrutalNegotiation = errors.New("shadowquic: invalid brutal negotiation")
 	errUnsupportedBrutalVersion = errors.New("shadowquic: unsupported brutal negotiation version")
+	errBrutalNegotiationRxRange = errors.New("shadowquic: brutal negotiation rx out of range")
 )
 
 // WriteBrutalNegotiationRequest writes a mihomo-only private extension request.
@@ -92,5 +99,9 @@ func readBrutalNegotiationFrame(r io.Reader) (rx uint64, flags byte, err error) 
 	if _, err = io.ReadFull(r, payload); err != nil {
 		return 0, 0, err
 	}
-	return binary.BigEndian.Uint64(payload[:8]), header[1], nil
+	rx = binary.BigEndian.Uint64(payload[:8])
+	if rx > brutalNegotiationMaxRx {
+		return 0, 0, errBrutalNegotiationRxRange
+	}
+	return rx, header[1], nil
 }

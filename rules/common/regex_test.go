@@ -76,6 +76,32 @@ func TestDomainRegexLookbehindFallback(t *testing.T) {
 	}
 }
 
+func TestCompiledRegexFastPathMatchesRegexp2Semantics(t *testing.T) {
+	// RE2 (?i) folds Unicode and anchors '$' at end-of-text only, while
+	// regexp2 IgnoreCase does not fold these runes and '$' also matches before
+	// a trailing newline. Match must keep regexp2 semantics in those cases.
+	cases := []struct {
+		pattern string
+		input   string
+		want    bool
+	}{
+		{pattern: `foo$`, input: "foo\n", want: true},
+		{pattern: `foo$`, input: "food", want: false},
+		{pattern: `i`, input: "\u0130", want: true},
+		{pattern: `s`, input: "\u017f", want: false},
+		{pattern: `bar`, input: "BAR", want: true},
+	}
+	for _, tc := range cases {
+		re, err := compileIgnoreCaseRegex(tc.pattern)
+		if err != nil {
+			t.Fatalf("compile %q: %v", tc.pattern, err)
+		}
+		if got := re.Match(tc.input); got != tc.want {
+			t.Errorf("Match(%q, %q) = %v, want %v", tc.pattern, tc.input, got, tc.want)
+		}
+	}
+}
+
 func TestProcessNameRegexFastPath(t *testing.T) {
 	rule, err := NewProcess(`chrome.*`, "DIRECT", C.ProcessNameRegex)
 	if err != nil {

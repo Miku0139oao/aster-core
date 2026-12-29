@@ -83,3 +83,53 @@ func TestSudokuDialAndHandshakeClosesRawConnOnHandshakeFailure(t *testing.T) {
 		t.Fatalf("raw conn close count = %d, want 1", got)
 	}
 }
+
+func TestSudokuNestedHTTPMaskDisablePresence(t *testing.T) {
+	boolPtr := func(v bool) *bool { return &v }
+	newBase := func() SudokuOption {
+		return SudokuOption{
+			Name:   "sudoku-test",
+			Server: "127.0.0.1",
+			Port:   443,
+			Key:    "test-key",
+		}
+	}
+
+	// Omitted nested disable must not override the top-level http-mask option.
+	option := newBase()
+	option.HTTPMask = boolPtr(true)
+	option.HTTPMaskOptions = &SudokuHTTPMaskOptions{Mode: "stream"}
+	adapter, err := NewSudoku(option)
+	if err != nil {
+		t.Fatalf("NewSudoku: %v", err)
+	}
+	if adapter.baseConf.DisableHTTPMask {
+		t.Fatal("omitted nested httpmask.disable overrode top-level disable-http-mask")
+	}
+	_ = adapter.Close()
+
+	// An explicitly set nested disable still wins over the top-level option.
+	option = newBase()
+	option.HTTPMask = boolPtr(true)
+	option.HTTPMaskOptions = &SudokuHTTPMaskOptions{Disable: boolPtr(true)}
+	adapter, err = NewSudoku(option)
+	if err != nil {
+		t.Fatalf("NewSudoku: %v", err)
+	}
+	if !adapter.baseConf.DisableHTTPMask {
+		t.Fatal("explicit nested httpmask.disable=true was ignored")
+	}
+	_ = adapter.Close()
+
+	option = newBase()
+	option.HTTPMask = boolPtr(false)
+	option.HTTPMaskOptions = &SudokuHTTPMaskOptions{Disable: boolPtr(false)}
+	adapter, err = NewSudoku(option)
+	if err != nil {
+		t.Fatalf("NewSudoku: %v", err)
+	}
+	if adapter.baseConf.DisableHTTPMask {
+		t.Fatal("explicit nested httpmask.disable=false was ignored")
+	}
+	_ = adapter.Close()
+}

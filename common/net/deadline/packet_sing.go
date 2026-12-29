@@ -70,13 +70,17 @@ FOR:
 				if result, ok := result.(*singReadResult); ok {
 					destination = result.destination
 					err = result.err
-					n, _ := buffer.Write(result.buffer.Bytes())
+					n, writeErr := buffer.Write(result.buffer.Bytes())
 					result.buffer.Advance(n)
-					if result.buffer.IsEmpty() {
-						result.buffer.Release()
-					}
+					// A datagram cannot be resumed across calls, so release
+					// the buffer even when the caller's buffer was too small;
+					// otherwise the pooled buffer is dropped unreleased.
+					result.buffer.Release()
 					releaseSingReadResult(result)
 					c.netPacketConn.resultCh <- nil // finish cache read
+					if writeErr != nil {
+						err = writeErr
+					}
 					return
 				}
 				c.netPacketConn.resultCh <- result // another type of read
@@ -91,14 +95,19 @@ FOR:
 		}
 	}
 
+	c.netPacketConn.mu.Lock()
 	if c.netPacketConn.disablePipe.Load() {
+		c.netPacketConn.mu.Unlock()
 		return c.singPacketConn.ReadPacket(buffer)
-	} else if c.netPacketConn.deadline.Load().IsZero() {
+	}
+	if c.netPacketConn.deadline.Load().IsZero() {
 		c.netPacketConn.inRead.Store(true)
+		c.netPacketConn.mu.Unlock()
 		defer c.netPacketConn.inRead.Store(false)
 		destination, err = c.singPacketConn.ReadPacket(buffer)
 		return
 	}
+	c.netPacketConn.mu.Unlock()
 
 	<-c.netPacketConn.resultCh
 	go c.pipeReadPacket(buffer.FreeLen())
@@ -185,13 +194,18 @@ FOR:
 		}
 	}
 
+	c.netPacketConn.mu.Lock()
 	if c.netPacketConn.disablePipe.Load() {
+		c.netPacketConn.mu.Unlock()
 		return c.packetReadWaiter.WaitReadPacket()
-	} else if c.netPacketConn.deadline.Load().IsZero() {
+	}
+	if c.netPacketConn.deadline.Load().IsZero() {
 		c.netPacketConn.inRead.Store(true)
+		c.netPacketConn.mu.Unlock()
 		defer c.netPacketConn.inRead.Store(false)
 		return c.packetReadWaiter.WaitReadPacket()
 	}
+	c.netPacketConn.mu.Unlock()
 
 	<-c.netPacketConn.resultCh
 	go c.pipeWaitReadPacket()

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/Miku0139oao/aster-core/adapter"
 	"github.com/Miku0139oao/aster-core/adapter/provider"
 	"github.com/Miku0139oao/aster-core/common/structure"
 	"github.com/Miku0139oao/aster-core/common/utils"
@@ -163,6 +164,11 @@ func ParseProxyGroup(config map[string]any, proxyMap map[string]C.Proxy, provide
 		} else {
 			addTestUrlToProviders(PDs, groupOption.URL, expectedStatus, groupOption.Filter, uint(groupOption.Interval))
 		}
+		// Pin the provider health-check URLs so their per-URL state survives
+		// the bounded delay-history LRU.
+		for _, pd := range PDs {
+			adapter.RegisterTestURL(pd.HealthCheckURL())
+		}
 		providers = append(providers, PDs...)
 	}
 
@@ -197,6 +203,10 @@ func ParseProxyGroup(config map[string]any, proxyMap map[string]C.Proxy, provide
 		providers = append([]P.ProxyProvider{pd}, providers...)
 		providersMap[groupName] = pd
 	}
+
+	// Pin the group test URL so its per-URL delay state is not evicted from
+	// the bounded delay-history LRU while other URLs are probed.
+	adapter.RegisterTestURL(groupOption.URL)
 
 	switch groupOption.Type {
 	case "url-test":

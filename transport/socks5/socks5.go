@@ -270,6 +270,12 @@ func ClientHandshake(rw io.ReadWriter, addr Addr, command Command, user *User) (
 	if _, err := io.ReadFull(rw, buf[:3]); err != nil {
 		return nil, err
 	}
+	if buf[0] != Version {
+		return nil, errors.New("SOCKS version error")
+	}
+	if buf[1] != 0 {
+		return nil, Error(buf[1])
+	}
 
 	return ReadAddr(rw, buf)
 }

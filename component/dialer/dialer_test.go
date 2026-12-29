@@ -149,3 +149,26 @@ func TestDialContextToStackMismatch(t *testing.T) {
 		t.Fatalf("err=%v", err)
 	}
 }
+
+func TestDialContextToDisabledIPv6RejectsIPv6Literal(t *testing.T) {
+	previous := resolver.DisableIPv6()
+	resolver.SetDisableIPv6(true)
+	t.Cleanup(func() { resolver.SetDisableIPv6(previous) })
+
+	_, err := DialContextTo(context.Background(), "tcp", netip.MustParseAddr("2001:db8::1"), 443)
+	if !errors.Is(err, resolver.ErrIPVersion) {
+		t.Fatalf("tcp err=%v", err)
+	}
+	_, err = DialContextTo(context.Background(), "udp", netip.MustParseAddr("2001:db8::1"), 53)
+	if !errors.Is(err, resolver.ErrIPVersion) {
+		t.Fatalf("udp err=%v", err)
+	}
+	_, err = DialContextTo(context.Background(), "tcp6", netip.MustParseAddr("2001:db8::1"), 443)
+	if !errors.Is(err, resolver.ErrIPv6Disabled) {
+		t.Fatalf("tcp6 err=%v", err)
+	}
+	_, err = DialContextTo(context.Background(), "udp6", netip.MustParseAddr("2001:db8::1"), 53)
+	if !errors.Is(err, resolver.ErrIPv6Disabled) {
+		t.Fatalf("udp6 err=%v", err)
+	}
+}

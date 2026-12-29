@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/netip"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	"github.com/Miku0139oao/aster-core/common/utils"
@@ -48,6 +49,9 @@ type Hysteria struct {
 
 	tlsConfig *tls.Config
 	echConfig *ech.Config
+
+	ctx    context.Context
+	cancel context.CancelFunc
 }
 
 func (h *Hysteria) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, error) {
@@ -71,24 +75,35 @@ func (h *Hysteria) ListenPacketContext(ctx context.Context, metadata *C.Metadata
 }
 
 func (h *Hysteria) genHdc(ctx context.Context) hyUtils.PacketDialer {
-	return &hyDialerWithContext{
-		ctx: ctx,
-		hyDialer: func(network string, rAddr net.Addr) (net.PacketConn, error) {
-			rAddrPort, _ := netip.ParseAddrPort(rAddr.String())
-			return h.dialer.ListenPacket(ctx, network, "", rAddrPort)
-		},
-		remoteAddr: func(addr string) (net.Addr, error) {
-			udpAddr, err := resolveUDPAddr(ctx, "udp", addr, h.prefer)
-			if err != nil {
-				return nil, err
-			}
-			err = h.echConfig.ClientHandle(ctx, h.tlsConfig)
-			if err != nil {
-				return nil, err
-			}
-			return udpAddr, nil
-		},
+	d := &hyDialerWithContext{
+		ctx:    ctx,
+		hopCtx: h.hopContext(),
 	}
+	d.hyDialer = func(network string, rAddr net.Addr) (net.PacketConn, error) {
+		rAddrPort, _ := netip.ParseAddrPort(rAddr.String())
+		return h.dialer.ListenPacket(d.listenCtx(), network, "", rAddrPort)
+	}
+	d.remoteAddr = func(addr string) (net.Addr, error) {
+		udpAddr, err := resolveUDPAddr(ctx, "udp", addr, h.prefer)
+		if err != nil {
+			return nil, err
+		}
+		err = h.echConfig.ClientHandle(ctx, h.tlsConfig)
+		if err != nil {
+			return nil, err
+		}
+		return udpAddr, nil
+	}
+	return d
+}
+
+// hopContext returns the adapter-lifetime context used by operations that
+// outlive the request which established the connection.
+func (h *Hysteria) hopContext() context.Context {
+	if h.ctx != nil {
+		return h.ctx
+	}
+	return context.Background()
 }
 
 // ProxyInfo implements C.ProxyAdapter
@@ -243,6 +258,7 @@ func NewHysteria(option HysteriaOption) (*Hysteria, error) {
 		echConfig: echConfig,
 	}
 	outbound.dialer = option.NewDialer(outbound.DialOptions())
+	outbound.ctx, outbound.cancel = context.WithCancel(context.Background())
 
 	return outbound, nil
 }
@@ -270,6 +286,9 @@ func hysteriaQUICConfig(option HysteriaOption) *quic.Config {
 
 // Close implements C.ProxyAdapter
 func (h *Hysteria) Close() error {
+	if h.cancel != nil {
+		h.cancel()
+	}
 	if h.client != nil {
 		return h.client.Close()
 	}
@@ -312,7 +331,22 @@ func (c *hyPacketConn) WriteTo(p []byte, addr net.Addr) (n int, err error) {
 type hyDialerWithContext struct {
 	hyDialer   func(network string, rAddr net.Addr) (net.PacketConn, error)
 	ctx        context.Context
+	hopCtx     context.Context
+	listened   atomic.Bool
 	remoteAddr func(host string) (net.Addr, error)
+}
+
+// listenCtx returns the caller context for the initial ListenPacket and the
+// adapter-lifetime context for later calls: the port-hopping routine keeps
+// the dialer and invokes it again long after the establishing dial returned.
+func (h *hyDialerWithContext) listenCtx() context.Context {
+	if !h.listened.Swap(true) {
+		return h.ctx
+	}
+	if h.hopCtx != nil {
+		return h.hopCtx
+	}
+	return context.Background()
 }
 
 func (h *hyDialerWithContext) ListenPacket(rAddr net.Addr) (net.PacketConn, error) {

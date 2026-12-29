@@ -1,10 +1,11 @@
 package route
 
 var (
-	CtxKeyProxyName    = contextKey("proxy name")
-	CtxKeyProviderName = contextKey("provider name")
-	CtxKeyProxy        = contextKey("proxy")
-	CtxKeyProvider     = contextKey("provider")
+	CtxKeyProxyName        = contextKey("proxy name")
+	CtxKeyProviderName     = contextKey("provider name")
+	CtxKeyProxy            = contextKey("proxy")
+	CtxKeyProvider         = contextKey("provider")
+	CtxKeyServerGeneration = contextKey("server generation")
 )
 
 type contextKey string

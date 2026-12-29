@@ -88,8 +88,23 @@ func (t *clientImpl) getQuicConn(ctx context.Context) (*quic.Conn, error) {
 	}
 
 	t.quicConn = quicConn
-	t.openStreams.Store(0)
 	return quicConn, nil
+}
+
+// tryOpenStream reserves one open-stream slot. MaxOpenStreams is the number of
+// streams that may be open concurrently, so the (MaxOpenStreams+1)th stream is
+// the one rejected. Slots are never reset on reconnect: each stream releases
+// exactly the slot its own close callback reserved.
+func (t *clientImpl) tryOpenStream() bool {
+	if t.openStreams.Add(1) > t.MaxOpenStreams {
+		t.openStreams.Add(-1)
+		return false
+	}
+	return true
+}
+
+func (t *clientImpl) releaseOpenStream() int64 {
+	return t.openStreams.Add(-1)
 }
 
 func (t *clientImpl) sendAuthentication(quicConn *quic.Conn) (err error) {
@@ -252,20 +267,19 @@ func (t *clientImpl) forceClose(quicConn *quic.Conn, err error) {
 
 func (t *clientImpl) Close() {
 	t.closed.Store(true)
-	if t.openStreams.Load() == 0 {
+	if t.openStreams.Load() <= 0 {
 		t.forceClose(nil, types.ClientClosed)
 	}
 }
 
 func (t *clientImpl) DialContext(ctx context.Context, metadata *C.Metadata) (net.Conn, error) {
+	if !t.tryOpenStream() {
+		return nil, types.TooManyOpenStreams
+	}
 	quicConn, err := t.getQuicConn(ctx)
 	if err != nil {
+		t.releaseOpenStream()
 		return nil, err
-	}
-	openStreams := t.openStreams.Add(1)
-	if openStreams >= t.MaxOpenStreams {
-		t.openStreams.Add(-1)
-		return nil, types.TooManyOpenStreams
 	}
 	stream, err := func() (stream net.Conn, err error) {
 		defer func() {
@@ -275,12 +289,12 @@ func (t *clientImpl) DialContext(ctx context.Context, metadata *C.Metadata) (net
 		defer pool.PutBuffer(buf)
 		err = NewConnect(NewAddress(metadata)).WriteTo(buf)
 		if err != nil {
-			t.openStreams.Add(-1)
+			t.releaseOpenStream()
 			return nil, err
 		}
 		quicStream, err := quicConn.OpenStream()
 		if err != nil {
-			t.openStreams.Add(-1)
+			t.releaseOpenStream()
 			return nil, err
 		}
 		stream = types.NewQuicStreamConn(
@@ -289,8 +303,7 @@ func (t *clientImpl) DialContext(ctx context.Context, metadata *C.Metadata) (net
 			quicConn.RemoteAddr(),
 			func() {
 				time.AfterFunc(C.DefaultTCPTimeout, func() {
-					openStreams := t.openStreams.Add(-1)
-					if openStreams == 0 && t.closed.Load() {
+					if t.releaseOpenStream() <= 0 && t.closed.Load() {
 						t.forceClose(quicConn, types.ClientClosed)
 					}
 				})
@@ -335,14 +348,13 @@ func (t *clientImpl) DialContext(ctx context.Context, metadata *C.Metadata) (net
 }
 
 func (t *clientImpl) ListenPacket(ctx context.Context, metadata *C.Metadata) (net.PacketConn, error) {
+	if !t.tryOpenStream() {
+		return nil, types.TooManyOpenStreams
+	}
 	quicConn, err := t.getQuicConn(ctx)
 	if err != nil {
+		t.releaseOpenStream()
 		return nil, err
-	}
-	openStreams := t.openStreams.Add(1)
-	if openStreams >= t.MaxOpenStreams {
-		t.openStreams.Add(-1)
-		return nil, types.TooManyOpenStreams
 	}
 
 	pipe1, pipe2 := N.Pipe()
@@ -357,20 +369,19 @@ func (t *clientImpl) ListenPacket(ctx context.Context, metadata *C.Metadata) (ne
 	pc := &quicStreamPacketConn{
 		connId:                connId,
 		quicConn:              quicConn,
-		inputConn:             N.NewBufferedConn(pipe2),
 		udpRelayMode:          t.UdpRelayMode,
 		maxUdpRelayPacketSize: t.MaxUdpRelayPacketSize,
 		deferQuicConnFn:       t.deferQuicConn,
 		closeDeferFn: func() {
 			t.udpInputMap.Delete(connId)
 			time.AfterFunc(C.DefaultUDPTimeout, func() {
-				openStreams := t.openStreams.Add(-1)
-				if openStreams == 0 && t.closed.Load() {
+				if t.releaseOpenStream() <= 0 && t.closed.Load() {
 					t.forceClose(quicConn, types.ClientClosed)
 				}
 			})
 		},
 	}
+	pc.inputConn.Store(N.NewBufferedConn(pipe2))
 	return pc, nil
 }
 

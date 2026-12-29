@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"strings"
 	"time"
 
@@ -42,7 +43,8 @@ const (
 	kipHelloUserHashSize = 8
 	kipHelloNonceSize    = 16
 	kipHelloPubSize      = 32
-	kipMaxPayload        = 64 * 1024
+	// kipMaxPayload is the largest payload the uint16 header length can frame.
+	kipMaxPayload = math.MaxUint16
 )
 
 const kipClientHelloTableHintSize = 4

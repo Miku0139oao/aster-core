@@ -3,16 +3,20 @@ package sudoku
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"io"
 	"net"
 	stdhttp "net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/Miku0139oao/aster-core/adapter/inbound"
 	N "github.com/Miku0139oao/aster-core/common/net"
+	"github.com/Miku0139oao/aster-core/common/pool"
 	C "github.com/Miku0139oao/aster-core/constant"
 	LC "github.com/Miku0139oao/aster-core/listener/config"
 
@@ -48,6 +52,89 @@ func newFallbackTestListener(t *testing.T, mode, fallback string) *Listener {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = l.Close() })
 	return l
+}
+
+type putSpyAllocator struct {
+	pool.Allocator
+	mu   sync.Mutex
+	puts [][]byte
+}
+
+func (a *putSpyAllocator) Put(buf []byte) error {
+	a.mu.Lock()
+	a.puts = append(a.puts, buf)
+	a.mu.Unlock()
+	return a.Allocator.Put(buf)
+}
+
+// TestUoTPacketDropReturnsPayloadToPool guards that the payload obtained from
+// common/pool by UoTReader.ReadDatagram is released back to the pool on Drop.
+func TestUoTPacketDropReturnsPayloadToPool(t *testing.T) {
+	spy := &putSpyAllocator{Allocator: pool.DefaultAllocator}
+	saved := pool.DefaultAllocator
+	pool.DefaultAllocator = spy
+	t.Cleanup(func() { pool.DefaultAllocator = saved })
+
+	payload := pool.Get(128)
+	require.NotNil(t, payload)
+
+	p := &uotPacket{payload: payload}
+	p.Drop()
+	require.Nil(t, p.payload)
+
+	spy.mu.Lock()
+	require.Len(t, spy.puts, 1)
+	require.Equal(t, &payload[0], &spy.puts[0][0], "Drop must return the ReadDatagram buffer to the pool")
+	spy.mu.Unlock()
+
+	// A zero-length datagram has no pooled payload and must not panic.
+	(&uotPacket{}).Drop()
+	spy.mu.Lock()
+	defer spy.mu.Unlock()
+	require.Len(t, spy.puts, 1)
+}
+
+type recordingListenConfig struct {
+	called atomic.Bool
+}
+
+func (c *recordingListenConfig) Listen(_ context.Context, network, address string) (net.Listener, error) {
+	c.called.Store(true)
+	return net.Listen(network, address)
+}
+
+func (c *recordingListenConfig) ListenPacket(_ context.Context, network, address string) (net.PacketConn, error) {
+	c.called.Store(true)
+	return net.ListenPacket(network, address)
+}
+
+func TestNewRejectsInvalidConfigWithoutBinding(t *testing.T) {
+	intPtr := func(v int) *int { return &v }
+	cases := []struct {
+		name   string
+		mutate func(*LC.SudokuServer)
+	}{
+		{"aead-method", func(c *LC.SudokuServer) { c.AEADMethod = "not-a-cipher" }},
+		{"padding", func(c *LC.SudokuServer) { c.PaddingMin = intPtr(80); c.PaddingMax = intPtr(20) }},
+		{"handshake-timeout", func(c *LC.SudokuServer) { c.HandshakeTimeoutSecond = intPtr(-1) }},
+		{"http-mask-mode", func(c *LC.SudokuServer) { c.HTTPMaskMode = "not-a-mode" }},
+		{"path-root", func(c *LC.SudokuServer) { c.PathRoot = "a/b" }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			config := LC.SudokuServer{
+				Enable: true,
+				Listen: "127.0.0.1:0",
+				Key:    "sudoku-validate-test-key",
+			}
+			tc.mutate(&config)
+			lc := &recordingListenConfig{}
+			l, err := New(config, lc, &sudokuTestTunnel{})
+			require.Error(t, err)
+			require.Nil(t, l)
+			require.False(t, lc.called.Load(), "socket must not be bound before protocol validation")
+		})
+	}
 }
 
 func TestFallbackReceivesLargeHTTPRequestWithoutTunnelHeader(t *testing.T) {

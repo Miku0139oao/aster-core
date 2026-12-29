@@ -16,7 +16,7 @@ import (
 type quicStreamPacketConn struct {
 	connId    uint32
 	quicConn  *quic.Conn
-	inputConn *N.BufferedConn
+	inputConn atomic.Pointer[N.BufferedConn]
 
 	udpRelayMode          types.UdpRelayMode
 	maxUdpRelayPacketSize int
@@ -27,12 +27,12 @@ type quicStreamPacketConn struct {
 
 	closeOnce sync.Once
 	closeErr  error
-	closed    bool
+	closed    atomic.Bool
 }
 
 func (q *quicStreamPacketConn) Close() error {
 	q.closeOnce.Do(func() {
-		q.closed = true
+		q.closed.Store(true)
 		q.closeErr = q.close()
 	})
 	return q.closeErr
@@ -47,9 +47,8 @@ func (q *quicStreamPacketConn) close() (err error) {
 			q.deferQuicConnFn(q.quicConn, err)
 		}()
 	}
-	if q.inputConn != nil {
-		_ = q.inputConn.Close()
-		q.inputConn = nil
+	if inputConn := q.inputConn.Swap(nil); inputConn != nil {
+		_ = inputConn.Close()
 
 		buf := pool.GetBuffer()
 		defer pool.PutBuffer(buf)
@@ -80,8 +79,8 @@ func (q *quicStreamPacketConn) SetDeadline(t time.Time) error {
 }
 
 func (q *quicStreamPacketConn) SetReadDeadline(t time.Time) error {
-	if q.inputConn != nil {
-		return q.inputConn.SetReadDeadline(t)
+	if inputConn := q.inputConn.Load(); inputConn != nil {
+		return inputConn.SetReadDeadline(t)
 	}
 	return nil
 }
@@ -92,32 +91,32 @@ func (q *quicStreamPacketConn) SetWriteDeadline(t time.Time) error {
 }
 
 func (q *quicStreamPacketConn) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
-	if q.inputConn != nil {
-		var packet Packet
-		packet, err = ReadPacket(q.inputConn)
-		if err != nil {
-			return
-		}
-		n = copy(p, packet.DATA)
-		addr = packet.ADDR.UDPAddr()
-	} else {
-		err = net.ErrClosed
+	inputConn := q.inputConn.Load() // snapshot so Close cannot race the nil check
+	if inputConn == nil {
+		return 0, nil, net.ErrClosed
 	}
+	var packet Packet
+	packet, err = ReadPacket(inputConn)
+	if err != nil {
+		return
+	}
+	n = copy(p, packet.DATA)
+	addr = packet.ADDR.UDPAddr()
 	return
 }
 
 func (q *quicStreamPacketConn) WaitReadFrom() (data []byte, put func(), addr net.Addr, err error) {
-	if q.inputConn != nil {
-		var packet Packet
-		packet, err = ReadPacket(q.inputConn)
-		if err != nil {
-			return
-		}
-		data = packet.DATA
-		addr = packet.ADDR.UDPAddr()
-	} else {
-		err = net.ErrClosed
+	inputConn := q.inputConn.Load() // snapshot so Close cannot race the nil check
+	if inputConn == nil {
+		return nil, nil, nil, net.ErrClosed
 	}
+	var packet Packet
+	packet, err = ReadPacket(inputConn)
+	if err != nil {
+		return
+	}
+	data = packet.DATA
+	addr = packet.ADDR.UDPAddr()
 	return
 }
 
@@ -125,7 +124,7 @@ func (q *quicStreamPacketConn) WriteTo(p []byte, addr net.Addr) (n int, err erro
 	if q.udpRelayMode != types.QUIC && len(p) > q.maxUdpRelayPacketSize {
 		return 0, &quic.DatagramTooLargeError{MaxDatagramPayloadSize: int64(q.maxUdpRelayPacketSize)}
 	}
-	if q.closed {
+	if q.closed.Load() {
 		return 0, net.ErrClosed
 	}
 	if q.writeClosed != nil && q.writeClosed.Load() {

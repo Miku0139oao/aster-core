@@ -207,12 +207,7 @@ func New(config LC.Hysteria2Server, lc C.InboundListenConfig, tunnel C.Tunnel, a
 		config.UdpMTU = 1200 - 3
 	}
 
-	quicConfig := &quic.Config{
-		InitialStreamReceiveWindow:     config.InitialStreamReceiveWindow,
-		MaxStreamReceiveWindow:         config.MaxStreamReceiveWindow,
-		InitialConnectionReceiveWindow: config.InitialConnectionReceiveWindow,
-		MaxConnectionReceiveWindow:     config.MaxConnectionReceiveWindow,
-	}
+	quicConfig := newQUICConfig(config)
 
 	serviceOptions := hysteria2.ServiceOptions{
 		Context:               context.Background(),
@@ -276,6 +271,19 @@ func New(config LC.Hysteria2Server, lc C.InboundListenConfig, tunnel C.Tunnel, a
 	}
 
 	return sl, nil
+}
+
+func newQUICConfig(config LC.Hysteria2Server) *quic.Config {
+	quicConfig := &quic.Config{
+		InitialStreamReceiveWindow:     config.InitialStreamReceiveWindow,
+		MaxStreamReceiveWindow:         config.MaxStreamReceiveWindow,
+		InitialConnectionReceiveWindow: config.InitialConnectionReceiveWindow,
+		MaxConnectionReceiveWindow:     config.MaxConnectionReceiveWindow,
+	}
+	if config.MaxIdleTime > 0 {
+		quicConfig.MaxIdleTimeout = time.Duration(config.MaxIdleTime) * time.Millisecond
+	}
+	return quicConfig
 }
 
 func (l *Listener) Close() error {

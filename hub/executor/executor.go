@@ -525,22 +525,34 @@ func updateUpdater(cfg *config.Config) {
 	general := cfg.General
 	updater.SetGeoAutoUpdate(general.GeoAutoUpdate)
 	updater.SetGeoUpdateInterval(general.GeoUpdateInterval)
+	defaultGeoUpdater.Reconfigure(general.GeoAutoUpdate, general.GeoUpdateInterval)
 
 	controller := cfg.Controller
-	updater.DefaultUiUpdater = updater.NewUiUpdater(controller.ExternalUI, controller.ExternalUIURL, controller.ExternalUIName)
+	// Reconfigure the shared instance in place: replacing the package pointer
+	// would race with HTTP handlers that read DefaultUiUpdater to download the UI.
+	updater.DefaultUiUpdater.Reconfigure(controller.ExternalUI, controller.ExternalUIURL, controller.ExternalUIName)
 	updater.DefaultUiUpdater.AutoDownloadUI()
 }
 
 //go:linkname temporaryUpdateGeneral github.com/Miku0139oao/aster-core/config.temporaryUpdateGeneral
 func temporaryUpdateGeneral(general *config.General) func() {
 	oldGeneral := GetGeneral()
-	updateGeneral(general, false)
+	// Candidate geodata settings are deliberately not published to the live
+	// globals here: traffic keeps running against the committed configuration
+	// while a reload is parsed, and parse-time geodata consumers receive the
+	// candidate settings explicitly. Committed settings are applied by
+	// updateGeneral in applyConfigLocked.
+	updateGeneralSettings(general, false, false)
 	return func() {
-		updateGeneral(oldGeneral, false)
+		updateGeneralSettings(oldGeneral, false, false)
 	}
 }
 
 func updateGeneral(general *config.General, logging bool) {
+	updateGeneralSettings(general, logging, true)
+}
+
+func updateGeneralSettings(general *config.General, logging bool, applyGeodata bool) {
 	tunnel.SetMode(general.Mode)
 	tunnel.SetFindProcessMode(general.FindProcessMode)
 	resolver.SetDisableIPv6(!general.IPv6)
@@ -567,13 +579,15 @@ func updateGeneral(general *config.General, logging bool) {
 
 	iface.FlushCache()
 
-	geodata.SetGeodataMode(general.GeodataMode)
-	geodata.SetLoader(general.GeodataLoader)
-	geodata.SetSiteMatcher(general.GeositeMatcher)
-	geodata.SetGeoIpUrl(general.GeoXUrl.GeoIp)
-	geodata.SetGeoSiteUrl(general.GeoXUrl.GeoSite)
-	geodata.SetMmdbUrl(general.GeoXUrl.Mmdb)
-	geodata.SetASNUrl(general.GeoXUrl.ASN)
+	if applyGeodata {
+		geodata.SetGeodataMode(general.GeodataMode)
+		geodata.SetLoader(general.GeodataLoader)
+		geodata.SetSiteMatcher(general.GeositeMatcher)
+		geodata.SetGeoIpUrl(general.GeoXUrl.GeoIp)
+		geodata.SetGeoSiteUrl(general.GeoXUrl.GeoSite)
+		geodata.SetMmdbUrl(general.GeoXUrl.Mmdb)
+		geodata.SetASNUrl(general.GeoXUrl.ASN)
+	}
 	mihomoHttp.SetUA(general.GlobalUA)
 	resource.SetETag(general.ETagSupport)
 }
@@ -680,6 +694,7 @@ func updateIPTables(cfg *config.Config) {
 }
 
 func Shutdown() {
+	defaultGeoUpdater.Reconfigure(false, 0)
 	statistic.DefaultManager.SetTrafficObserver(nil)
 	if err := asterManager.Default.Flush(); err != nil {
 		log.Warnln("Final Aster traffic flush failed: %s", err)

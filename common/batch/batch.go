@@ -19,6 +19,9 @@ type Error struct {
 
 func WithConcurrencyNum[T any](n int) Option[T] {
 	return func(b *Batch[T]) {
+		if n <= 0 {
+			panic("batch: concurrency number must be positive")
+		}
 		q := make(chan struct{}, n)
 		for i := 0; i < n; i++ {
 			q <- struct{}{}

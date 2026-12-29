@@ -28,7 +28,7 @@
             inherit version;
             src = ./.;
 
-            vendorHash = "sha256-4AVCfBDRdBr/shmz0ZGvDeam+IIo50Mjcukd6tNPJ/g=";
+            vendorHash = "sha256-shovHT/QrHusloR8SwbvAnDDsrCWlzWGJqQjPguAXwo=";
 
             subPackages = [ "." ];
 

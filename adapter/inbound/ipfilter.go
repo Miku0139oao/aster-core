@@ -3,29 +3,42 @@ package inbound
 import (
 	"net"
 	"net/netip"
+	"slices"
+	"sync/atomic"
 
 	C "github.com/Miku0139oao/aster-core/constant"
 )
 
+// lanAllowedIPs and lanDisAllowedIPs are read by listener accept loops while
+// configuration reloads and PATCH requests update them, so they are published
+// atomically as immutable slices.
 var (
-	lanAllowedIPs    []netip.Prefix
-	lanDisAllowedIPs []netip.Prefix
+	lanAllowedIPs    atomic.Pointer[[]netip.Prefix]
+	lanDisAllowedIPs atomic.Pointer[[]netip.Prefix]
 )
 
 func SetAllowedIPs(prefixes []netip.Prefix) {
-	lanAllowedIPs = prefixes
+	prefixes = slices.Clone(prefixes)
+	lanAllowedIPs.Store(&prefixes)
 }
 
 func SetDisAllowedIPs(prefixes []netip.Prefix) {
-	lanDisAllowedIPs = prefixes
+	prefixes = slices.Clone(prefixes)
+	lanDisAllowedIPs.Store(&prefixes)
 }
 
 func AllowedIPs() []netip.Prefix {
-	return lanAllowedIPs
+	if prefixes := lanAllowedIPs.Load(); prefixes != nil {
+		return *prefixes
+	}
+	return nil
 }
 
 func DisAllowedIPs() []netip.Prefix {
-	return lanDisAllowedIPs
+	if prefixes := lanDisAllowedIPs.Load(); prefixes != nil {
+		return *prefixes
+	}
+	return nil
 }
 
 func IsRemoteAddrDisAllowed(addr net.Addr) bool {
@@ -41,9 +54,17 @@ func IsRemoteAddrDisAllowed(addr net.Addr) bool {
 }
 
 func isAllowed(addr netip.Addr) bool {
-	return prefixesContains(lanAllowedIPs, addr)
+	prefixes := lanAllowedIPs.Load()
+	if prefixes == nil {
+		return false
+	}
+	return prefixesContains(*prefixes, addr)
 }
 
 func isDisAllowed(addr netip.Addr) bool {
-	return prefixesContains(lanDisAllowedIPs, addr)
+	prefixes := lanDisAllowedIPs.Load()
+	if prefixes == nil {
+		return false
+	}
+	return prefixesContains(*prefixes, addr)
 }

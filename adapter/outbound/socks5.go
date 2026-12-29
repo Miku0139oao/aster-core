@@ -236,7 +236,7 @@ func (uc *socksPacketConn) ReadFrom(b []byte) (int, net.Addr, error) {
 	if e != nil {
 		return 0, nil, e
 	}
-	addr, payload, err := socks5.DecodeUDPPacket(b)
+	addr, payload, err := socks5.DecodeUDPPacket(b[:n])
 	if err != nil {
 		return 0, nil, err
 	}
@@ -246,9 +246,9 @@ func (uc *socksPacketConn) ReadFrom(b []byte) (int, net.Addr, error) {
 		return 0, nil, errors.New("parse udp addr error")
 	}
 
-	// due to DecodeUDPPacket is mutable, record addr length
+	// DecodeUDPPacket operates on b in place; move the payload to the front.
 	copy(b, payload)
-	return n - len(addr) - 3, udpAddr, nil
+	return len(payload), udpAddr, nil
 }
 
 func (uc *socksPacketConn) Close() error {

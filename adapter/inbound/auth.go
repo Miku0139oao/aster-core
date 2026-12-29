@@ -3,18 +3,27 @@ package inbound
 import (
 	"net"
 	"net/netip"
+	"slices"
+	"sync/atomic"
 
 	C "github.com/Miku0139oao/aster-core/constant"
 )
 
-var skipAuthPrefixes []netip.Prefix
+// skipAuthPrefixes is read by listener accept loops while configuration
+// reloads and PATCH requests update it, so it is published atomically as an
+// immutable slice.
+var skipAuthPrefixes atomic.Pointer[[]netip.Prefix]
 
 func SetSkipAuthPrefixes(prefixes []netip.Prefix) {
-	skipAuthPrefixes = prefixes
+	prefixes = slices.Clone(prefixes)
+	skipAuthPrefixes.Store(&prefixes)
 }
 
 func SkipAuthPrefixes() []netip.Prefix {
-	return skipAuthPrefixes
+	if prefixes := skipAuthPrefixes.Load(); prefixes != nil {
+		return *prefixes
+	}
+	return nil
 }
 
 func SkipAuthRemoteAddr(addr net.Addr) bool {
@@ -34,5 +43,9 @@ func SkipAuthRemoteAddress(addr string) bool {
 }
 
 func skipAuth(addr netip.Addr) bool {
-	return prefixesContains(skipAuthPrefixes, addr)
+	prefixes := skipAuthPrefixes.Load()
+	if prefixes == nil {
+		return false
+	}
+	return prefixesContains(*prefixes, addr)
 }

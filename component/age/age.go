@@ -184,7 +184,7 @@ func Main(args []string) {
 		fmt.Printf("# public key: %s\n", publicKey)
 		fmt.Printf("%s\n", secretKey)
 	case "convert":
-		if len(args) < 1 {
+		if len(args) < 2 {
 			panic("Using: age convert <secret_key>")
 		}
 		publicKeys, err := ToPublicKeys(args[1])
@@ -198,7 +198,7 @@ func Main(args []string) {
 			fmt.Println(publicKey)
 		}
 	case "decrypt":
-		if len(args) < 3 {
+		if len(args) < 4 {
 			panic("Using: age decrypt <secret_key> <source_file> <target_file>")
 		}
 		var data []byte
@@ -218,13 +218,13 @@ func Main(args []string) {
 		if args[3] == "-" {
 			_, err = os.Stdout.Write(result)
 		} else {
-			err = os.WriteFile(args[3], result, 0o644)
+			err = os.WriteFile(args[3], result, 0o600)
 		}
 		if err != nil {
 			panic(err)
 		}
 	case "encrypt":
-		if len(args) < 3 {
+		if len(args) < 4 {
 			panic("Using: age encrypt <public_key> <source_file> <target_file>")
 		}
 		var data []byte

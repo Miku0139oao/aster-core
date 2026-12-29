@@ -136,8 +136,20 @@ func (pp *proxySetProvider) MarshalJSON() ([]byte, error) {
 		TestUrl:          pp.healthCheck.url,
 		ExpectedStatus:   pp.healthCheck.expectedStatus.String(),
 		UpdatedAt:        pp.UpdatedAt(),
-		SubscriptionInfo: pp.subscriptionInfo,
+		SubscriptionInfo: pp.subscriptionInfoSnapshot(),
 	})
+}
+
+func (pp *proxySetProvider) subscriptionInfoSnapshot() *SubscriptionInfo {
+	pp.mutex.RLock()
+	defer pp.mutex.RUnlock()
+	return pp.subscriptionInfo
+}
+
+func (pp *proxySetProvider) setSubscriptionInfo(subscriptionInfo *SubscriptionInfo) {
+	pp.mutex.Lock()
+	defer pp.mutex.Unlock()
+	pp.subscriptionInfo = subscriptionInfo
 }
 
 func (pp *proxySetProvider) Name() string {
@@ -158,7 +170,7 @@ func (pp *proxySetProvider) Initial() error {
 		return err
 	}
 	if subscriptionInfo := cachefile.Cache().GetSubscriptionInfo(pp.Name()); subscriptionInfo != "" {
-		pp.subscriptionInfo = NewSubscriptionInfo(subscriptionInfo)
+		pp.setSubscriptionInfo(NewSubscriptionInfo(subscriptionInfo))
 	}
 	pp.closeAllConnections()
 	return nil
@@ -211,7 +223,7 @@ func NewProxySetProvider(name string, interval time.Duration, payload []map[stri
 		httpVehicle.SetInRead(func(resp *http.Response) {
 			if subscriptionInfo := resp.Header.Get("subscription-userinfo"); subscriptionInfo != "" {
 				cachefile.Cache().SetSubscriptionInfo(name, subscriptionInfo)
-				pd.subscriptionInfo = NewSubscriptionInfo(subscriptionInfo)
+				pd.setSubscriptionInfo(NewSubscriptionInfo(subscriptionInfo))
 			}
 		})
 	}
@@ -244,8 +256,14 @@ func (ip *inlineProvider) MarshalJSON() ([]byte, error) {
 		Proxies:        ip.Proxies(),
 		TestUrl:        ip.healthCheck.url,
 		ExpectedStatus: ip.healthCheck.expectedStatus.String(),
-		UpdatedAt:      ip.updateAt,
+		UpdatedAt:      ip.updateAtSnapshot(),
 	})
+}
+
+func (ip *inlineProvider) updateAtSnapshot() time.Time {
+	ip.mutex.RLock()
+	defer ip.mutex.RUnlock()
+	return ip.updateAt
 }
 
 func (ip *inlineProvider) VehicleType() P.VehicleType {
@@ -254,7 +272,9 @@ func (ip *inlineProvider) VehicleType() P.VehicleType {
 
 func (ip *inlineProvider) Update() error {
 	// make api update happy
+	ip.mutex.Lock()
 	ip.updateAt = time.Now()
+	ip.mutex.Unlock()
 	return nil
 }
 
@@ -395,9 +415,16 @@ func NewProxiesParser(pdName string, tunnel C.Tunnel, filter string, excludeFilt
 
 		proxies := []C.Proxy{}
 		proxiesSet := map[string]struct{}{}
+		// Select proxies in filter order so that multiple filter patterns keep
+		// sorting proxies by the order in which the filters appear. Filtering
+		// always uses the original names before any override is applied.
+		selected := make(map[int]struct{})
+		order := make([]int, 0, len(schema.Proxies))
 		for _, filterReg := range filterRegs {
-		LOOP1:
 			for idx, mapping := range schema.Proxies {
+				if _, ok := selected[idx]; ok {
+					continue
+				}
 				if len(excludeTypeArray) > 0 {
 					mType, ok := mapping["type"]
 					if !ok {
@@ -407,10 +434,15 @@ func NewProxiesParser(pdName string, tunnel C.Tunnel, filter string, excludeFilt
 					if !ok {
 						continue
 					}
+					excluded := false
 					for _, excludeType := range excludeTypeArray {
 						if strings.EqualFold(pType, excludeType) {
-							continue LOOP1
+							excluded = true
+							break
 						}
+					}
+					if excluded {
+						continue
 					}
 				}
 				mName, ok := mapping["name"]
@@ -422,10 +454,15 @@ func NewProxiesParser(pdName string, tunnel C.Tunnel, filter string, excludeFilt
 					continue
 				}
 				if len(excludeFilterRegs) > 0 {
+					excluded := false
 					for _, excludeFilterReg := range excludeFilterRegs {
 						if mat, _ := excludeFilterReg.MatchString(name); mat {
-							continue LOOP1
+							excluded = true
+							break
 						}
+					}
+					if excluded {
+						continue
 					}
 				}
 				if len(filter) > 0 {
@@ -433,27 +470,39 @@ func NewProxiesParser(pdName string, tunnel C.Tunnel, filter string, excludeFilt
 						continue
 					}
 				}
-				if _, ok := proxiesSet[name]; ok {
-					continue
-				}
-
-				if len(dialerProxy) > 0 {
-					mapping["dialer-proxy"] = dialerProxy
-				}
-
-				err := override.Apply(mapping)
-				if err != nil {
-					return nil, fmt.Errorf("proxy %d override error: %w", idx, err)
-				}
-
-				proxy, err := adapter.ParseProxy(mapping, adapter.WithTunnelForAPI(tunnel), adapter.WithProviderName(pdName))
-				if err != nil {
-					return nil, fmt.Errorf("proxy %d error: %w", idx, err)
-				}
-
-				proxiesSet[name] = struct{}{}
-				proxies = append(proxies, proxy)
+				selected[idx] = struct{}{}
+				order = append(order, idx)
 			}
+		}
+
+		for _, idx := range order {
+			mapping := schema.Proxies[idx]
+
+			if len(dialerProxy) > 0 {
+				mapping["dialer-proxy"] = dialerProxy
+			}
+
+			if err := override.Apply(mapping); err != nil {
+				return nil, fmt.Errorf("proxy %d override error: %w", idx, err)
+			}
+
+			// Deduplicate on the final name so that proxies renamed to the same
+			// name by an override are not added twice.
+			name, ok := mapping["name"].(string)
+			if !ok {
+				return nil, fmt.Errorf("proxy %d override error: proxy name must be a string", idx)
+			}
+			if _, ok := proxiesSet[name]; ok {
+				continue
+			}
+
+			proxy, err := adapter.ParseProxy(mapping, adapter.WithTunnelForAPI(tunnel), adapter.WithProviderName(pdName))
+			if err != nil {
+				return nil, fmt.Errorf("proxy %d error: %w", idx, err)
+			}
+
+			proxiesSet[name] = struct{}{}
+			proxies = append(proxies, proxy)
 		}
 
 		if len(proxies) == 0 {

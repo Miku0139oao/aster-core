@@ -32,7 +32,11 @@ endif
 PKG_BUILD_PARALLEL:=1
 PKG_BUILD_FLAGS:=no-mips16
 
-PKG_BUILD_VERSION:=v$(PKG_VERSION)R$(PKG_RELEASE)
+# The recipe follows PKG_SOURCE_VERSION (main by default) instead of a tagged
+# release, so embed an alpha- prefixed version: the core updater's auto channel
+# routes alpha builds to the prerelease feed and never treats the opkg-managed
+# binary as a valid stable semver release.
+PKG_BUILD_VERSION:=alpha-$(PKG_SOURCE_VERSION)-r$(PKG_RELEASE)
 PKG_BUILD_DIR:=$(BUILD_DIR)/$(PKG_NAME)-$(PKG_VERSION)
 PKG_BUILD_TIME:=$(shell date -u -Iseconds)
 

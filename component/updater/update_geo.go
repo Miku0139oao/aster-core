@@ -103,6 +103,9 @@ func UpdateASN() (err error) {
 
 func UpdateGeoIp() (err error) {
 	geoLoader, err := geodata.GetGeoDataLoader("standard")
+	if err != nil {
+		return fmt.Errorf("can't load GeoIP database loader: %w", err)
+	}
 
 	vehicle := resource.NewHTTPVehicle(geodata.GeoIpUrl(), C.Path.GeoIP(), "", nil, defaultHttpTimeout, 0)
 	var oldHash utils.HashType
@@ -124,15 +127,18 @@ func UpdateGeoIp() (err error) {
 		return fmt.Errorf("invalid GeoIP database file: %s", err)
 	}
 
-	defer geodata.ClearGeoIPCache()
-	if err = vehicle.Write(data); err != nil {
+	if err = writeFileAtomic(vehicle.Path(), data); err != nil {
 		return fmt.Errorf("can't save GeoIP database file: %w", err)
 	}
+	geodata.ClearGeoIPCache()
 	return nil
 }
 
 func UpdateGeoSite() (err error) {
 	geoLoader, err := geodata.GetGeoDataLoader("standard")
+	if err != nil {
+		return fmt.Errorf("can't load GeoSite database loader: %w", err)
+	}
 
 	vehicle := resource.NewHTTPVehicle(geodata.GeoSiteUrl(), C.Path.GeoSite(), "", nil, defaultHttpTimeout, 0)
 	var oldHash utils.HashType
@@ -154,10 +160,10 @@ func UpdateGeoSite() (err error) {
 		return fmt.Errorf("invalid GeoSite database file: %s", err)
 	}
 
-	defer geodata.ClearGeoSiteCache()
-	if err = vehicle.Write(data); err != nil {
+	if err = writeFileAtomic(vehicle.Path(), data); err != nil {
 		return fmt.Errorf("can't save GeoSite database file: %w", err)
 	}
+	geodata.ClearGeoSiteCache()
 	return nil
 }
 
@@ -190,11 +196,10 @@ var ErrGetDatabaseUpdateSkip = errors.New("GEO database is updating, skip")
 func UpdateGeoDatabases() error {
 	log.Infoln("[GEO] Start updating GEO database")
 
-	if updatingGeo.Load() {
+	if !updatingGeo.CompareAndSwap(false, true) {
 		return ErrGetDatabaseUpdateSkip
 	}
 
-	updatingGeo.Store(true)
 	defer updatingGeo.Store(false)
 
 	log.Infoln("[GEO] Updating GEO database")
@@ -238,16 +243,17 @@ func RegisterGeoUpdater() {
 
 		lastUpdate, err := getUpdateTime()
 		if err != nil {
+			// No geo database file exists yet; treat it as never updated and
+			// try an immediate update, then keep retrying on every tick.
 			log.Errorln("[GEO] Get GEO database update time error: %s", err.Error())
-			return
+		} else {
+			log.Infoln("[GEO] last update time %s", lastUpdate)
 		}
 
-		log.Infoln("[GEO] last update time %s", lastUpdate)
 		if lastUpdate.Add(time.Duration(updateInterval) * time.Hour).Before(time.Now()) {
 			log.Infoln("[GEO] Database has not been updated for %v, update now", time.Duration(updateInterval)*time.Hour)
 			if err := UpdateGeoDatabases(); err != nil {
 				log.Errorln("[GEO] Failed to update GEO database: %s", err.Error())
-				return
 			}
 		}
 

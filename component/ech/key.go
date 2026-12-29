@@ -12,6 +12,7 @@ import (
 	"sync"
 
 	C "github.com/Miku0139oao/aster-core/constant"
+	"github.com/Miku0139oao/aster-core/log"
 
 	"github.com/metacubex/fswatch"
 	"github.com/metacubex/tls"
@@ -136,7 +137,7 @@ func LoadECHKey(key string, tlsConfig *tls.Config) error {
 	}
 	gcFlag := new(os.File) // tiny (on the order of 16 bytes or less) and pointer-free objects may never run the finalizer, so we choose new an os.File
 	updateMutex := sync.RWMutex{}
-	if watcher, err := fswatch.NewWatcher(fswatch.Options{Path: []string{key}, Callback: func(path string) {
+	watcher, err := fswatch.NewWatcher(fswatch.Options{Path: []string{key}, Callback: func(path string) {
 		updateMutex.Lock()
 		defer updateMutex.Unlock()
 		if echKey, err := os.ReadFile(key); err == nil {
@@ -144,12 +145,19 @@ func LoadECHKey(key string, tlsConfig *tls.Config) error {
 				echKeys = newEchKeys
 			}
 		}
-	}}); err == nil {
-		if err = watcher.Start(); err == nil {
-			runtime.SetFinalizer(gcFlag, func(f *os.File) {
-				_ = watcher.Close()
-			})
+	}, Logger: fswatchLogger{}})
+	if err == nil {
+		err = watcher.Start()
+	}
+	if err != nil {
+		if watcher != nil {
+			_ = watcher.Close()
 		}
+		log.Warnln("ECH key hot reload is disabled, watching %s failed: %s", key, err)
+	} else {
+		runtime.SetFinalizer(gcFlag, func(f *os.File) {
+			_ = watcher.Close()
+		})
 	}
 	tlsConfig.GetEncryptedClientHelloKeys = func(info *tls.ClientHelloInfo) ([]tls.EncryptedClientHelloKey, error) {
 		defer runtime.KeepAlive(gcFlag)
@@ -158,6 +166,12 @@ func LoadECHKey(key string, tlsConfig *tls.Config) error {
 		return echKeys, nil
 	}
 	return nil
+}
+
+type fswatchLogger struct{}
+
+func (fswatchLogger) Error(args ...any) {
+	log.Errorln("%s", fmt.Sprint(args...))
 }
 
 func loadECHKey(echKey []byte) ([]tls.EncryptedClientHelloKey, error) {

@@ -22,7 +22,7 @@ func GenMLKEM768(seedStr string) (seedBase64, clientBase64, hash32Base64 string,
 	if len(seedStr) > 0 {
 		s, _ := base64.RawURLEncoding.DecodeString(seedStr)
 		if len(s) != MLKEM768SeedLength {
-			err = fmt.Errorf("invalid length of ML-KEM-768 seed: %s", seedStr)
+			err = fmt.Errorf("invalid length of ML-KEM-768 seed: expected %d bytes, got %d", MLKEM768SeedLength, len(s))
 			return
 		}
 		seed = [MLKEM768SeedLength]byte(s)
@@ -47,7 +47,7 @@ func GenX25519(privateKeyStr string) (privateKeyBase64, passwordBase64, hash32Ba
 	if len(privateKeyStr) > 0 {
 		s, _ := base64.RawURLEncoding.DecodeString(privateKeyStr)
 		if len(s) != X25519PrivateKeySize {
-			err = fmt.Errorf("invalid length of X25519 private key: %s", privateKeyStr)
+			err = fmt.Errorf("invalid length of X25519 private key: expected %d bytes, got %d", X25519PrivateKeySize, len(s))
 			return
 		}
 		privateKey = [X25519PrivateKeySize]byte(s)

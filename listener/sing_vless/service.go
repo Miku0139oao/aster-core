@@ -409,9 +409,10 @@ func (c *serverPacketConn) ReadFrom(p []byte) (n int, addr net.Addr, err error) 
 // records, two AEAD seals and two syscalls per datagram. WritePacket above
 // already builds one buffer; do the same here.
 func (c *serverPacketConn) WriteTo(p []byte, addr net.Addr) (n int, err error) {
-	buffer := buf.NewSize(len(p) + 2)
+	headroom := N.CalculateFrontHeadroom(c)
+	buffer := buf.NewSize(len(p) + headroom)
 	defer buffer.Release()
-	buffer.Resize(2, 0) // reserve headroom for the length prefix
+	buffer.Resize(headroom, 0) // reserve headroom for the length prefix and upstream headers
 	if _, err = buffer.Write(p); err != nil {
 		return
 	}

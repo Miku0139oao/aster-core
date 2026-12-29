@@ -49,6 +49,25 @@ func TestClassicalStrategyDomainSetFastPath(t *testing.T) {
 	}
 }
 
+func TestClassicalStrategyTrieSyntaxPayloadsStayLiteral(t *testing.T) {
+	s := loadClassicalStrategy([]string{
+		"DOMAIN-SUFFIX,*.example.com",
+		"DOMAIN,+.example.com",
+		"DOMAIN,.example.com",
+	})
+	if s.Count() != 3 {
+		t.Fatalf("count=%d want 3", s.Count())
+	}
+	if s.domainSet != nil {
+		t.Fatal("trie pattern syntax must not use the domain set fast path")
+	}
+	for _, host := range []string{"a.example.com", "example.com", "x.y.example.com"} {
+		if s.Match(&C.Metadata{Host: host}, C.RuleMatchHelper{}) {
+			t.Fatalf("host %q matched literal wildcard/suffix payload", host)
+		}
+	}
+}
+
 func TestClassicalStrategyDomainHitStillRunsProcessLookup(t *testing.T) {
 	s := loadClassicalStrategy([]string{
 		"DOMAIN,example.com",

@@ -302,7 +302,10 @@ func withHosts(mapping *lru.LruCache[netip.Addr, string]) middleware {
 				return next(ctx, r)
 			}
 
-			msg := r.Copy()
+			// Synthesize a fresh response instead of copying the request so
+			// client-supplied Answer/Ns/Extra records never reach the reply
+			// (and with it kernel-direct observation).
+			msg := new(D.Msg)
 			handleIPs := func() {
 				for _, ipAddr := range record.IPs {
 					if ipAddr.Is4() && q.Qtype == D.TypeA {
@@ -436,7 +439,9 @@ func withFakeIP(skipper *fakeip.Skipper, fakePool *fakeip.Pool, fakePool6 *fakei
 				return next(ctx, r)
 			}
 
-			msg := r.Copy()
+			// Synthesize a fresh response instead of copying the request so
+			// client-supplied Answer/Ns/Extra records are not echoed back.
+			msg := new(D.Msg)
 			msg.Answer = []D.RR{rr}
 
 			ctx.SetType(icontext.DNSTypeFakeIP)

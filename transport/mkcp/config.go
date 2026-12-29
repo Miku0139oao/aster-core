@@ -18,18 +18,39 @@ type Config struct {
 	Header           string
 }
 
+const (
+	defaultMTU = 1350
+	maxMTU     = 65500
+	defaultTTI = 50
+	maxTTI     = 1000
+)
+
 func (c Config) mtu() uint32 {
 	if c.MTU == 0 {
-		return 1350
+		return defaultMTU
+	}
+	if c.MTU > maxMTU {
+		return maxMTU
 	}
 	return c.MTU
 }
 
 func (c Config) tti() uint32 {
 	if c.TTI == 0 {
-		return 50
+		return defaultTTI
+	}
+	if c.TTI > maxTTI {
+		return maxTTI
 	}
 	return c.TTI
+}
+
+func (c Config) ticksPerSecond() uint32 {
+	ticks := 1000 / c.tti()
+	if ticks == 0 {
+		ticks = 1
+	}
+	return ticks
 }
 
 func (c Config) uplinkCapacity() uint32 {
@@ -61,7 +82,7 @@ func (c Config) readBuffer() uint32 {
 }
 
 func (c Config) sendingInFlightSize() uint32 {
-	size := c.uplinkCapacity() * 1024 * 1024 / c.mtu() / (1000 / c.tti())
+	size := c.uplinkCapacity() * 1024 * 1024 / c.mtu() / c.ticksPerSecond()
 	if size < 8 {
 		size = 8
 	}
@@ -69,7 +90,7 @@ func (c Config) sendingInFlightSize() uint32 {
 }
 
 func (c Config) receivingInFlightSize() uint32 {
-	size := c.downlinkCapacity() * 1024 * 1024 / c.mtu() / (1000 / c.tti())
+	size := c.downlinkCapacity() * 1024 * 1024 / c.mtu() / c.ticksPerSecond()
 	if size < 8 {
 		size = 8
 	}

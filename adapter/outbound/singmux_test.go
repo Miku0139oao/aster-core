@@ -240,3 +240,30 @@ func TestSingMuxMaxStreamsAndMaxConnectionsUnchanged(t *testing.T) {
 		assert.Equal(t, int32(2), d.dials())
 	})
 }
+
+// closeTrackingProxy records whether the inner adapter was closed.
+type closeTrackingProxy struct {
+	*Base
+	closed atomic.Bool
+}
+
+func (p *closeTrackingProxy) Close() error {
+	p.closed.Store(true)
+	return nil
+}
+
+// TestNewSingMuxClosesProxyOnClientError covers the construction error path:
+// mux.NewClient rejects unknown protocols after the wrapped adapter already
+// exists, and nothing else would ever close it.
+func TestNewSingMuxClosesProxyOnClientError(t *testing.T) {
+	proxy := &closeTrackingProxy{Base: NewBase(BaseOption{Name: "tracking", Type: C.Direct})}
+
+	out, err := NewSingMux(SingMuxOption{Enabled: true, Protocol: "no-such-protocol"}, proxy)
+	if err == nil {
+		_ = out.Close()
+		t.Fatal("NewSingMux accepted an unknown protocol")
+	}
+	if !proxy.closed.Load() {
+		t.Fatal("wrapped proxy was not closed when mux.NewClient failed")
+	}
+}

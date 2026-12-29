@@ -97,6 +97,22 @@ func TestSubscriptionRejectsUnsupportedSecurityWrapper(t *testing.T) {
 	require.ErrorIs(t, err, ErrNotFound)
 }
 
+func TestVLESSSubscriptionRejectsDecryption(t *testing.T) {
+	option := &LI.VlessOption{
+		BaseOption: LI.BaseOption{NameStr: "vless-in", Port: "443"},
+		Decryption: "mlkem768x25519plus.native.600s.<key>.<seed>",
+	}
+	managed := &subscriptionTestListener{
+		managedTestListener: &managedTestListener{name: "vless-in"},
+		config:              option,
+		address:             "127.0.0.1:443",
+	}
+	_, err := buildSubscriptionLink("https://admin.example.com", managed, &User{
+		Inbound: "vless-in", Protocol: "vless", Name: "alice", UUID: "6d27a52f-4539-4ac1-9bd4-b8e05e53c197",
+	})
+	require.ErrorIs(t, err, ErrNotFound)
+}
+
 func TestVLESSSubscriptionDoesNotAdvertiseTLSWithoutPrivateKey(t *testing.T) {
 	option := &LI.VlessOption{
 		BaseOption:  LI.BaseOption{NameStr: "vless-in", Port: "443"},

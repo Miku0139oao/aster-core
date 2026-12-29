@@ -33,10 +33,14 @@ const (
 )
 
 func ConnectTunnelH2(ctx context.Context, h2Transport *http.Transport, connectUri string) (*http.ClientConn, IpConn, error) {
+	template, err := ParseConnectURI(connectUri)
+	if err != nil {
+		return nil, nil, err
+	}
+
 	additionalHeaders := http.Header{
 		"User-Agent": []string{""},
 	}
-	template := uritemplate.MustNew(connectUri)
 
 	h2Headers := additionalHeaders.Clone()
 	h2Headers.Set("cf-connect-proto", "cf-connect-ip")

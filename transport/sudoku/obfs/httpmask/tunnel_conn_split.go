@@ -19,7 +19,9 @@ import (
 )
 
 const (
-	splitRequestTimeout = 20 * time.Second
+	// Generous enough for a full 256KiB stream batch on a slow (~100kbps) uplink plus the
+	// server's upload backpressure window; the request context is still canceled on Close.
+	splitRequestTimeout = 60 * time.Second
 	splitFlushInterval  = 5 * time.Millisecond
 	splitMinBackoff     = 10 * time.Millisecond
 	splitMaxBackoff     = 250 * time.Millisecond
@@ -200,8 +202,8 @@ func newSplitConn(info *sessionDialInfo, opts TunnelDialOptions, codec *splitCod
 	go c.pullLoop()
 	go c.pushLoop()
 	outConn := net.Conn(c)
-	if opts.EarlyHandshake != nil && opts.EarlyHandshake.WrapConn != nil && (opts.EarlyHandshake.Ready == nil || opts.EarlyHandshake.Ready()) {
-		upgraded, err := opts.EarlyHandshake.WrapConn(c)
+	if early := info.earlyHandshake; early != nil && early.WrapConn != nil && (early.Ready == nil || early.Ready()) {
+		upgraded, err := early.WrapConn(c)
 		if err != nil {
 			_ = c.Close()
 			return nil, err
@@ -307,7 +309,7 @@ func (c *splitConn) pullOnce() (outcome pullOutcome, readAny bool) {
 
 	resp, err := c.client.Do(req)
 	if err != nil {
-		if isDialError(err) || isRetryableHTTPTransportError(err) {
+		if isDialError(err) || isRetryableHTTPTransportError(c.ctx, err) {
 			closeIdleConnections(c.client)
 			return pullRetry, false
 		}
@@ -339,7 +341,7 @@ func (c *splitConn) pullOnce() (outcome pullOutcome, readAny bool) {
 			return pullStop, readAny
 		}
 		return pullAgain, readAny
-	case isRetryableHTTPTransportError(err):
+	case isRetryableHTTPTransportError(c.ctx, err):
 		closeIdleConnections(c.client)
 		return pullRetry, readAny
 	default:
@@ -369,7 +371,7 @@ func (c *splitConn) postUpload(requestURL string, payload []byte) error {
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		err = statusError(resp)
-		if isRetryableHTTPTransportError(err) {
+		if isRetryableHTTPTransportError(c.ctx, err) {
 			closeIdleConnections(c.client)
 		}
 		return err
@@ -403,7 +405,7 @@ func (c *splitConn) pushLoop() {
 		}
 		requestURL := uploadURL(c.pushURL, c.uploadSeq.Add(1))
 		attempts := 0
-		if err := retryPersistent(c.closed, c.closedErr, splitMinBackoff, splitMaxBackoff, func() error {
+		if err := retryPersistent(c.ctx, c.closed, c.closedErr, splitMinBackoff, splitMaxBackoff, func() error {
 			attempts++
 			return c.postUpload(requestURL, buf)
 		}); err != nil {

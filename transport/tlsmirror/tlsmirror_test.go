@@ -6,9 +6,12 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
+	"runtime"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -16,6 +19,7 @@ import (
 	"github.com/Miku0139oao/aster-core/component/ca"
 
 	"github.com/metacubex/http"
+	"github.com/metacubex/http/httptest"
 	"github.com/metacubex/tls"
 	"github.com/stretchr/testify/require"
 )
@@ -89,6 +93,14 @@ func TestTLSMirrorRoundTrip(t *testing.T) {
 			cfg: Config{
 				ExplicitNonceCipherSuites: RecommendedExplicitNonceCipherSuites,
 			},
+			configureForwardTLS: []func(*tls.Config){func(config *tls.Config) {
+				config.MinVersion = tls.VersionTLS12
+				config.MaxVersion = tls.VersionTLS12
+				config.CipherSuites = []uint16{tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256}
+			}},
+		},
+		{
+			name: "tls12 without explicit nonce",
 			configureForwardTLS: []func(*tls.Config){func(config *tls.Config) {
 				config.MinVersion = tls.VersionTLS12
 				config.MaxVersion = tls.VersionTLS12
@@ -208,7 +220,8 @@ func TestTLSMirrorFallback(t *testing.T) {
 		forwardClientHello(t, p)
 		forwardServerHello(t, p)
 
-		invalidHeader := []byte{recordTypeApplicationData, 0x03, 0x03, 0x40, 0x01}
+		// A length above maxTLSRecordFragment cannot be a valid TLS record.
+		invalidHeader := []byte{recordTypeApplicationData, 0x03, 0x03, 0x48, 0x01}
 		rawTail := []byte("tail-after-invalid-header")
 		writeAsync(p, p.client, append(invalidHeader, rawTail...))
 		expectRead(t, p.forward, invalidHeader)
@@ -337,6 +350,12 @@ func TestTLSMirrorRoundTripWithEmbeddedTrafficGenerator(t *testing.T) {
 			testTLSMirrorRoundTripWithEmbeddedTrafficGenerator(t, forwardAddr, &requests, tc.alpn, tc.h2DoNotWaitForDownloadFinish)
 		})
 	}
+
+	t.Run("large carrier response", func(t *testing.T) {
+		var requests atomic.Int32
+		forwardAddr := startTestForwardHTTPSWithBody(t, &requests, bytes.Repeat([]byte("x"), 256<<10))
+		testTLSMirrorRoundTripWithEmbeddedTrafficGenerator(t, forwardAddr, &requests, nil, false)
+	})
 }
 
 func TestTLSMirrorTrafficGenerator(t *testing.T) {
@@ -415,6 +434,41 @@ func TestTLSMirrorTrafficGenerator(t *testing.T) {
 		}, 0)
 		require.Error(t, err)
 	})
+
+	t.Run("negative next step weight", func(t *testing.T) {
+		_, _, err := chooseNextTrafficStep(TrafficStep{
+			NextStep: []TrafficTransferCandidate{{Weight: -1, GotoLocation: 0}, {Weight: 1, GotoLocation: 1}},
+		}, 0)
+		require.Error(t, err)
+	})
+
+	t.Run("skips zero weight candidate", func(t *testing.T) {
+		for i := 0; i < 100; i++ {
+			next, ok, err := chooseNextTrafficStep(TrafficStep{
+				NextStep: []TrafficTransferCandidate{{Weight: 0, GotoLocation: 2}, {Weight: 1, GotoLocation: 0}},
+			}, 3)
+			require.NoError(t, err)
+			require.True(t, ok)
+			require.Equal(t, 0, next)
+		}
+	})
+
+	t.Run("next step selection respects cumulative weights", func(t *testing.T) {
+		step := TrafficStep{
+			NextStep: []TrafficTransferCandidate{{Weight: 1, GotoLocation: 2}, {Weight: 3, GotoLocation: 0}},
+		}
+		counts := map[int]int{}
+		for i := 0; i < 400; i++ {
+			next, ok, err := chooseNextTrafficStep(step, 5)
+			require.NoError(t, err)
+			require.True(t, ok)
+			require.Contains(t, []int{0, 2}, next)
+			counts[next]++
+		}
+		require.NotZero(t, counts[0])
+		require.NotZero(t, counts[2])
+		require.Greater(t, counts[0], counts[2])
+	})
 }
 
 func testTLSMirrorRoundTripWithEmbeddedTrafficGenerator(t *testing.T, forwardAddr string, requests *atomic.Int32, alpn []string, h2DoNotWaitForDownloadFinish bool) {
@@ -483,6 +537,8 @@ func testTLSMirrorRoundTripWithEmbeddedTrafficGenerator(t *testing.T, forwardAdd
 		ALPN:           alpn,
 	})
 	require.NoError(t, err)
+	require.NoError(t, client.SetDeadline(time.Now().Add(5*time.Second)))
+	t.Cleanup(func() { _ = client.Close() })
 	require.GreaterOrEqual(t, requests.Load(), int32(1))
 
 	payload := bytes.Repeat([]byte{7}, 1024)
@@ -559,6 +615,8 @@ func testTLSMirrorRoundTrip(t *testing.T, cfg Config, firstWriteDelayAtLeast tim
 		SkipCertVerify: true,
 	})
 	require.NoError(t, err)
+	require.NoError(t, client.SetDeadline(time.Now().Add(5*time.Second)))
+	t.Cleanup(func() { _ = client.Close() })
 	for i := 0; i < 8; i++ {
 		size := 4 + i*8192
 		start := time.Now()
@@ -738,4 +796,158 @@ func startTestForwardTLS(t *testing.T, configure ...func(*tls.Config)) string {
 		}
 	}()
 	return ln.Addr().String()
+}
+
+func startTestForwardHTTPSWithBody(t *testing.T, requests *atomic.Int32, body []byte) string {
+	t.Helper()
+	certPEM, keyPEM, _, err := ca.NewRandomTLSKeyPair(ca.KeyPairTypeP256)
+	require.NoError(t, err)
+	cert, err := tls.X509KeyPair([]byte(certPEM), []byte(keyPEM))
+	require.NoError(t, err)
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		MinVersion:   tls.VersionTLS13,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ln.Close() })
+	header := []byte(fmt.Sprintf("HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: keep-alive\r\n\r\n", len(body)))
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer conn.Close()
+				reader := bufio.NewReader(conn)
+				for {
+					if _, err := reader.ReadString('\n'); err != nil {
+						return
+					}
+					for {
+						line, err := reader.ReadString('\n')
+						if err != nil {
+							return
+						}
+						if line == "\r\n" {
+							break
+						}
+					}
+					requests.Add(1)
+					if _, err := conn.Write(header); err != nil {
+						return
+					}
+					if _, err := conn.Write(body); err != nil {
+						return
+					}
+				}
+			}()
+		}
+	}()
+	return ln.Addr().String()
+}
+
+func TestTLSMirrorRecordSizeLimits(t *testing.T) {
+	for _, size := range []int{maxTLSRecordPayload, 16401, maxTLSRecordFragment} {
+		raw := encodeTestRecord(recordTypeApplicationData, [2]byte{0x03, 0x03}, bytes.Repeat([]byte{0x5a}, size))
+		rec, gotRaw, err := readRecord(bufio.NewReader(bytes.NewReader(raw)))
+		require.NoError(t, err)
+		require.Equal(t, raw, gotRaw)
+		require.Len(t, rec.fragment, size)
+
+		var out bytes.Buffer
+		require.NoError(t, writeRecord(bufio.NewWriter(&out), rec))
+		require.Equal(t, raw, out.Bytes())
+	}
+
+	oversized := encodeTestRecord(recordTypeApplicationData, [2]byte{0x03, 0x03}, make([]byte, maxTLSRecordFragment+1))
+	_, _, err := readRecord(bufio.NewReader(bytes.NewReader(oversized)))
+	require.Error(t, err)
+	err = writeRecord(bufio.NewWriter(io.Discard), &record{
+		recordType: recordTypeApplicationData,
+		fragment:   make([]byte, maxTLSRecordFragment+1),
+	})
+	require.Error(t, err)
+
+	first := encodeTestRecord(recordTypeHandshake, [2]byte{0x03, 0x03}, bytes.Repeat([]byte{0x11}, maxTLSRecordFragment))
+	rec, needMore, processed, err := peekFirstHandshakeRecord(first)
+	require.NoError(t, err)
+	require.Zero(t, needMore)
+	require.Equal(t, len(first), processed)
+	require.Len(t, rec.fragment, maxTLSRecordFragment)
+}
+
+func TestTLSMirrorEnrollmentControlHandler(t *testing.T) {
+	key, err := DecodePrimaryKey(testPrimaryKey)
+	require.NoError(t, err)
+	handler := enrollmentControlHandler(enrollmentProcessorFor(key))
+
+	t.Run("rejects oversized body", func(t *testing.T) {
+		recorder := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "http://control/", bytes.NewReader(make([]byte, maxEnrollmentRequestBodySize+1)))
+		handler.ServeHTTP(recorder, req)
+		require.Equal(t, http.StatusRequestEntityTooLarge, recorder.Code)
+	})
+
+	t.Run("rejects deeply nested protobuf groups", func(t *testing.T) {
+		body := nestedProtoGroupBody(maxEnrollmentProtoGroupDepth + 1)
+		_, err := unmarshalEnrollmentConfirmationReq(body)
+		require.Error(t, err)
+
+		recorder := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "http://control/", bytes.NewReader(body))
+		handler.ServeHTTP(recorder, req)
+		require.Equal(t, http.StatusBadRequest, recorder.Code)
+	})
+
+	t.Run("accepts nesting within the limit", func(t *testing.T) {
+		_, err := unmarshalEnrollmentConfirmationReq(nestedProtoGroupBody(maxEnrollmentProtoGroupDepth))
+		require.NoError(t, err)
+	})
+}
+
+func nestedProtoGroupBody(depth int) []byte {
+	body := make([]byte, 0, depth*2)
+	for i := 0; i < depth; i++ {
+		body = append(body, 1<<3|3)
+	}
+	for i := 0; i < depth; i++ {
+		body = append(body, 1<<3|4)
+	}
+	return body
+}
+
+func TestServeEnrollmentControlConnectionReleasesWatcher(t *testing.T) {
+	client, server := net.Pipe()
+	done := make(chan error, 1)
+	go func() {
+		done <- ServeEnrollmentControlConnection(context.Background(), server, testPrimaryKey)
+	}()
+	_ = client.Close()
+
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(time.Second):
+		t.Fatal("ServeEnrollmentControlConnection did not return after connection close")
+	}
+
+	deadline := time.Now().Add(time.Second)
+	for goroutineStackContains("tlsmirror.ServeEnrollmentControlConnection.func1") {
+		if time.Now().After(deadline) {
+			t.Fatal("ServeEnrollmentControlConnection watcher goroutine leaked")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func goroutineStackContains(marker string) bool {
+	buffer := make([]byte, 1<<20)
+	for {
+		n := runtime.Stack(buffer, true)
+		if n < len(buffer) {
+			return strings.Contains(string(buffer[:n]), marker)
+		}
+		buffer = make([]byte, len(buffer)*2)
+	}
 }

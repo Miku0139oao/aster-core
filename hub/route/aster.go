@@ -405,6 +405,10 @@ func asterUserConnections(user asterManager.User) int {
 func decodeAsterUserInput(writer http.ResponseWriter, request *http.Request) (asterUserInput, bool) {
 	var input asterUserInput
 	if err := decodeRequestJSON(writer, request, &input); err != nil {
+		if isRequestBodyTooLarge(err) {
+			writeAsterError(writer, request, http.StatusRequestEntityTooLarge, err.Error())
+			return asterUserInput{}, false
+		}
 		writeAsterError(writer, request, http.StatusBadRequest, err.Error())
 		return asterUserInput{}, false
 	}

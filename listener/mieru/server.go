@@ -1,8 +1,6 @@
 package mieru
 
 import (
-	"errors"
-	"io"
 	"net"
 	"net/netip"
 
@@ -17,9 +15,15 @@ import (
 )
 
 func Handle(conn net.Conn, tunnel C.Tunnel, request *mierumodel.Request, additions ...inbound.Addition) {
+	reply := mieruconstant.Socks5ReplySuccess
+	switch request.Command {
+	case mieruconstant.Socks5ConnectCmd, mieruconstant.Socks5UDPAssociateCmd:
+	default:
+		reply = mieruconstant.Socks5ReplyCommandNotSupported
+	}
 	// Return a fake response to the client.
 	resp := &mierumodel.Response{
-		Reply: mieruconstant.Socks5ReplySuccess,
+		Reply: reply,
 		BindAddr: mierumodel.AddrSpec{
 			IP:   net.IPv4zero,
 			Port: 0,
@@ -58,6 +62,9 @@ func Handle(conn net.Conn, tunnel C.Tunnel, request *mierumodel.Request, additio
 		additions = append(additions, inbound.WithInUser(user))
 		pc := mierucommon.NewPacketOverStreamTunnel(conn)
 		handleUDPAssociate(N.NewEnhancePacketConn(pc), tunnel, additions...)
+	default:
+		// Unsupported SOCKS5 command: release the accepted stream.
+		_ = conn.Close()
 	}
 }
 
@@ -70,11 +77,12 @@ func handleUDPAssociate(ep N.EnhancePacketConn, tunnel C.Tunnel, additions ...in
 				// Unresolved UDP packet, return buffer to the pool.
 				put()
 			}
-			// mieru returns EOF or ErrUnexpectedEOF when a session is closed.
-			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.ErrClosedPipe) {
-				return
-			}
-			continue
+			// A closed session yields EOF/ErrUnexpectedEOF/ErrClosedPipe. Any
+			// other error (e.g. io.ErrShortBuffer or a framing error from
+			// PacketOverStreamTunnel) leaves the stream desynchronized mid-frame,
+			// so re-reading would only produce garbage frames: terminate the
+			// association and let the deferred Close release the stream.
+			return
 		}
 		target, payload, err := socks5.DecodeUDPPacket(data)
 		if err != nil {

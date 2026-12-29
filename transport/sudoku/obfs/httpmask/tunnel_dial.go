@@ -134,13 +134,28 @@ func parseEarlyDataQuery(query url.Values) ([]byte, error) {
 }
 
 type sessionDialInfo struct {
-	client     *http.Client
-	owner      *tunnelHTTPTransport
-	pushURL    string
-	pullURL    string
-	finURL     string
-	closeURL   string
-	headerHost string
+	client         *http.Client
+	owner          *tunnelHTTPTransport
+	earlyHandshake *ClientEarlyHandshake
+	pushURL        string
+	pullURL        string
+	finURL         string
+	closeURL       string
+	headerHost     string
+}
+
+// nextEarlyHandshake returns the early handshake for one authorization attempt.
+// A factory yields fresh single-use state for every attempt; a directly supplied
+// EarlyHandshake is only safe on the first attempt because the server consumes
+// its nonce the first time the hello is accepted.
+func nextEarlyHandshake(opts TunnelDialOptions, attempt int) (*ClientEarlyHandshake, error) {
+	if opts.EarlyHandshakeFactory != nil {
+		return opts.EarlyHandshakeFactory()
+	}
+	if attempt == 0 {
+		return opts.EarlyHandshake, nil
+	}
+	return nil, nil
 }
 
 // uploadURL puts the sequence ahead of pushURL's query, where encoding the sorted keys has always placed it.
@@ -274,19 +289,7 @@ func dialSessionWithClient(ctx context.Context, client *http.Client, dialer *pre
 	scheme, urlHost := target.scheme, target.urlHost
 	var err error
 
-	authorizeURL := (&url.URL{Scheme: scheme, Host: urlHost, Path: joinPathRoot(opts.PathRoot, "/session")}).String()
-	if opts.EarlyHandshake != nil && len(opts.EarlyHandshake.RequestPayload) > 0 {
-		authorizeURL, err = setEarlyDataQuery(authorizeURL, opts.EarlyHandshake.RequestPayload)
-		if err != nil {
-			return nil, err
-		}
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, authorizeURL, nil)
-	if err != nil {
-		return nil, err
-	}
-	req.Host = headerHost
-	applyTunnelHeaders(req.Header, headerHost, mode)
+	baseAuthorizeURL := (&url.URL{Scheme: scheme, Host: urlHost, Path: joinPathRoot(opts.PathRoot, "/session")}).String()
 
 	// Overlap authorization, initial pull, and initial push connection handshakes.
 	// Keeping this to three avoids adding an extra WAN RTT before mux can open
@@ -296,14 +299,37 @@ func dialSessionWithClient(ctx context.Context, client *http.Client, dialer *pre
 		defer cancelPreconnect()
 	}
 
-	var resp *http.Response
+	var (
+		resp  *http.Response
+		early *ClientEarlyHandshake
+	)
 	backoff := 50 * time.Millisecond
 	for attempt := 0; attempt < 3; attempt++ {
+		// Every authorize request consumes the early handshake nonce on the server,
+		// so each retry must carry fresh single-use state instead of the previous payload.
+		early, err = nextEarlyHandshake(opts, attempt)
+		if err != nil {
+			return nil, err
+		}
+		authorizeURL := baseAuthorizeURL
+		if early != nil && len(early.RequestPayload) > 0 {
+			authorizeURL, err = setEarlyDataQuery(authorizeURL, early.RequestPayload)
+			if err != nil {
+				return nil, err
+			}
+		}
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, authorizeURL, nil)
+		if reqErr != nil {
+			return nil, reqErr
+		}
+		req.Host = headerHost
+		applyTunnelHeaders(req.Header, headerHost, mode)
+
 		resp, err = client.Do(req)
 		if err == nil {
 			break
 		}
-		if attempt == 2 || !isRetryableHTTPTransportError(err) {
+		if attempt == 2 || !isRetryableHTTPTransportError(ctx, err) {
 			return nil, err
 		}
 		closeIdleConnections(client)
@@ -311,14 +337,6 @@ func dialSessionWithClient(ctx context.Context, client *http.Client, dialer *pre
 			return nil, retryErr
 		}
 		backoff = nextBackoff(backoff, 50*time.Millisecond, 500*time.Millisecond)
-		// A request with a consumed transport connection must be rebuilt before
-		// retrying; GET authorization is idempotent.
-		req, err = http.NewRequestWithContext(ctx, http.MethodGet, authorizeURL, nil)
-		if err != nil {
-			return nil, err
-		}
-		req.Host = headerHost
-		applyTunnelHeaders(req.Header, headerHost, mode)
 	}
 	if resp == nil {
 		return nil, errors.New("httpmask: authorization returned no response")
@@ -340,8 +358,8 @@ func dialSessionWithClient(ctx context.Context, client *http.Client, dialer *pre
 	if token == "" {
 		return nil, fmt.Errorf("%s authorize empty token", mode)
 	}
-	if opts.EarlyHandshake != nil && len(authResp.earlyPayload) > 0 && opts.EarlyHandshake.HandleResponse != nil {
-		if err := opts.EarlyHandshake.HandleResponse(authResp.earlyPayload); err != nil {
+	if early != nil && len(authResp.earlyPayload) > 0 && early.HandleResponse != nil {
+		if err := early.HandleResponse(authResp.earlyPayload); err != nil {
 			return nil, err
 		}
 	}
@@ -351,12 +369,13 @@ func dialSessionWithClient(ctx context.Context, client *http.Client, dialer *pre
 	finURL := (&url.URL{Scheme: scheme, Host: urlHost, Path: joinPathRoot(opts.PathRoot, "/api/v1/upload"), RawQuery: "token=" + url.QueryEscape(token) + "&fin=1"}).String()
 	closeURL := (&url.URL{Scheme: scheme, Host: urlHost, Path: joinPathRoot(opts.PathRoot, "/api/v1/upload"), RawQuery: "token=" + url.QueryEscape(token) + "&close=1"}).String()
 	return &sessionDialInfo{
-		client:     client,
-		pushURL:    pushURL,
-		pullURL:    pullURL,
-		finURL:     finURL,
-		closeURL:   closeURL,
-		headerHost: headerHost,
+		client:         client,
+		earlyHandshake: early,
+		pushURL:        pushURL,
+		pullURL:        pullURL,
+		finURL:         finURL,
+		closeURL:       closeURL,
+		headerHost:     headerHost,
 	}, nil
 }
 
@@ -388,7 +407,7 @@ func sendSessionControl(client *http.Client, controlURL, headerHost string, mode
 		resp, err := client.Do(req)
 		if err != nil {
 			lastErr = err
-			if closeCtx.Err() == nil && (isDialError(err) || isRetryableHTTPTransportError(err) || errors.Is(err, context.DeadlineExceeded)) && attempt+1 < maxAttempts {
+			if closeCtx.Err() == nil && (isDialError(err) || isRetryableHTTPTransportError(closeCtx, err)) && attempt+1 < maxAttempts {
 				if err := waitRetry(closeCtx.Done(), nil, backoff); err != nil {
 					return err
 				}

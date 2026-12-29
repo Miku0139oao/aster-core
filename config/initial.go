@@ -24,8 +24,15 @@ func Init(dir string) error {
 		if err != nil {
 			return fmt.Errorf("can't create file %s: %s", C.Path.Config(), err.Error())
 		}
-		f.Write([]byte(`mixed-port: 7890`))
-		f.Close()
+		if _, err := f.Write([]byte(`mixed-port: 7890`)); err != nil {
+			_ = f.Close()
+			_ = os.Remove(C.Path.Config())
+			return fmt.Errorf("can't write file %s: %s", C.Path.Config(), err.Error())
+		}
+		if err := f.Close(); err != nil {
+			_ = os.Remove(C.Path.Config())
+			return fmt.Errorf("can't close file %s: %s", C.Path.Config(), err.Error())
+		}
 	}
 
 	return nil

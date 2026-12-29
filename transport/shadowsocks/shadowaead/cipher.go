@@ -235,5 +235,5 @@ func XChacha8Poly1305(psk []byte) (Cipher, error) {
 	if len(psk) != chacha.KeySize {
 		return nil, KeySizeError(chacha.KeySize)
 	}
-	return &metaCipher{psk: psk, makeAEAD: chacha.NewXChaCha20IETFPoly1305}, nil
+	return &metaCipher{psk: psk, makeAEAD: chacha.NewXChaCha8IETFPoly1305}, nil
 }

@@ -1,6 +1,7 @@
 package trafficcontrol
 
 import (
+	"bufio"
 	"errors"
 	"fmt"
 	"io"
@@ -10,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -1019,4 +1021,322 @@ func TestSessionCountsConnectionsWhenReportsEnabledAfterOpen(t *testing.T) {
 	buckets, err := manager.Reports("global:global", "hour", hourStart, hourStart.Add(time.Hour))
 	require.NoError(t, err)
 	require.Equal(t, []UsageBucket{{Start: hourStart.Unix(), Counters: Counters{UploadBytes: 1, Connections: 1}}}, buckets)
+}
+
+func TestPortalRejectsRequestBodyAndShutdownCompletes(t *testing.T) {
+	config := testManagerConfig(filepath.Join(t.TempDir(), "traffic.db"))
+	config.Portal.Listen = "127.0.0.1:0"
+	manager := NewManager()
+	require.NoError(t, manager.Configure(config))
+	t.Cleanup(func() { _ = manager.Close() })
+	service := manager.portal.Load()
+	require.NotNil(t, service)
+
+	conn, err := net.DialTimeout("tcp", service.listen.Addr().String(), 2*time.Second)
+	require.NoError(t, err)
+	defer conn.Close()
+	_, err = io.WriteString(conn, "GET / HTTP/1.1\r\nHost: x\r\nContent-Length: 100000\r\n\r\n")
+	require.NoError(t, err)
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(2*time.Second)))
+	statusLine, err := bufio.NewReader(conn).ReadString('\n')
+	require.NoError(t, err)
+	require.Contains(t, statusLine, "400")
+
+	// The stalled body connections must not make Close skip the final
+	// checkpoint: the portal force-closes them and Close still succeeds.
+	start := time.Now()
+	require.NoError(t, manager.Close())
+	require.Less(t, time.Since(start), 5*time.Second)
+}
+
+func TestManagerCloseDisablesManagerWhenCheckpointFails(t *testing.T) {
+	manager := NewManager()
+	require.NoError(t, manager.Configure(testManagerConfig(filepath.Join(t.TempDir(), "traffic.db"))))
+	require.NoError(t, manager.stopFlusher())
+
+	store := manager.store
+	store.mu.Lock()
+	db := store.db
+	store.db = nil
+	store.mu.Unlock()
+	require.NoError(t, db.Close())
+
+	err := manager.Close()
+	require.ErrorIs(t, err, ErrStoreClosed)
+	require.False(t, manager.Enabled())
+	require.Nil(t, manager.store)
+	require.Empty(t, manager.Status().Policies)
+}
+
+func TestQuotaReloadTransitionFromRefreshIsCountedOnce(t *testing.T) {
+	setup := func(t *testing.T) (*Manager, time.Time, *Config, *Session) {
+		t.Helper()
+		manager := NewManager()
+		now := time.Date(2026, time.August, 6, 12, 0, 0, 0, time.UTC)
+		manager.now = func() time.Time { return now }
+		config := testManagerConfig(filepath.Join(t.TempDir(), "traffic.db"))
+		config.Policies[0].Quota.TotalBytes = 100
+		config.Policies[0].Quota.Window = time.Hour
+		require.NoError(t, manager.Configure(config))
+		require.NoError(t, manager.stopFlusher())
+		t.Cleanup(func() { _ = manager.Close() })
+		session := manager.Open(Flow{})
+		require.NotNil(t, session)
+		session.Record(Upload, 50)
+		require.Zero(t, manager.Status().Policies[0].Counters.ExceededEvents)
+		return manager, now, config, session
+	}
+
+	t.Run("status", func(t *testing.T) {
+		manager, now, config, session := setup(t)
+		defer session.Close()
+		lowered := config.Clone()
+		lowered.Policies[0].Quota.TotalBytes = 40
+		require.NoError(t, manager.Configure(lowered))
+
+		status := manager.Status()
+		require.True(t, status.Policies[0].OverQuota)
+		require.Equal(t, int64(1), status.Policies[0].Counters.ExceededEvents)
+
+		session.Record(Upload, 1)
+		require.Equal(t, int64(1), manager.Status().Policies[0].Counters.ExceededEvents)
+
+		hourStart := now.Truncate(time.Hour)
+		buckets, err := manager.Reports("global:global", "hour", hourStart, hourStart.Add(time.Hour))
+		require.NoError(t, err)
+		require.Len(t, buckets, 1)
+		require.Equal(t, int64(1), buckets[0].Counters.ExceededEvents)
+	})
+
+	t.Run("bind", func(t *testing.T) {
+		manager, now, config, session := setup(t)
+		defer session.Close()
+		lowered := config.Clone()
+		lowered.Policies[0].Quota.TotalBytes = 40
+		require.NoError(t, manager.Configure(lowered))
+
+		// Binding a new session to the lowered policy is the first refresh
+		// after the reload and must count the transition and record it on the
+		// session's report series.
+		second := manager.Open(Flow{})
+		require.NotNil(t, second)
+		defer second.Close()
+		state := manager.runtime.Load().policies[0].state
+		require.Equal(t, int64(1), state.Counters.ExceededEvents)
+
+		hourStart := now.Truncate(time.Hour)
+		buckets, err := manager.Reports("global:global", "hour", hourStart, hourStart.Add(time.Hour))
+		require.NoError(t, err)
+		require.Len(t, buckets, 1)
+		require.Equal(t, int64(1), buckets[0].Counters.ExceededEvents)
+	})
+}
+
+func TestStoreLimitCompactsWhenNoReportSeriesCanBeDropped(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "traffic.db")
+	manager := NewManager()
+	config := testManagerConfig(path)
+	config.Reports.Enabled = false
+	config.MaxStoreSize = 0
+	require.NoError(t, manager.Configure(config))
+	require.NoError(t, manager.stopFlusher())
+	defer manager.Close()
+
+	// Grow the bbolt file with a large incompressible policy state, then clear
+	// it. Deleting the data leaves free pages behind: the live blobs fit while
+	// the file stays above the limit applied below.
+	state := manager.states["global"]
+	require.NotNil(t, state)
+	state.mu.Lock()
+	state.cachedBucketValid = false
+	x := uint64(1)
+	next := func() int64 {
+		x = x*6364136223846793005 + 1442695040888963407
+		return int64(x >> 2)
+	}
+	for i := 0; i < 2000; i++ {
+		state.Buckets[next()] = Counters{UploadBytes: next(), DownloadBytes: next()}
+	}
+	state.dirtySeq++
+	state.mu.Unlock()
+	require.NoError(t, manager.Flush())
+
+	state.mu.Lock()
+	state.Buckets = make(map[int64]Counters)
+	state.Counters = Counters{}
+	state.rolling = Counters{}
+	state.nextCutoff = 0
+	state.dirtySeq++
+	state.mu.Unlock()
+	require.NoError(t, manager.Flush())
+
+	grown := manager.store.Size()
+	require.Greater(t, grown, int64(0))
+
+	limit := grown - 1
+	manager.mu.Lock()
+	manager.store.maxSize = limit
+	manager.mu.Unlock()
+	manager.runtime.Load().config.MaxStoreSize = limit
+
+	session := manager.Open(Flow{})
+	require.NotNil(t, session)
+	session.Record(Upload, 1)
+	session.Close()
+
+	require.NoError(t, manager.Flush(), "compaction must bring the fragmented store under the limit")
+	require.LessOrEqual(t, manager.store.Size(), limit)
+	require.Less(t, manager.store.Size(), grown)
+
+	// If the compacted file still exceeds the limit and no report series can
+	// be dropped, the limit error must surface instead of looping forever.
+	manager.mu.Lock()
+	manager.store.maxSize = 1024
+	manager.mu.Unlock()
+	manager.runtime.Load().config.MaxStoreSize = 1024
+	session = manager.Open(Flow{})
+	require.NotNil(t, session)
+	session.Record(Upload, 1)
+	session.Close()
+	require.ErrorIs(t, manager.Flush(), ErrStoreLimit)
+}
+
+func TestOpenStoreRecoversMissingPrimaryFromNewestSideCopy(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "traffic.db")
+	writeStore := func(target string, upload int64) {
+		t.Helper()
+		store, err := OpenStore(target, DefaultStoreLimit)
+		require.NoError(t, err)
+		state := &policyState{ID: "global", Identity: "x", Generation: 1, Counters: Counters{UploadBytes: upload}, Buckets: map[int64]Counters{}, dirtySeq: 1}
+		require.NoError(t, store.Save(map[string]*policyState{"global": state}, map[string]*reportSeries{}, upload))
+		require.NoError(t, store.Close())
+	}
+	writeStore(path, 7)
+
+	// A crash between Compact's two renames leaves the primary missing with
+	// .precompact and .compact present; the newest valid copy must win.
+	require.NoError(t, os.Rename(path, path+".precompact"))
+	other := filepath.Join(dir, "other.db")
+	writeStore(other, 9)
+	require.NoError(t, copyStoreFile(other, path+".compact"))
+	oldTime := time.Now().Add(-time.Hour)
+	newTime := time.Now()
+	require.NoError(t, os.Chtimes(path+".precompact", oldTime, oldTime))
+	require.NoError(t, os.Chtimes(path+".compact", newTime, newTime))
+
+	store, err := OpenStore(path, DefaultStoreLimit)
+	require.NoError(t, err)
+	states, _, _, err := store.Load()
+	require.NoError(t, err)
+	require.Equal(t, int64(9), states["global"].Counters.UploadBytes)
+	require.NoError(t, store.Close())
+
+	// Only the previous primary survives: restore it as well.
+	require.NoError(t, os.Remove(path))
+	require.NoError(t, os.Remove(path+".compact"))
+	store, err = OpenStore(path, DefaultStoreLimit)
+	require.NoError(t, err)
+	states, _, _, err = store.Load()
+	require.NoError(t, err)
+	require.Equal(t, int64(7), states["global"].Counters.UploadBytes)
+	require.NoError(t, store.Close())
+
+	// A missing primary with only invalid side copies must fail closed instead
+	// of silently opening a brand-new empty database.
+	require.NoError(t, os.Remove(path))
+	for _, suffix := range []string{".precompact", ".compact", ".bak", ".bak.old"} {
+		require.NoError(t, os.RemoveAll(path+suffix))
+	}
+	require.NoError(t, os.WriteFile(path+".precompact", []byte("not a database"), 0o600))
+	_, err = OpenStore(path, DefaultStoreLimit)
+	require.Error(t, err)
+	_, statErr := os.Lstat(path)
+	require.ErrorIs(t, statErr, os.ErrNotExist)
+}
+
+func TestStoreCompactAndClosedStoreGuards(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "traffic.db")
+	store, err := OpenStore(path, DefaultStoreLimit)
+	require.NoError(t, err)
+	state := &policyState{ID: "global", Identity: "x", Generation: 1, Buckets: map[int64]Counters{}, dirtySeq: 1}
+	require.NoError(t, store.Save(map[string]*policyState{"global": state}, map[string]*reportSeries{}, 5))
+	require.NoError(t, store.Compact())
+	loaded, _, checkpoint, err := store.Load()
+	require.NoError(t, err)
+	require.Equal(t, int64(5), checkpoint)
+	require.Equal(t, "global", loaded["global"].ID)
+
+	store.backupWG.Wait()
+	store.mu.Lock()
+	db := store.db
+	store.db = nil
+	store.mu.Unlock()
+	require.NoError(t, db.Close())
+
+	require.ErrorIs(t, store.Save(map[string]*policyState{}, map[string]*reportSeries{}, 6), ErrStoreClosed)
+	_, _, _, err = store.Load()
+	require.ErrorIs(t, err, ErrStoreClosed)
+	require.ErrorIs(t, store.Backup(path+".explicit"), ErrStoreClosed)
+	require.ErrorIs(t, store.Compact(), ErrStoreClosed)
+	require.NoError(t, store.Close())
+}
+
+func TestConcurrentOpenDuringConfigureCountsConnectionsOnce(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "traffic.db")
+	manager := NewManager()
+	now := time.Date(2026, time.August, 6, 12, 0, 0, 0, time.UTC)
+	manager.now = func() time.Time { return now }
+	config := testManagerConfig(path)
+	config.Policies = []Policy{{ID: "global", Kind: PolicyGlobal, Enabled: true}}
+	require.NoError(t, manager.Configure(config))
+	defer manager.Close()
+
+	const openings = 200
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < openings; i++ {
+			session := manager.Open(Flow{})
+			if session == nil {
+				t.Errorf("open %d returned nil session", i)
+				return
+			}
+			session.Record(Upload, 1)
+			session.Close()
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 60; i++ {
+			updated := config.Clone()
+			updated.Policies[0].UploadBPS = int64(8_000 + i)
+			if err := manager.Configure(updated); err != nil {
+				t.Errorf("configure %d: %v", i, err)
+				return
+			}
+		}
+	}()
+	wg.Wait()
+
+	hourStart := now.Truncate(time.Hour)
+	buckets, err := manager.Reports("global:global", "hour", hourStart, hourStart.Add(time.Hour))
+	require.NoError(t, err)
+	var connections int64
+	for _, bucket := range buckets {
+		connections += bucket.Counters.Connections
+	}
+	require.Equal(t, int64(openings), connections)
+
+	// A stale runtime must not write connection counts into the new map.
+	stale := manager.runtime.Load()
+	updated := config.Clone()
+	updated.Policies[0].UploadBPS = 1_000_000
+	require.NoError(t, manager.Configure(updated))
+	require.False(t, manager.recordReportConnections(stale, []string{"stale:orphan"}, 1))
+	manager.reportsMu.RLock()
+	_, orphaned := manager.reports["stale:orphan"]
+	manager.reportsMu.RUnlock()
+	require.False(t, orphaned)
 }

@@ -2,6 +2,7 @@ package multiplex
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -171,10 +172,17 @@ func (s *Session) Close() error {
 	return nil
 }
 
-func (s *Session) registerStream(st *stream) {
+// registerStream adds st unless the session is closing (or already closed). A
+// stream registered after closeWithError's snapshot would never be closed, so it
+// is refused instead.
+func (s *Session) registerStream(st *stream) bool {
 	s.streamsMu.Lock()
+	defer s.streamsMu.Unlock()
+	if s.closeErr != nil || s.IsClosed() {
+		return false
+	}
 	s.streams[st.id] = st
-	s.streamsMu.Unlock()
+	return true
 }
 
 func (s *Session) getStream(id uint32) *stream {
@@ -331,7 +339,10 @@ func (s *Session) requestPong() {
 		return
 	}
 	go func() {
-		s.pongPending.Store(false)
+		// Clear the flag only once the pong is handed to the writer, so pings that
+		// arrive while the write side is congested are coalesced instead of spawning
+		// one goroutine each.
+		defer s.pongPending.Store(false)
 		_ = s.sendFrame(framePong, 0, nil)
 	}()
 }
@@ -374,8 +385,22 @@ func (s *Session) sendReset(streamID uint32, msg string) {
 }
 
 func (s *Session) OpenStream(openPayload []byte) (net.Conn, error) {
+	return s.OpenStreamContext(context.Background(), openPayload)
+}
+
+// OpenStreamContext opens a logical stream and sends the OPEN frame. If ctx is
+// canceled while the OPEN frame is still blocked on the shared session conn, the
+// session is closed so the blocked write can return; session owners that manage
+// reconnection (MultiplexDialer) then establish a fresh session.
+func (s *Session) OpenStreamContext(ctx context.Context, openPayload []byte) (net.Conn, error) {
 	if s == nil {
 		return nil, fmt.Errorf("nil session")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	if s.IsClosed() {
 		return nil, s.closedErr()
@@ -383,14 +408,57 @@ func (s *Session) OpenStream(openPayload []byte) (net.Conn, error) {
 
 	streamID := s.nextStreamID()
 	st := newStream(s, streamID)
-	s.registerStream(st)
-
-	if err := s.sendFrame(frameOpen, streamID, openPayload); err != nil {
+	if !s.registerStream(st) {
+		return nil, s.closedErr()
+	}
+	fail := func(err error) (net.Conn, error) {
 		st.closeNoSend(err)
 		s.removeStream(streamID)
 		return nil, fmt.Errorf("mux open failed: %w", err)
 	}
-	return st, nil
+	abortCanceled := func(ctxErr error) (net.Conn, error) {
+		st.closeNoSend(ctxErr)
+		s.removeStream(streamID)
+		go s.sendReset(streamID, "open canceled")
+		return nil, fmt.Errorf("mux open failed: %w", ctxErr)
+	}
+
+	if ctx.Done() == nil {
+		if err := s.sendFrame(frameOpen, streamID, openPayload); err != nil {
+			return fail(err)
+		}
+		return st, nil
+	}
+
+	sendDone := make(chan error, 1)
+	go func() {
+		sendDone <- s.sendFrame(frameOpen, streamID, openPayload)
+	}()
+	select {
+	case err := <-sendDone:
+		if err != nil {
+			return fail(err)
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return abortCanceled(ctxErr)
+		}
+		return st, nil
+	case <-ctx.Done():
+		select {
+		case err := <-sendDone:
+			if err != nil {
+				return fail(err)
+			}
+			// OPEN reached the peer before the cancellation was observed; abort the stream.
+			return abortCanceled(ctx.Err())
+		default:
+		}
+		// The OPEN write is still blocked inside the shared session conn and no
+		// per-write deadline is available on every transport, so close the session
+		// to unblock the writer and fail the dial.
+		s.closeWithError(ctx.Err())
+		return fail(ctx.Err())
+	}
 }
 
 func (s *Session) AcceptStream() (net.Conn, []byte, error) {
@@ -402,6 +470,11 @@ func (s *Session) AcceptStream() (net.Conn, []byte, error) {
 	}
 	select {
 	case ev := <-s.acceptCh:
+		if s.IsClosed() {
+			err := s.closedErr()
+			ev.stream.closeNoSend(err)
+			return nil, nil, err
+		}
 		return ev.stream, ev.payload, nil
 	case <-s.closed:
 		return nil, nil, s.closedErr()
@@ -459,7 +532,10 @@ func (s *Session) readLoop() {
 				continue
 			}
 			st := newStream(s, streamID)
-			s.registerStream(st)
+			if !s.registerStream(st) {
+				st.closeNoSend(s.closedErr())
+				continue
+			}
 			go func() {
 				select {
 				case s.acceptCh <- acceptEvent{stream: st, payload: payload}:
@@ -472,6 +548,14 @@ func (s *Session) readLoop() {
 		case frameData:
 			st := s.getStream(streamID)
 			if st == nil {
+				// The sender may still be writing to a stream that was closed or reset
+				// locally. Reset non-zero streams so it learns the stream is gone;
+				// stream 0 is the v0.4.7 keepalive probe and stays ignored. Send the
+				// reset asynchronously so a saturated conn cannot block the demux loop
+				// and stall every other stream.
+				if streamID != 0 {
+					go s.sendReset(streamID, "unknown stream")
+				}
 				continue
 			}
 			if len(payload) == 0 {
@@ -701,6 +785,7 @@ func (c *stream) Close() error {
 		return nil
 	}
 	sendClose := !c.localWriteClosed
+	peerMayWrite := !c.remoteWriteClosed
 	c.closed = true
 	c.localReadClosed = true
 	c.localWriteClosed = true
@@ -714,7 +799,12 @@ func (c *stream) Close() error {
 	c.mu.Unlock()
 
 	if c.session != nil {
-		if sendClose {
+		switch {
+		case peerMayWrite:
+			// The peer can still write: a CLOSE would only end its reads, so its
+			// writes would land on the removed stream and be discarded. Reset it.
+			c.session.sendReset(c.id, "stream closed")
+		case sendClose:
 			_ = c.session.sendFrame(frameClose, c.id, nil)
 		}
 		c.session.removeStream(c.id)

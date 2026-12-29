@@ -107,10 +107,27 @@ func (c Cors) Apply(r chi.Router) {
 	}).Handler)
 }
 
-func trackHijackedConn(conn net.Conn) func() {
+// trackHijackedConn registers conn so a later ReCreateServer closes it.
+// generation identifies the server generation that accepted the request; if a
+// reload already retired that generation, conn is closed immediately instead
+// of being stored. The old http.Server is still accepting requests between
+// ReCreateServer's snapshot and its Close, and Server.Close does not close
+// hijacked connections, so storing such a conn would leak its handler until
+// the next reload.
+func trackHijackedConn(conn net.Conn, generation uint64) func() {
+	// Lock order: serverMu before hijackedMu. ReCreateServer bumps serverGen
+	// and drains hijackedConnections under the same locks, so the generation
+	// check and the insertion are atomic with respect to a reload.
+	serverMu.Lock()
+	if generation != serverGen {
+		serverMu.Unlock()
+		_ = conn.Close()
+		return func() {}
+	}
 	hijackedMu.Lock()
 	hijackedConnections[conn] = struct{}{}
 	hijackedMu.Unlock()
+	serverMu.Unlock()
 	return func() {
 		hijackedMu.Lock()
 		delete(hijackedConnections, conn)
@@ -118,17 +135,28 @@ func trackHijackedConn(conn net.Conn) func() {
 	}
 }
 
-func closeHijackedConnections() {
+// hijackedGeneration returns the server generation that accepted r. Handlers
+// invoked outside a router (tests) fall back to the current generation.
+func hijackedGeneration(r *http.Request) uint64 {
+	if generation, ok := r.Context().Value(CtxKeyServerGeneration).(uint64); ok {
+		return generation
+	}
+	serverMu.Lock()
+	defer serverMu.Unlock()
+	return serverGen
+}
+
+// detachHijackedConnections removes every tracked hijacked connection from the
+// registry and returns it so the caller can close it outside hijackedMu.
+func detachHijackedConnections() []net.Conn {
 	hijackedMu.Lock()
+	defer hijackedMu.Unlock()
 	conns := make([]net.Conn, 0, len(hijackedConnections))
 	for conn := range hijackedConnections {
 		conns = append(conns, conn)
 		delete(hijackedConnections, conn)
 	}
-	hijackedMu.Unlock()
-	for _, conn := range conns {
-		_ = conn.Close()
-	}
+	return conns
 }
 
 func ReCreateServer(cfg *Config) {
@@ -137,8 +165,11 @@ func ReCreateServer(cfg *Config) {
 	serverMu.Lock()
 	serverGen++
 	generation := serverGen
+	conns := detachHijackedConnections()
 	serverMu.Unlock()
-	closeHijackedConnections()
+	for _, conn := range conns {
+		_ = conn.Close()
+	}
 	go start(&cloned, generation)
 	go startTLS(&cloned, generation)
 	go startUnix(&cloned, generation)
@@ -163,7 +194,24 @@ type asterRoutePolicy struct {
 }
 
 func router(isDebug bool, secret string, dohServer string, cors Cors, asterPolicy asterRoutePolicy) *chi.Mux {
+	serverMu.Lock()
+	generation := serverGen
+	serverMu.Unlock()
+	return routerForGeneration(isDebug, secret, dohServer, cors, asterPolicy, generation)
+}
+
+// routerForGeneration builds the controller router for the http.Server of the
+// given generation. The generation is carried in each request context so
+// websocket handlers can register their hijacked connections against the
+// server that accepted them.
+func routerForGeneration(isDebug bool, secret string, dohServer string, cors Cors, asterPolicy asterRoutePolicy, generation uint64) *chi.Mux {
 	r := chi.NewRouter()
+	r.Use(func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			ctx := context.WithValue(r.Context(), CtxKeyServerGeneration, generation)
+			next.ServeHTTP(w, r.WithContext(ctx))
+		})
+	})
 	cors.Apply(r)
 	addAsterRoutes(r, asterPolicy)
 	r.Group(func(r chi.Router) {
@@ -250,7 +298,7 @@ func start(cfg *Config, generation uint64) {
 		return
 	}
 	server := &http.Server{
-		Handler: router(cfg.IsDebug, cfg.Secret, cfg.DohServer, cfg.Cors, asterRoutePolicy{adminAllowed: isLoopbackAddress(l.Addr())}),
+		Handler: routerForGeneration(cfg.IsDebug, cfg.Secret, cfg.DohServer, cfg.Cors, asterRoutePolicy{adminAllowed: isLoopbackAddress(l.Addr())}, generation),
 	}
 	httpServer = server
 	httpListen = l
@@ -327,7 +375,7 @@ func startTLS(cfg *Config, generation uint64) {
 	}
 	secureListener := tls.NewListener(l, tlsConfig)
 	server := &http.Server{
-		Handler: router(cfg.IsDebug, cfg.Secret, cfg.DohServer, cfg.Cors, asterRoutePolicy{adminAllowed: true, secure: true}),
+		Handler: routerForGeneration(cfg.IsDebug, cfg.Secret, cfg.DohServer, cfg.Cors, asterRoutePolicy{adminAllowed: true, secure: true}, generation),
 	}
 	tlsServer = server
 	tlsListen = secureListener
@@ -391,7 +439,7 @@ func startUnix(cfg *Config, generation uint64) {
 		return
 	}
 	server := &http.Server{
-		Handler: router(cfg.IsDebug, cfg.Secret, cfg.DohServer, cfg.Cors, asterRoutePolicy{adminAllowed: true}),
+		Handler: routerForGeneration(cfg.IsDebug, cfg.Secret, cfg.DohServer, cfg.Cors, asterRoutePolicy{adminAllowed: true}, generation),
 	}
 	unixServer = server
 	unixListen = l
@@ -440,7 +488,7 @@ func startPipe(cfg *Config, generation uint64) {
 		return
 	}
 	server := &http.Server{
-		Handler: router(cfg.IsDebug, cfg.Secret, cfg.DohServer, cfg.Cors, asterRoutePolicy{adminAllowed: true}),
+		Handler: routerForGeneration(cfg.IsDebug, cfg.Secret, cfg.DohServer, cfg.Cors, asterRoutePolicy{adminAllowed: true}, generation),
 	}
 	pipeServer = server
 	pipeListen = l
@@ -560,7 +608,7 @@ func traffic(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		defer wsConn.Close()
-		defer trackHijackedConn(wsConn)()
+		defer trackHijackedConn(wsConn, hijackedGeneration(r))()
 		wsDone = wsReadPump(wsConn)
 	}
 
@@ -619,7 +667,7 @@ func memory(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		defer wsConn.Close()
-		defer trackHijackedConn(wsConn)()
+		defer trackHijackedConn(wsConn, hijackedGeneration(r))()
 		wsDone = wsReadPump(wsConn)
 	}
 
@@ -715,7 +763,7 @@ func getLogs(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		defer wsConn.Close()
-		defer trackHijackedConn(wsConn)()
+		defer trackHijackedConn(wsConn, hijackedGeneration(r))()
 		wsDone = wsReadPump(wsConn)
 	}
 

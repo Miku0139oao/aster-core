@@ -245,43 +245,49 @@ func (cfg *Config) dialWith(ctx context.Context, npaths int, targets []string, d
 	}
 	var keys *sessionKeys
 	var look lookShaper
+	var first, joined []net.Conn
 	var err error
 	if cfg.Look == "quic" {
-		paths, keys, err = handshakeFirstPath(ctx, paths, func(actx context.Context, conn net.Conn) (*sessionKeys, error) {
+		first, keys, err = handshakeFirstPath(ctx, paths, func(actx context.Context, conn net.Conn) (*sessionKeys, error) {
 			return lookQuicHandshakeCaps(actx, conn, cfg.psk, cfg.LookName, nil, clientCaps)
 		})
 		if err != nil {
 			return nil, err
 		}
-		paths, err = joinQuicLookPaths(ctx, paths, cfg.psk, cfg.LookName, keys.id, clientCaps)
+		paths = first
+		joined, err = joinQuicLookPaths(ctx, paths, cfg.psk, cfg.LookName, keys.id, clientCaps)
 		if err != nil {
 			return nil, err
 		}
+		paths = joined
 		look, err = newLookQuicShaper(cfg.psk, keys.id)
 		if err != nil {
 			return nil, err
 		}
 	} else if cfg.Look == "tls" {
 		var tlsLook *lookTLSState
-		paths, keys, err = handshakeFirstPath(ctx, paths, func(actx context.Context, conn net.Conn) (k *sessionKeys, e error) {
+		first, keys, err = handshakeFirstPath(ctx, paths, func(actx context.Context, conn net.Conn) (k *sessionKeys, e error) {
 			k, tlsLook, e = lookTLSHandshakeCaps(actx, conn, cfg.psk, cfg.LookName, nil, clientCaps)
 			return k, e
 		})
 		if err != nil {
 			return nil, err
 		}
-		paths, err = joinTLSLookPaths(ctx, paths, cfg.psk, cfg.LookName, keys.id, clientCaps)
+		paths = first
+		joined, err = joinTLSLookPaths(ctx, paths, cfg.psk, cfg.LookName, keys.id, clientCaps)
 		if err != nil {
 			return nil, err
 		}
+		paths = joined
 		look = tlsLook
 	} else {
-		paths, keys, err = handshakeFirstPath(ctx, paths, func(actx context.Context, conn net.Conn) (*sessionKeys, error) {
+		first, keys, err = handshakeFirstPath(ctx, paths, func(actx context.Context, conn net.Conn) (*sessionKeys, error) {
 			return handshake(actx, conn, cfg.psk, cfg.Obfs, cfg.ObfsPrefix)
 		})
 		if err != nil {
 			return nil, err
 		}
+		paths = first
 	}
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
@@ -340,6 +346,9 @@ func handshakeFirstPath(ctx context.Context, paths []net.Conn, attempt func(cont
 		lastErr = err
 		_ = conn.Close()
 		if ctx.Err() != nil {
+			for _, rest := range paths[i+1:] {
+				_ = rest.Close()
+			}
 			return nil, nil, ctx.Err()
 		}
 	}
@@ -367,6 +376,9 @@ func joinQuicLookPaths(ctx context.Context, paths []net.Conn, psk []byte, name s
 				for _, rest := range paths[i+1:] {
 					_ = rest.Close()
 				}
+				for _, prev := range kept {
+					_ = prev.Close()
+				}
 				return nil, ctx.Err()
 			}
 			continue
@@ -393,6 +405,9 @@ func joinTLSLookPaths(ctx context.Context, paths []net.Conn, psk []byte, name st
 			if ctx.Err() != nil {
 				for _, rest := range paths[i+1:] {
 					_ = rest.Close()
+				}
+				for _, prev := range kept {
+					_ = prev.Close()
 				}
 				return nil, ctx.Err()
 			}

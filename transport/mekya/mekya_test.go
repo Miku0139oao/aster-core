@@ -249,6 +249,157 @@ func TestNewRoundTripperALPNRouting(t *testing.T) {
 	}
 }
 
+func TestServerSessionReadRejectsTruncatedPacket(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	session := &serverSession{ctx: ctx, cancel: cancel, readerChan: make(chan []byte, 2)}
+	packet := bytes.Repeat([]byte("p"), 4096)
+	session.readerChan <- packet
+	_, err := session.Read(make([]byte, 2000))
+	require.ErrorIs(t, err, io.ErrShortBuffer)
+
+	session.readerChan <- packet
+	large := make([]byte, 64*1024)
+	n, err := session.Read(large)
+	require.NoError(t, err)
+	require.Equal(t, len(packet), n)
+	require.Equal(t, packet, large[:n])
+}
+
+func TestReadSessionAcceptsLargePackets(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	packetConn := newWrappedPacketConn(ctx, &net.TCPAddr{})
+	defer packetConn.Close()
+	sessionCtx, sessionCancel := context.WithCancel(ctx)
+	session := &serverSession{
+		ctx:        sessionCtx,
+		cancel:     sessionCancel,
+		sessionID:  bytes.Repeat([]byte{1}, mekyaSessionIDSize),
+		server:     &server{ctx: ctx, packetConn: packetConn},
+		readerChan: make(chan []byte, 1),
+	}
+	defer session.Close()
+
+	packet := bytes.Repeat([]byte("p"), 4096)
+	session.readerChan <- packet
+	go packetConn.readSession(session)
+
+	buf := make([]byte, 64*1024)
+	n, _, err := packetConn.ReadFrom(buf)
+	require.NoError(t, err)
+	require.Equal(t, len(packet), n)
+	require.Equal(t, packet, buf[:n])
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func TestRoundTripRejectsErrorStatus(t *testing.T) {
+	for _, status := range []int{http.StatusServiceUnavailable, http.StatusNotFound} {
+		ctx, cancel := context.WithCancel(context.Background())
+		session := &requestClientSession{
+			ctx:        ctx,
+			cancel:     cancel,
+			sessionID:  make([]byte, mekyaSessionIDSize),
+			url:        "https://example.invalid/mekya",
+			writerChan: make(chan []byte, 1),
+			readerChan: make(chan []byte, 1),
+			rt: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: status,
+					Body:       io.NopCloser(strings.NewReader("mekya: active session limit reached")),
+				}, nil
+			}),
+		}
+		session.roundTrip([]byte("body"))
+		select {
+		case packet := <-session.readerChan:
+			t.Fatalf("status %d produced packet %q", status, packet)
+		default:
+		}
+		if status == http.StatusServiceUnavailable {
+			require.Error(t, ctx.Err())
+		} else {
+			require.NoError(t, ctx.Err())
+		}
+		cancel()
+	}
+}
+
+func TestRoundTripStatusOKDeliversPacket(t *testing.T) {
+	var body bytes.Buffer
+	require.NoError(t, writePacketBundle(&body, []byte("hello")))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	session := &requestClientSession{
+		ctx:        ctx,
+		cancel:     cancel,
+		sessionID:  make([]byte, mekyaSessionIDSize),
+		url:        "https://example.invalid/mekya",
+		writerChan: make(chan []byte, 1),
+		readerChan: make(chan []byte, 1),
+		rt: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(&body)}, nil
+		}),
+	}
+	session.roundTrip([]byte("body"))
+	select {
+	case packet := <-session.readerChan:
+		require.Equal(t, []byte("hello"), packet)
+	default:
+		t.Fatal("expected packet to be delivered")
+	}
+}
+
+func TestTLSDialDoesNotHoldMutex(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	rt := newALPNTestRoundTripper(t, func(ctx context.Context) (net.Conn, error) {
+		close(started)
+		select {
+		case <-release:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		return nil, errors.New("dial stopped")
+	})
+	done := make(chan error, 1)
+	go func() {
+		_, err := rt.dialOrGetTLSWithExpectedALPN(context.Background(), "example.invalid:443", true)
+		done <- err
+	}()
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("dial was not started")
+	}
+	lookup := make(chan bool, 1)
+	go func() { lookup <- rt.shouldConnectWithH1("example.invalid:443") }()
+	select {
+	case <-lookup:
+	case <-time.After(time.Second):
+		close(release)
+		t.Fatal("dialOrGetTLSWithExpectedALPN holds mutex across dial")
+	}
+	close(release)
+	require.Error(t, <-done)
+}
+
+func TestTLSDialUsesBoundedContext(t *testing.T) {
+	rt := newALPNTestRoundTripper(t, func(ctx context.Context) (net.Conn, error) {
+		if _, ok := ctx.Deadline(); !ok {
+			return nil, errors.New("dial context has no deadline")
+		}
+		return nil, errors.New("dial stopped")
+	})
+	_, err := rt.dialOrGetTLSWithExpectedALPN(context.Background(), "example.invalid:443", true)
+	require.ErrorContains(t, err, "dial stopped")
+}
+
 func TestNormalizeConfigAppliesBounds(t *testing.T) {
 	config, err := normalizeConfig(Config{})
 	require.NoError(t, err)

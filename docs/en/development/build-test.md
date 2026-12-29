@@ -2,7 +2,7 @@
 
 ## Go version
 
-`go.mod` declares a minimum of Go 1.27.3. CI uses Go 1.27.3 on Linux, Windows, and macOS.
+`go.mod` declares a minimum of Go 1.27.4. CI uses Go 1.27.4 on Linux, Windows, and macOS.
 
 ```sh
 go version

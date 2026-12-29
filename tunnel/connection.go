@@ -38,10 +38,18 @@ type packetSender struct {
 	singleTargetAddr netip.AddrPort
 	singleOriginAddr netip.AddrPort
 	singleLastUsed   time.Time
-	singleOrder      uint64
-	originToTarget   map[destinationKey]*udpOriginMapping
-	lastPrune        time.Time
-	useOrder         uint64
+	// Once promoted, originToTarget holds the origin mappings and lruHead/lruTail
+	// link the same mappings in least-recently-used order (front is oldest) so
+	// lookup hits, eviction and TTL pruning stay O(1) without scanning the map.
+	originToTarget map[destinationKey]*udpOriginMapping
+	lruHead        *udpOriginMapping
+	lruTail        *udpOriginMapping
+	lastPrune      time.Time
+
+	// accountMu guards mappingCount, the number of destination mappings this
+	// sender retains. The count is mirrored into udpDestinationMappingCount.
+	accountMu    sync.Mutex
+	mappingCount int64
 
 	reverseMu      sync.RWMutex
 	hasSingleRev   bool
@@ -59,11 +67,12 @@ type destinationKey struct {
 }
 
 type udpOriginMapping struct {
+	key        destinationKey
 	target     *net.UDPAddr
 	targetAddr netip.AddrPort
 	origin     netip.AddrPort
 	lastUsed   time.Time
-	order      uint64
+	prev, next *udpOriginMapping
 }
 
 func metadataDestinationKey(metadata *C.Metadata) destinationKey {
@@ -95,6 +104,9 @@ func newPacketSender() C.PacketSender {
 
 const (
 	maxUDPDestinationMappings = 4096
+	// udpDestinationMappingsPerNATEntry sizes the process-wide destination
+	// mapping budget against the UDP NAT association cap.
+	udpDestinationMappingsPerNATEntry = 8
 	// udpDestinationMappingTTL bounds how long an idle destination mapping is
 	// retained on a long-lived UDP association (for example a P2P or game
 	// socket that talks to thousands of peers from one source port).
@@ -102,24 +114,97 @@ const (
 	udpDestinationMappingPruneInterval = time.Minute
 )
 
+// udpDestinationMappingCount counts the destination mappings retained by all
+// packetSenders. maxUDPDestinationMappings only bounds one association, so
+// natTable.MaxEntries() associations could otherwise retain millions of
+// mappings.
+var udpDestinationMappingCount atomic.Int64
+
+// udpDestinationMappingDrops counts datagrams rejected because the
+// process-wide destination-mapping budget is exhausted. The warning is sampled
+// on power-of-two counts, like the NAT admission path, so a client cannot turn
+// the rejection path into a per-packet synchronous log write.
+var udpDestinationMappingDrops atomic.Uint64
+
+// maxGlobalUDPDestinationMappings bounds destination mappings retained across
+// all associations. It is a multiple of the NAT table cap so a single
+// association can still reach maxUDPDestinationMappings while the aggregate
+// stays bounded. It is a variable so tests can lower it.
+var maxGlobalUDPDestinationMappings = func() int64 {
+	limit := natTable.MaxEntries() * udpDestinationMappingsPerNATEntry
+	if limit < maxUDPDestinationMappings {
+		return maxUDPDestinationMappings
+	}
+	return limit
+}()
+
+// reserveMapping claims one slot from the process-wide destination-mapping
+// budget and records it on this sender.
+func (s *packetSender) reserveMapping() bool {
+	s.accountMu.Lock()
+	defer s.accountMu.Unlock()
+	limit := maxGlobalUDPDestinationMappings
+	for {
+		current := udpDestinationMappingCount.Load()
+		if current >= limit {
+			return false
+		}
+		if udpDestinationMappingCount.CompareAndSwap(current, current+1) {
+			s.mappingCount++
+			return true
+		}
+	}
+}
+
+// releaseMapping returns n destination mappings to the process-wide budget.
+// Releases are clamped to what this sender still accounts for, so a Close that
+// already released its mappings cannot drive the shared counter negative.
+func (s *packetSender) releaseMapping(n int64) {
+	if n <= 0 {
+		return
+	}
+	s.accountMu.Lock()
+	if n > s.mappingCount {
+		n = s.mappingCount
+	}
+	s.mappingCount -= n
+	if n > 0 {
+		udpDestinationMappingCount.Add(-n)
+	}
+	s.accountMu.Unlock()
+}
+
+// releaseAllMappings returns every mapping this sender still accounts for.
+// Close and Process both call it so mappings retained by a flow that is no
+// longer running cannot starve the process-wide budget.
+func (s *packetSender) releaseAllMappings() {
+	s.accountMu.Lock()
+	n := s.mappingCount
+	s.mappingCount = 0
+	if n > 0 {
+		udpDestinationMappingCount.Add(-n)
+	}
+	s.accountMu.Unlock()
+}
+
 func (s *packetSender) addMapping(originMetadata *C.Metadata, metadata *C.Metadata) bool {
 	originKey := metadataDestinationKey(originMetadata)
 	if s.hasOrigin(originKey) {
 		return true
 	}
 	now := time.Now()
-	if s.lastPrune.IsZero() {
-		s.lastPrune = now
-	} else if now.Sub(s.lastPrune) >= udpDestinationMappingPruneInterval {
-		s.pruneOriginMappings(now)
-		s.lastPrune = now
+	s.maybePruneOriginMappings(now)
+	if !s.reserveMapping() {
+		return false
 	}
-	if s.originCount() >= maxUDPDestinationMappings {
-		s.evictOldestOriginMapping()
+	if s.originCount() >= maxUDPDestinationMappings && !s.evictOldestOriginMapping() {
+		s.releaseMapping(1)
+		return false
 	}
 	originAddrPort := originMetadata.AddrPort()
 	targetAddrPort := metadata.AddrPort()
 	if !s.storeOrigin(originKey, originAddrPort, net.UDPAddrFromAddrPort(targetAddrPort), targetAddrPort, now) {
+		s.releaseMapping(1)
 		return false
 	}
 
@@ -127,6 +212,22 @@ func (s *packetSender) addMapping(originMetadata *C.Metadata, metadata *C.Metada
 	s.storeReverseLocked(targetAddrPort, originAddrPort)
 	s.reverseMu.Unlock()
 	return true
+}
+
+// maybePruneOriginMappings expires idle destination mappings at most once per
+// udpDestinationMappingPruneInterval. It runs from targetAddress as well as
+// addMapping so idle entries are reclaimed even when an association keeps
+// sending only to destinations that are already mapped.
+func (s *packetSender) maybePruneOriginMappings(now time.Time) {
+	if s.lastPrune.IsZero() {
+		s.lastPrune = now
+		return
+	}
+	if now.Sub(s.lastPrune) < udpDestinationMappingPruneInterval {
+		return
+	}
+	s.pruneOriginMappings(now)
+	s.lastPrune = now
 }
 
 func (s *packetSender) hasOrigin(key destinationKey) bool {
@@ -147,15 +248,16 @@ func (s *packetSender) originCount() int {
 }
 
 // storeOrigin returns false only when there is no room to accept the mapping.
+// The caller has already reserved budget for the new mapping and enforced the
+// per-association cap.
 func (s *packetSender) storeOrigin(key destinationKey, origin netip.AddrPort, target *net.UDPAddr, targetAddr netip.AddrPort, now time.Time) bool {
-	s.useOrder++
 	if s.originToTarget != nil {
 		if len(s.originToTarget) >= maxUDPDestinationMappings {
-			if !s.evictOldestOriginMapping() {
-				return false
-			}
+			return false
 		}
-		s.originToTarget[key] = &udpOriginMapping{target: target, targetAddr: targetAddr, origin: origin, lastUsed: now, order: s.useOrder}
+		mapping := &udpOriginMapping{key: key, target: target, targetAddr: targetAddr, origin: origin, lastUsed: now}
+		s.originToTarget[key] = mapping
+		s.appendOriginLRU(mapping)
 		return true
 	}
 	if !s.hasSingle {
@@ -165,21 +267,65 @@ func (s *packetSender) storeOrigin(key destinationKey, origin netip.AddrPort, ta
 		s.singleTargetAddr = targetAddr
 		s.singleOriginAddr = origin
 		s.singleLastUsed = now
-		s.singleOrder = s.useOrder
 		return true
 	}
 	originToTarget := make(map[destinationKey]*udpOriginMapping, 2)
-	originToTarget[s.singleOrigin] = &udpOriginMapping{target: s.singleTarget, targetAddr: s.singleTargetAddr, origin: s.singleOriginAddr, lastUsed: s.singleLastUsed, order: s.singleOrder}
-	originToTarget[key] = &udpOriginMapping{target: target, targetAddr: targetAddr, origin: origin, lastUsed: now, order: s.useOrder}
+	first := &udpOriginMapping{key: s.singleOrigin, target: s.singleTarget, targetAddr: s.singleTargetAddr, origin: s.singleOriginAddr, lastUsed: s.singleLastUsed}
+	originToTarget[s.singleOrigin] = first
+	s.appendOriginLRU(first)
+	mapping := &udpOriginMapping{key: key, target: target, targetAddr: targetAddr, origin: origin, lastUsed: now}
+	originToTarget[key] = mapping
+	s.appendOriginLRU(mapping)
 	s.originToTarget = originToTarget
+	s.clearSingleOrigin()
+	return true
+}
+
+// clearSingleOrigin drops the inline first-destination mapping.
+func (s *packetSender) clearSingleOrigin() {
 	s.hasSingle = false
 	s.singleOrigin = destinationKey{}
 	s.singleTarget = nil
 	s.singleTargetAddr = netip.AddrPort{}
 	s.singleOriginAddr = netip.AddrPort{}
 	s.singleLastUsed = time.Time{}
-	s.singleOrder = 0
-	return true
+}
+
+// appendOriginLRU marks m as the most recently used destination mapping.
+func (s *packetSender) appendOriginLRU(m *udpOriginMapping) {
+	m.prev = s.lruTail
+	m.next = nil
+	if s.lruTail != nil {
+		s.lruTail.next = m
+	} else {
+		s.lruHead = m
+	}
+	s.lruTail = m
+}
+
+// unlinkOriginLRU removes m from the LRU list.
+func (s *packetSender) unlinkOriginLRU(m *udpOriginMapping) {
+	if m.prev != nil {
+		m.prev.next = m.next
+	} else {
+		s.lruHead = m.next
+	}
+	if m.next != nil {
+		m.next.prev = m.prev
+	} else {
+		s.lruTail = m.prev
+	}
+	m.prev = nil
+	m.next = nil
+}
+
+// touchOriginLRU moves m to the most recently used end of the LRU list.
+func (s *packetSender) touchOriginLRU(m *udpOriginMapping) {
+	if m == s.lruTail {
+		return
+	}
+	s.unlinkOriginLRU(m)
+	s.appendOriginLRU(m)
 }
 
 // removeReverseLocked drops one reverse mapping without disturbing other
@@ -208,49 +354,47 @@ func (s *packetSender) removeReverseLocked(target, origin netip.AddrPort) {
 }
 
 // pruneOriginMappings expires destination mappings that have not carried
-// traffic within udpDestinationMappingTTL.
+// traffic within udpDestinationMappingTTL. The LRU list keeps mappings ordered
+// by last activity, so the scan stops at the first live mapping instead of
+// walking the whole map.
 func (s *packetSender) pruneOriginMappings(now time.Time) int {
 	if s.originToTarget == nil {
 		if s.hasSingle && !s.singleLastUsed.IsZero() && now.Sub(s.singleLastUsed) > udpDestinationMappingTTL {
 			origin, targetAddr := s.singleOriginAddr, s.singleTargetAddr
-			s.hasSingle = false
-			s.singleOrigin = destinationKey{}
-			s.singleTarget = nil
-			s.singleTargetAddr = netip.AddrPort{}
-			s.singleOriginAddr = netip.AddrPort{}
-			s.singleLastUsed = time.Time{}
+			s.clearSingleOrigin()
 			s.reverseMu.Lock()
 			s.removeReverseLocked(targetAddr, origin)
 			s.reverseMu.Unlock()
+			s.releaseMapping(1)
 			return 1
 		}
 		return 0
 	}
-	type staleMapping struct {
-		key    destinationKey
-		target netip.AddrPort
-		origin netip.AddrPort
-	}
-	var stale []staleMapping
-	for key, mapping := range s.originToTarget {
-		if now.Sub(mapping.lastUsed) > udpDestinationMappingTTL {
-			stale = append(stale, staleMapping{key: key, target: mapping.targetAddr, origin: mapping.origin})
+	var stale []*udpOriginMapping
+	for m := s.lruHead; m != nil; m = m.next {
+		if now.Sub(m.lastUsed) <= udpDestinationMappingTTL {
+			break
 		}
+		stale = append(stale, m)
 	}
 	if len(stale) == 0 {
 		return 0
 	}
-	for _, item := range stale {
-		delete(s.originToTarget, item.key)
+	for _, m := range stale {
+		delete(s.originToTarget, m.key)
+		s.unlinkOriginLRU(m)
 	}
 	if len(s.originToTarget) == 0 {
 		s.originToTarget = nil
+		s.lruHead = nil
+		s.lruTail = nil
 	}
 	s.reverseMu.Lock()
-	for _, item := range stale {
-		s.removeReverseLocked(item.target, item.origin)
+	for _, m := range stale {
+		s.removeReverseLocked(m.targetAddr, m.origin)
 	}
 	s.reverseMu.Unlock()
+	s.releaseMapping(int64(len(stale)))
 	return len(stale)
 }
 
@@ -262,35 +406,28 @@ func (s *packetSender) evictOldestOriginMapping() bool {
 			return false
 		}
 		origin, targetAddr := s.singleOriginAddr, s.singleTargetAddr
-		s.hasSingle = false
-		s.singleOrigin = destinationKey{}
-		s.singleTarget = nil
-		s.singleTargetAddr = netip.AddrPort{}
-		s.singleOriginAddr = netip.AddrPort{}
-		s.singleLastUsed = time.Time{}
+		s.clearSingleOrigin()
 		s.reverseMu.Lock()
 		s.removeReverseLocked(targetAddr, origin)
 		s.reverseMu.Unlock()
+		s.releaseMapping(1)
 		return true
 	}
-	var oldestKey destinationKey
-	var oldest *udpOriginMapping
-	for key, mapping := range s.originToTarget {
-		if oldest == nil || mapping.order < oldest.order {
-			oldestKey = key
-			oldest = mapping
-		}
-	}
+	oldest := s.lruHead
 	if oldest == nil {
 		return false
 	}
-	delete(s.originToTarget, oldestKey)
+	delete(s.originToTarget, oldest.key)
+	s.unlinkOriginLRU(oldest)
 	if len(s.originToTarget) == 0 {
 		s.originToTarget = nil
+		s.lruHead = nil
+		s.lruTail = nil
 	}
 	s.reverseMu.Lock()
 	s.removeReverseLocked(oldest.targetAddr, oldest.origin)
 	s.reverseMu.Unlock()
+	s.releaseMapping(1)
 	return true
 }
 
@@ -362,17 +499,21 @@ func (s *packetSender) targetAddress(metadata *C.Metadata) *net.UDPAddr {
 	key := metadataDestinationKey(metadata)
 	if s.originToTarget != nil {
 		if mapping := s.originToTarget[key]; mapping != nil {
-			s.useOrder++
-			mapping.lastUsed = time.Now()
-			mapping.order = s.useOrder
+			now := time.Now()
+			mapping.lastUsed = now
+			s.touchOriginLRU(mapping)
+			// Refresh the hit before pruning so it cannot expire itself, and
+			// reclaim idle destinations on a schedule even when no new
+			// destination is ever added.
+			s.maybePruneOriginMappings(now)
 			return mapping.target
 		}
 		return nil
 	}
 	if s.hasSingle && s.singleOrigin == key {
-		s.useOrder++
-		s.singleLastUsed = time.Now()
-		s.singleOrder = s.useOrder
+		now := time.Now()
+		s.singleLastUsed = now
+		s.maybePruneOriginMappings(now)
 		return s.singleTarget
 	}
 	return nil
@@ -413,7 +554,10 @@ func (s *packetSender) processPacket(pc C.PacketConn, packet C.PacketAdapter) {
 			return
 		}
 		if !s.addMapping(originMetadata, metadata) {
-			log.Warnln("[UDP] Destination mapping limit reached (%d)", maxUDPDestinationMappings)
+			drops := udpDestinationMappingDrops.Add(1)
+			if drops&(drops-1) == 0 {
+				log.Warnln("[UDP] Destination mapping limit reached; dropped %d packets (per-flow %d, total %d)", drops, maxUDPDestinationMappings, maxGlobalUDPDestinationMappings)
+			}
 			return
 		}
 		addr = metadata.UDPAddr()
@@ -425,6 +569,7 @@ func (s *packetSender) processPacket(pc C.PacketConn, packet C.PacketAdapter) {
 
 func (s *packetSender) Process(pc C.PacketConn, proxy C.WriteBackProxy) {
 	defer s.dropAll()
+	defer s.releaseAllMappings()
 	for {
 		select {
 		case <-s.ctx.Done():
@@ -477,6 +622,7 @@ func (s *packetSender) Send(packet C.PacketAdapter) {
 func (s *packetSender) Close() {
 	s.cancel()
 	s.dropAll()
+	s.releaseAllMappings()
 }
 
 func (s *packetSender) DoSniff(metadata *C.Metadata) error { return nil }

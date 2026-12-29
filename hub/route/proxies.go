@@ -74,8 +74,7 @@ func updateProxy(w http.ResponseWriter, r *http.Request) {
 		Name string `json:"name"`
 	}{}
 	if err := decodeRequestJSON(w, r, &req); err != nil {
-		render.Status(r, http.StatusBadRequest)
-		render.JSON(w, r, ErrBadRequest)
+		writeDecodeJSONError(w, r, err)
 		return
 	}
 

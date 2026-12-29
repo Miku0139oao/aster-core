@@ -51,6 +51,7 @@ type Conn struct {
 	recvCache     map[uint32]*dataSegment
 	recvNext      uint32
 	ackList       []ackItem
+	ackSet        map[uint32]struct{}
 	ackDirty      bool
 	sendWindow    []*dataSegment
 	sendNext      uint32
@@ -69,10 +70,19 @@ type Conn struct {
 }
 
 type ackItem struct {
-	number    uint32
-	timestamp uint32
-	nextFlush uint32
+	number     uint32
+	timestamp  uint32
+	nextFlush  uint32
+	retransmit uint32
 }
+
+const (
+	// maxAckRetransmit bounds how many times an ack entry is sent before it is
+	// dropped, independently of the peer advancing sendingNext.
+	maxAckRetransmit = 3
+	// maxAckSegmentsPerFlush bounds the ACK work a single flush can produce.
+	maxAckSegmentsPerFlush = 8
+)
 
 func Dial(ctx context.Context, raw net.Conn, cfg Config) (*Conn, error) {
 	security, err := cfg.security()
@@ -121,6 +131,7 @@ func newConn(localAddr, remoteAddr net.Addr, conv uint16, writer packetWriter, c
 		minRtt:        cfg.tti(),
 		state:         stateActive,
 		recvCache:     make(map[uint32]*dataSegment),
+		ackSet:        make(map[uint32]struct{}),
 		remoteRecvWin: 32,
 		controlWindow: cfg.sendingInFlightSize(),
 		readNotify:    make(chan struct{}),
@@ -319,11 +330,15 @@ func (c *Conn) Input(segments []segment) {
 			c.processSendingNextLocked(s.sendingNext)
 			idx := s.number - c.recvNext
 			if idx < c.cfg.receivingInFlightSize() {
-				c.ackList = append(c.ackList, ackItem{number: s.number, timestamp: s.timestamp})
-				c.ackDirty = true
+				c.enqueueAckLocked(s.number, s.timestamp)
 				if _, ok := c.recvCache[s.number]; !ok {
 					c.recvCache[s.number] = s
 				}
+				c.ackDirty = true
+			} else if int32(idx) < 0 && -idx <= c.cfg.receivingInFlightSize() {
+				// A retransmission of an already delivered segment: ack it again.
+				c.enqueueAckLocked(s.number, s.timestamp)
+				c.ackDirty = true
 			}
 			c.deliverLocked()
 			wakeFlush = true
@@ -332,19 +347,25 @@ func (c *Conn) Input(segments []segment) {
 			if s.receivingWindow > c.remoteRecvWin {
 				c.remoteRecvWin = s.receivingWindow
 			}
-			c.processReceivingNextLocked(s.receivingNext)
 			if len(s.numberList) == 0 {
+				c.processReceivingNextLocked(s.receivingNext)
+				wakeFlush = true
 				continue
 			}
 			var maxack uint32
 			maxackRemoved := false
+			hasMaxack := false
 			for _, number := range s.numberList {
 				removed := c.processAckLocked(number)
-				if maxack < number {
+				if !hasMaxack || maxack < number {
 					maxack = number
 					maxackRemoved = removed
+					hasMaxack = true
 				}
 			}
+			// Process the cumulative ACK after the selective ACKs so that
+			// listed segments still update totalInFlightSize and RTT.
+			c.processReceivingNextLocked(s.receivingNext)
 			if maxackRemoved {
 				c.handleFastAckLocked(maxack)
 				if current-s.timestamp < 10000 {
@@ -404,13 +425,77 @@ func (c *Conn) deliverLocked() {
 	}
 }
 
+// enqueueAckLocked records segment number in the ack list, deduplicating by
+// number and bounding the list to the receive window.
+func (c *Conn) enqueueAckLocked(number, timestamp uint32) {
+	if c.ackSet == nil {
+		c.ackSet = make(map[uint32]struct{})
+	}
+	if _, ok := c.ackSet[number]; ok {
+		return
+	}
+	limit := c.cfg.receivingInFlightSize()
+	if uint32(len(c.ackList)) >= limit {
+		c.evictDeliveredAcksLocked()
+		if uint32(len(c.ackList)) >= limit {
+			return
+		}
+	}
+	c.ackList = append(c.ackList, ackItem{number: number, timestamp: timestamp})
+	c.ackSet[number] = struct{}{}
+}
+
+// evictDeliveredAcksLocked drops ack entries that are already covered by
+// recvNext so out-of-order entries can still fit in the bounded list.
+func (c *Conn) evictDeliveredAcksLocked() {
+	if len(c.ackList) == 0 {
+		return
+	}
+	acks := c.ackList[:0]
+	for _, ack := range c.ackList {
+		if int32(ack.number-c.recvNext) >= 0 {
+			acks = append(acks, ack)
+		} else {
+			delete(c.ackSet, ack.number)
+		}
+	}
+	for i := len(acks); i < len(c.ackList); i++ {
+		c.ackList[i] = ackItem{}
+	}
+	c.ackList = acks
+}
+
+// pruneAcksLocked drops ack entries that exhausted their retransmit budget.
+func (c *Conn) pruneAcksLocked() {
+	if len(c.ackList) == 0 {
+		return
+	}
+	acks := c.ackList[:0]
+	for _, ack := range c.ackList {
+		if ack.retransmit < maxAckRetransmit {
+			acks = append(acks, ack)
+		} else {
+			delete(c.ackSet, ack.number)
+		}
+	}
+	for i := len(acks); i < len(c.ackList); i++ {
+		c.ackList[i] = ackItem{}
+	}
+	c.ackList = acks
+}
+
 func (c *Conn) processSendingNextLocked(next uint32) {
 	if len(c.ackList) > 0 {
 		acks := c.ackList[:0]
 		for _, ack := range c.ackList {
 			if ack.number >= next {
 				acks = append(acks, ack)
+			} else {
+				delete(c.ackSet, ack.number)
 			}
+		}
+		for i := len(acks); i < len(c.ackList); i++ {
+			c.ackList[i] = ackItem{}
 		}
 		if len(acks) != len(c.ackList) {
 			c.ackDirty = true
@@ -420,18 +505,21 @@ func (c *Conn) processSendingNextLocked(next uint32) {
 }
 
 func (c *Conn) processReceivingNextLocked(next uint32) {
-	changed := false
+	removed := false
 	filtered := c.sendWindow[:0]
 	for _, seg := range c.sendWindow {
 		if seg.number < next {
-			changed = true
+			if seg.transmit > 0 && c.totalInFlightSize > 0 {
+				c.totalInFlightSize--
+			}
+			removed = true
 			continue
 		}
 		filtered = append(filtered, seg)
 	}
 	c.sendWindow = filtered
 	c.findFirstUnackedLocked()
-	if changed {
+	if removed {
 		c.signalWriteLocked()
 	}
 }
@@ -442,7 +530,7 @@ func (c *Conn) processAckLocked(number uint32) bool {
 	}
 	for i, seg := range c.sendWindow {
 		if seg.number == number {
-			if c.totalInFlightSize > 0 {
+			if seg.transmit > 0 && c.totalInFlightSize > 0 {
 				c.totalInFlightSize--
 			}
 			copy(c.sendWindow[i:], c.sendWindow[i+1:])
@@ -570,18 +658,22 @@ func (c *Conn) flush() {
 }
 
 func (c *Conn) flushAcksLocked(current uint32) []segment {
-	if len(c.ackList) == 0 {
+	if len(c.ackList) == 0 && !c.ackDirty {
 		return nil
 	}
 	segments := make([]segment, 0, 1)
 	candidates := make([]uint32, 0, 128)
 	ack := c.newAckSegmentLocked()
+	flushed := 0
 	for i := range c.ackList {
 		item := &c.ackList[i]
 		if item.nextFlush > current {
 			if len(candidates) < cap(candidates) {
 				candidates = append(candidates, item.number)
 			}
+			continue
+		}
+		if flushed >= maxAckSegmentsPerFlush {
 			continue
 		}
 		ack.numberList = append(ack.numberList, item.number)
@@ -593,13 +685,15 @@ func (c *Conn) flushAcksLocked(current uint32) []segment {
 			timeout = 20
 		}
 		item.nextFlush = current + timeout
+		item.retransmit++
 		if len(ack.numberList) == 128 {
 			segments = append(segments, ack)
+			flushed++
 			ack = c.newAckSegmentLocked()
 			c.ackDirty = false
 		}
 	}
-	if c.ackDirty || len(ack.numberList) > 0 {
+	if len(ack.numberList) > 0 || (c.ackDirty && flushed == 0) {
 		for _, number := range candidates {
 			if len(ack.numberList) == 128 {
 				break
@@ -609,6 +703,7 @@ func (c *Conn) flushAcksLocked(current uint32) []segment {
 		segments = append(segments, ack)
 		c.ackDirty = false
 	}
+	c.pruneAcksLocked()
 	return segments
 }
 
@@ -633,7 +728,7 @@ func (c *Conn) flushSendLocked(current uint32) []segment {
 	var lost uint32
 	var inFlight uint32
 	for _, seg := range c.sendWindow {
-		if current-seg.timeout >= 0x7fffffff {
+		if seg.transmit > 0 && current-seg.timeout >= 0x7fffffff {
 			continue
 		}
 		if seg.transmit == 0 {

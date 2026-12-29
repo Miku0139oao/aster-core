@@ -485,3 +485,43 @@ func TestOverrideExprErrors(t *testing.T) {
 		require.ErrorContains(t, err, "cannot exceed 10 million")
 	})
 }
+
+func TestOverrideExprHexIntegerLiterals(t *testing.T) {
+	mapping := map[string]any{"name": "node"}
+	override := overrideSchema{OverrideExpr: mustOverrideExprs(t,
+		`.e = 0x1E`,
+		`.ffe = 0xFFE`,
+		`.dead = 0xDEAD`,
+		`.negative = -0x10`,
+	)}
+
+	require.NoError(t, override.Apply(mapping))
+	require.Equal(t, 30, mapping["e"])
+	require.Equal(t, 4094, mapping["ffe"])
+	require.Equal(t, 57005, mapping["dead"])
+	require.Equal(t, -16, mapping["negative"])
+}
+
+func TestOverrideExprPreservesIntegerPrecision(t *testing.T) {
+	const adjacent = int64(9007199254740993) // 2^53 + 1, not representable in float64
+	mapping := map[string]any{
+		"id":  adjacent,
+		"big": uint64(math.MaxUint64),
+	}
+	override := overrideSchema{OverrideExpr: mustOverrideExprs(t,
+		`.id += 0`,
+		`.big += 0`,
+		`.equal-adjacent = (9007199254740993 == 9007199254740992)`,
+		`.greater-adjacent = (9007199254740993 > 9007199254740992)`,
+		`.selected-adjacent = [.id | select(. == 9007199254740992)]`,
+		`.selected-exact = [.id | select(. == 9007199254740993)]`,
+	)}
+
+	require.NoError(t, override.Apply(mapping))
+	require.Equal(t, int(adjacent), mapping["id"])
+	require.Equal(t, uint64(math.MaxUint64), mapping["big"])
+	require.Equal(t, false, mapping["equal-adjacent"])
+	require.Equal(t, true, mapping["greater-adjacent"])
+	require.Equal(t, []any{}, mapping["selected-adjacent"])
+	require.Equal(t, []any{int(adjacent)}, mapping["selected-exact"])
+}

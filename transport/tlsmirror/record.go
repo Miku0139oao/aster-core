@@ -13,7 +13,13 @@ const (
 	recordTypeHandshake        = 22
 	recordTypeApplicationData  = 23
 
+	// maxTLSRecordPayload is the maximum plaintext fragment carried by a TLS
+	// record, and the size limit for hidden records created by Conn.Write.
 	maxTLSRecordPayload = 16384
+	// maxTLSRecordFragment is the maximum wire fragment length of a record
+	// received from or forwarded to a TLS peer. Cipher overhead and padding are
+	// added on top of the plaintext payload (RFC 5246 allows up to 2^14+2048).
+	maxTLSRecordFragment = maxTLSRecordPayload + 2048
 )
 
 type record struct {
@@ -30,7 +36,7 @@ func readRecord(reader *bufio.Reader) (*record, []byte, error) {
 		return nil, header[:n], err
 	}
 	length := int(binary.BigEndian.Uint16(header[3:5]))
-	if length > maxTLSRecordPayload {
+	if length > maxTLSRecordFragment {
 		return nil, header, errors.New("tlsmirror: tls record is too large")
 	}
 	fragment := make([]byte, length)
@@ -47,7 +53,7 @@ func readRecord(reader *bufio.Reader) (*record, []byte, error) {
 }
 
 func writeRecord(writer *bufio.Writer, rec *record) error {
-	if len(rec.fragment) > maxTLSRecordPayload {
+	if len(rec.fragment) > maxTLSRecordFragment {
 		return errors.New("tlsmirror: tls record is too large")
 	}
 	var header [5]byte

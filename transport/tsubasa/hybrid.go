@@ -39,6 +39,11 @@ const (
 	hybridMinIn = 8 + 16 + 16 // timestamp | fields | AEAD tag (only the smallest room needed)
 )
 
+// errHybridAuth reports that a candidate reply failed AEAD authentication, so
+// it does not belong to this initiator. Any other error from finish comes from
+// a reply that authenticated successfully and should be surfaced to the caller.
+var errHybridAuth = errors.New("tsubasa: hybrid handshake authentication failed")
+
 type pathJoin struct {
 	session   uint32
 	channel   byte
@@ -184,7 +189,7 @@ func (h *hybridInitiator) finish(ephS, ct, nonce, sealed []byte) (*sessionKeys, 
 	aad := append(append([]byte(nil), ephS...), ct...)
 	pt, err := aead.Open(nil, nonce, sealed, aad)
 	if err != nil {
-		return nil, fields, errors.New("tsubasa: hybrid handshake authentication failed")
+		return nil, fields, errHybridAuth
 	}
 	fields, err = parseHybridResponse(pt)
 	if err != nil {

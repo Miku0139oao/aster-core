@@ -7,17 +7,22 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/json"
 	"encoding/pem"
 	"math/big"
 	"net"
 	stdhttp "net/http"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/Miku0139oao/aster-core/adapter/inbound"
 	C "github.com/Miku0139oao/aster-core/constant"
 	LC "github.com/Miku0139oao/aster-core/listener/config"
+	"github.com/Miku0139oao/aster-core/log"
 
+	"github.com/metacubex/http"
+	"github.com/metacubex/http/httptest"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/net/http2"
 )
@@ -68,6 +73,57 @@ func newTestRealmListener(t *testing.T, alpn []string) *Listener {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = l.Close() })
 	return l
+}
+
+func TestSessionTokenIsRedactedFromDebugLogs(t *testing.T) {
+	sub := log.Subscribe()
+	t.Cleanup(func() { log.UnSubscribe(sub) })
+
+	s := newServer(serverConfig{realmToken: "realm-token"})
+
+	register := httptest.NewRequest(http.MethodPost, "/v1/realm1", strings.NewReader(`{"addresses":["1.2.3.4:443"]}`))
+	register.Header.Set("Authorization", "Bearer realm-token")
+	rec := httptest.NewRecorder()
+	s.handle(rec, register)
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	var body struct {
+		SessionID string `json:"session_id"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
+	require.Len(t, body.SessionID, 32)
+
+	heartbeat := httptest.NewRequest(http.MethodPost, "/v1/realm1/heartbeat", strings.NewReader(`{}`))
+	heartbeat.Header.Set("Authorization", "Bearer "+body.SessionID)
+	rec = httptest.NewRecorder()
+	s.handle(rec, heartbeat)
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	deregister := httptest.NewRequest(http.MethodDelete, "/v1/realm1", nil)
+	deregister.Header.Set("Authorization", "Bearer "+body.SessionID)
+	rec = httptest.NewRecorder()
+	s.handle(rec, deregister)
+	require.Equal(t, http.StatusNoContent, rec.Code)
+
+	var payloads []string
+	deadline := time.After(500 * time.Millisecond)
+collect:
+	for {
+		select {
+		case ev := <-sub:
+			payloads = append(payloads, ev.Payload)
+		case <-deadline:
+			break collect
+		}
+	}
+	seen := 0
+	for _, payload := range payloads {
+		require.NotContains(t, payload, body.SessionID, "debug log leaked the session bearer token")
+		if strings.Contains(payload, "session=") {
+			seen++
+		}
+	}
+	require.NotZero(t, seen, "expected session debug logs to be emitted")
 }
 
 func TestListenerAppliesALPNHTTP11(t *testing.T) {

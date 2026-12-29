@@ -129,6 +129,75 @@ func TestFillTransportTableOverwritesScratch(t *testing.T) {
 	}
 }
 
+func TestFindProcessNameUnavailableAfterInitFailure(t *testing.T) {
+	old := win32InitErr
+	win32InitErr = errors.New("simulated init failure")
+	t.Cleanup(func() { win32InitErr = old })
+
+	if _, _, err := findProcessName(TCP, netip.MustParseAddr("127.0.0.1"), 80); err != ErrPlatformNotSupport {
+		t.Fatalf("tcp err = %v, want ErrPlatformNotSupport", err)
+	}
+	if _, _, err := findProcessName(UDP, netip.MustParseAddr("127.0.0.1"), 53); err != ErrPlatformNotSupport {
+		t.Fatalf("udp err = %v, want ErrPlatformNotSupport", err)
+	}
+}
+
+func TestGetExecPathFromPIDWithoutQueryProcName(t *testing.T) {
+	if err := initWin32API(); err != nil {
+		t.Fatal(err)
+	}
+	old := queryProcName
+	queryProcName = 0
+	t.Cleanup(func() { queryProcName = old })
+
+	if _, err := getExecPathFromPID(uint32(syscall.Getpid())); err != ErrPlatformNotSupport {
+		t.Fatalf("err = %v, want ErrPlatformNotSupport", err)
+	}
+}
+
+func TestFillTransportTableRejectsNullFunc(t *testing.T) {
+	if _, err := fillTransportTable(&tableScratch{}, 0, windows.AF_INET, tcpTablePidConn); err != ErrPlatformNotSupport {
+		t.Fatalf("err = %v, want ErrPlatformNotSupport", err)
+	}
+}
+
+func TestGetExecPathFromPIDRefreshesStaleIdentity(t *testing.T) {
+	if err := initWin32API(); err != nil {
+		t.Fatal(err)
+	}
+	resetCachesForTest()
+	defer resetCachesForTest()
+
+	pid := uint32(syscall.Getpid())
+	first, err := getExecPathFromPID(pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pidMu.Lock()
+	v, ok := pidCache[pid]
+	if !ok {
+		pidMu.Unlock()
+		t.Fatal("lookup did not cache the process path")
+	}
+	v.start = 1
+	pidCache[pid] = v
+	pidMu.Unlock()
+
+	second, err := getExecPathFromPID(pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second != first {
+		t.Fatalf("path = %q, want %q", second, first)
+	}
+	pidMu.RLock()
+	cur := pidCache[pid]
+	pidMu.RUnlock()
+	if cur.start == 1 {
+		t.Fatal("stale process identity served from cache")
+	}
+}
+
 func TestFindProcessNameConcurrentLocal(t *testing.T) {
 	ip, port := localTCPEndpoint(t)
 	resetCachesForTest()

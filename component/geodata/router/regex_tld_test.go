@@ -28,6 +28,15 @@ func TestRegexTLDExtraction(t *testing.T) {
 		{`(^|\.)example\.[a-z]+$`, "", false},
 		{`.*`, "", false},
 		{`(^|\.)foo\.(com|net)$`, "", false},
+		// Inline multiline flag: $ also matches before a newline.
+		{`(?m)(^|\.)foo\.com$`, "", false},
+		{`(?im)(^|\.)foo\.com$`, "", false},
+		{`(?m:^foo\.com$)`, "", false},
+		// \Q quotes the remaining text, so "$" is a literal dollar.
+		{`\Qfoo\.com$`, "", false},
+		// A terminated quote before the real anchor is sound.
+		{`\Qfoo\E\.com$`, "com", true},
+		{`(?i)(^|\.)foo\.com$`, "com", true},
 	}
 	for _, c := range cases {
 		got, ok := regexTLD(c.pattern)

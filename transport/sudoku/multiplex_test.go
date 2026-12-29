@@ -3,6 +3,7 @@ package sudoku
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"net"
 	"sync/atomic"
@@ -324,4 +325,77 @@ func startTestMultiplexPeer(t *testing.T, conn net.Conn) *multiplex.Session {
 		t.Fatalf("new server session: %v", err)
 	}
 	return session
+}
+
+func TestMultiplexAcceptTCPSkipsMalformedOpenPayload(t *testing.T) {
+	clientConn, serverConn := net.Pipe()
+	t.Cleanup(func() {
+		_ = clientConn.Close()
+		_ = serverConn.Close()
+	})
+	clientSession, err := multiplex.NewClientSession(clientConn)
+	if err != nil {
+		t.Fatalf("new client session: %v", err)
+	}
+	t.Cleanup(func() { _ = clientSession.Close() })
+	server, err := AcceptMultiplexServer(serverConn)
+	if err != nil {
+		t.Fatalf("accept multiplex server: %v", err)
+	}
+	t.Cleanup(func() { _ = server.Close() })
+
+	badStream, err := clientSession.OpenStream(nil)
+	if err != nil {
+		t.Fatalf("open malformed stream: %v", err)
+	}
+	defer func() { _ = badStream.Close() }()
+
+	const target = "example.com:80"
+	addrBuf, err := EncodeAddress(target)
+	if err != nil {
+		t.Fatalf("encode address: %v", err)
+	}
+	goodStream, err := clientSession.OpenStream(addrBuf)
+	if err != nil {
+		t.Fatalf("open valid stream: %v", err)
+	}
+	defer func() { _ = goodStream.Close() }()
+
+	stream, gotTarget, err := server.AcceptTCP()
+	if err != nil {
+		t.Fatalf("AcceptTCP after malformed OPEN: %v", err)
+	}
+	defer func() { _ = stream.Close() }()
+	if gotTarget != target {
+		t.Fatalf("target = %q, want %q", gotTarget, target)
+	}
+}
+
+func TestMultiplexClientDialHonorsContextWhileOpenBlocked(t *testing.T) {
+	clientConn, serverConn := net.Pipe()
+	t.Cleanup(func() {
+		_ = clientConn.Close()
+		_ = serverConn.Close()
+	})
+	sess, err := multiplex.NewClientSession(clientConn)
+	if err != nil {
+		t.Fatalf("new client session: %v", err)
+	}
+	t.Cleanup(func() { _ = sess.Close() })
+	client := &MultiplexClient{sess: sess}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	_, err = client.Dial(ctx, "example.com:80")
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("dial error = %v, want context.DeadlineExceeded", err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("dial returned after %v, want prompt cancellation", elapsed)
+	}
+	if !client.IsClosed() {
+		t.Fatal("session should be closed after a canceled OPEN write")
+	}
 }

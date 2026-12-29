@@ -12,8 +12,9 @@ const (
 )
 
 type pidVal struct {
-	name string
-	exp  int64
+	name  string
+	start uint64 // process creation time identifying the process instance; 0 means unknown
+	exp   int64
 }
 
 var (
@@ -22,7 +23,14 @@ var (
 	lastSweep int64
 )
 
-func lookupPidPath(pid uint32) (string, bool) {
+// lookupPidPath returns the cached path only when the entry was stored for the
+// same process instance (start). A PID reused by another process within the
+// TTL has a different start time, so it is treated as a miss and the stale
+// entry is dropped. Entries with an unknown identity are never served.
+func lookupPidPath(pid uint32, start uint64) (string, bool) {
+	if start == 0 {
+		return "", false
+	}
 	now := time.Now().UnixNano()
 	maybeSweepExpired(now)
 
@@ -30,6 +38,14 @@ func lookupPidPath(pid uint32) (string, bool) {
 	v, ok := pidCache[pid]
 	pidMu.RUnlock()
 	if !ok {
+		return "", false
+	}
+	if v.start != start {
+		pidMu.Lock()
+		if cur, exists := pidCache[pid]; exists && cur.start != start {
+			delete(pidCache, pid)
+		}
+		pidMu.Unlock()
 		return "", false
 	}
 	if v.exp > now {
@@ -47,14 +63,23 @@ func lookupPidPath(pid uint32) (string, bool) {
 		pidMu.Unlock()
 		return "", false
 	}
+	if cur.start != start {
+		pidMu.Unlock()
+		return "", false
+	}
 	name := cur.name
 	pidMu.Unlock()
 	return name, true
 }
 
-func storePidPath(pid uint32, name string) {
+// storePidPath caches name for pid under the given process identity. Entries
+// without an identity are not cached because they cannot be revalidated.
+func storePidPath(pid uint32, name string, start uint64) {
+	if start == 0 {
+		return
+	}
 	now := time.Now().UnixNano()
-	v := pidVal{name: name, exp: now + int64(pidCacheTTL)}
+	v := pidVal{name: name, start: start, exp: now + int64(pidCacheTTL)}
 	maybeSweepExpired(now)
 	pidMu.Lock()
 	if len(pidCache) >= pidCacheMax {

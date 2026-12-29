@@ -486,6 +486,35 @@ func TestQUICPacketNumbers(t *testing.T) {
 		assert.Nil(t, packetSender.buffer)
 		assert.Empty(t, packetSender.initialKeys)
 	})
+
+	t.Run("skips initial larger than the scratch buffer", func(t *testing.T) {
+		destConnID := []byte("initial dcid")
+		key, err := newQUICInitialKey(destConnID, &quicV1)
+		require.NoError(t, err)
+		sender := &quicPacketSender{
+			initialKeys: []quicInitialKey{key},
+			done:        make(chan struct{}),
+		}
+		t.Cleanup(sender.close)
+
+		cache := buf.NewPacket()
+		capacity := cache.Cap()
+		cache.Release()
+
+		clientHello := makeTestClientHello("example.com", 0)
+		cryptoFrame := []byte{frameCrypto}
+		cryptoFrame = quicvarint.Append(cryptoFrame, 0)
+		cryptoFrame = quicvarint.Append(cryptoFrame, uint64(len(clientHello)))
+		cryptoFrame = append(cryptoFrame, clientHello...)
+		valid, _ := makeProtectedQUICInitialPacket(t, destConnID, &key, 1, 1, cryptoFrame)
+
+		// The oversized Initial would need more scratch space than the pooled
+		// cache provides. It is skipped instead of panicking, and the Initial
+		// coalesced after it is still decrypted and completes sniffing.
+		oversized := makeOversizedQUICInitial(t, destConnID, capacity+6)
+		require.NoError(t, sender.readQUICData(append(oversized, valid...)))
+		assert.Equal(t, "example.com", sender.result)
+	})
 }
 
 func TestQUICPostSniffRetention(t *testing.T) {
@@ -624,6 +653,30 @@ func makeProtectedQUICInitialPacket(t *testing.T, destConnID []byte, key *quicIn
 		packet[packetNumberOffset+i] ^= mask[1+i]
 	}
 	return packet, packetNumberOffset
+}
+
+// makeOversizedQUICInitial builds a v1 Initial packet whose declared length
+// ends at exactly total bytes. The token absorbs the space the small payload
+// does not use so the packet length can be pushed past the scratch capacity.
+func makeOversizedQUICInitial(t *testing.T, destConnID []byte, total int) []byte {
+	t.Helper()
+
+	const payloadLen = 64
+	packetLen := 1 + payloadLen // one-byte packet number and encrypted payload
+	overhead := 1 + 4 + 1 + len(destConnID) + 1 + 4 + quicvarint.Len(uint64(packetLen)) + packetLen
+	tokenLen := total - overhead
+	require.Positive(t, tokenLen)
+
+	packet := []byte{0xc0, 0, 0, 0, 1, byte(len(destConnID))}
+	packet = append(packet, destConnID...)
+	packet = append(packet, 0) // empty source connection ID
+	packet = quicvarint.AppendWithLen(packet, uint64(tokenLen), 4)
+	packet = append(packet, make([]byte, tokenLen)...)
+	packet = quicvarint.Append(packet, uint64(packetLen))
+	packet = append(packet, 0) // packet number byte
+	packet = append(packet, make([]byte, payloadLen)...)
+	require.Len(t, packet, total)
+	return packet
 }
 
 func TestTLSHeaders(t *testing.T) {

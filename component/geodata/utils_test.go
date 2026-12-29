@@ -22,6 +22,9 @@ type fakeGeoLoader struct {
 	lists        map[string][]*router.Domain
 	calls        map[string]int
 	failLeft     map[string]int
+	failHold     <-chan struct{}
+	failEntered  chan struct{}
+	failOnce     sync.Once
 	holdFirst    <-chan struct{}
 	enteredFirst chan struct{}
 	enteredOnce  sync.Once
@@ -51,7 +54,15 @@ func (f *fakeGeoLoader) LoadSiteByPath(_, list string) ([]*router.Domain, error)
 	f.calls[list]++
 	if n := f.failLeft[list]; n > 0 {
 		f.failLeft[list] = n - 1
+		hold := f.failHold
+		entered := f.failEntered
 		f.mu.Unlock()
+		if entered != nil {
+			f.failOnce.Do(func() { close(entered) })
+		}
+		if hold != nil {
+			<-hold
+		}
 		return nil, errors.New("synthetic list load failure")
 	}
 	domains, ok := f.lists[list]
@@ -253,6 +264,200 @@ func TestLoadGeoSiteMatcherFailureThenRetry(t *testing.T) {
 	assertApply(t, m, "full.example.com", true)
 }
 
+func TestLoadGeoSiteMatcherConcurrentFailureThenRetry(t *testing.T) {
+	hold := make(chan struct{})
+	entered := make(chan struct{})
+	f := &fakeGeoLoader{
+		lists:       map[string][]*router.Domain{"cn": syntheticCNDomains()},
+		failLeft:    map[string]int{"cn": 1},
+		failHold:    hold,
+		failEntered: entered,
+	}
+	setupFakeGeoSite(t, f)
+
+	errs := make(chan error, 2)
+	go func() {
+		_, err := LoadGeoSiteMatcher("cn")
+		errs <- err
+	}()
+	<-entered
+	go func() {
+		_, err := LoadGeoSiteMatcher("cn")
+		errs <- err
+	}()
+	time.Sleep(50 * time.Millisecond)
+	close(hold)
+	for i := 0; i < 2; i++ {
+		select {
+		case err := <-errs:
+			if err == nil {
+				t.Fatal("expected synthetic failure")
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for concurrent failures")
+		}
+	}
+
+	m, err := LoadGeoSiteMatcher("cn")
+	if err != nil {
+		t.Fatalf("retry after concurrent failure: %v", err)
+	}
+	if f.ncalls("cn") != 2 {
+		t.Fatalf("concurrent failure then retry decoded %d times, want 2", f.ncalls("cn"))
+	}
+	assertApply(t, m, "full.example.com", true)
+}
+
+type fakeGeoIPLoader struct {
+	mu          sync.Mutex
+	calls       int
+	failLeft    int
+	hold        <-chan struct{}
+	entered     chan struct{}
+	enteredOnce sync.Once
+}
+
+func (f *fakeGeoIPLoader) callCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.calls
+}
+
+func (f *fakeGeoIPLoader) LoadSiteByPath(string, string) ([]*router.Domain, error) {
+	return nil, errors.New("fakeGeoIPLoader does not support LoadSiteByPath")
+}
+
+func (f *fakeGeoIPLoader) LoadSiteByBytes([]byte, string) ([]*router.Domain, error) {
+	return nil, errors.New("fakeGeoIPLoader does not support LoadSiteByBytes")
+}
+
+func (f *fakeGeoIPLoader) LoadIPByBytes([]byte, string) ([]*router.CIDR, error) {
+	return nil, errors.New("fakeGeoIPLoader does not support LoadIPByBytes")
+}
+
+func (f *fakeGeoIPLoader) LoadIPByPath(string, string) ([]*router.CIDR, error) {
+	f.mu.Lock()
+	f.calls++
+	fail := f.failLeft > 0
+	if fail {
+		f.failLeft--
+	}
+	hold, entered := f.hold, f.entered
+	f.mu.Unlock()
+
+	if entered != nil {
+		f.enteredOnce.Do(func() { close(entered) })
+	}
+	if hold != nil {
+		<-hold
+	}
+	if fail {
+		return nil, errors.New("synthetic geoip load failure")
+	}
+	return []*router.CIDR{}, nil
+}
+
+func setupFakeGeoIP(tb testing.TB, f *fakeGeoIPLoader) {
+	tb.Helper()
+	geoSiteTestMu.Lock()
+	tb.Cleanup(func() {
+		ClearGeoIPCache()
+		SetLoader("memconservative")
+		geoSiteTestMu.Unlock()
+	})
+	RegisterGeoDataLoaderImplementationCreator("testfakeip", func() LoaderImplementation { return f })
+	SetLoader("testfakeip")
+	ClearGeoIPCache()
+}
+
+func TestLoadGeoIPMatcherConcurrentFailureThenRetry(t *testing.T) {
+	hold := make(chan struct{})
+	entered := make(chan struct{})
+	f := &fakeGeoIPLoader{failLeft: 1, hold: hold, entered: entered}
+	setupFakeGeoIP(t, f)
+
+	errs := make(chan error, 2)
+	go func() {
+		_, err := LoadGeoIPMatcher("cn")
+		errs <- err
+	}()
+	<-entered
+	go func() {
+		_, err := LoadGeoIPMatcher("cn")
+		errs <- err
+	}()
+	time.Sleep(50 * time.Millisecond)
+	close(hold)
+	for i := 0; i < 2; i++ {
+		select {
+		case err := <-errs:
+			if err == nil {
+				t.Fatal("expected synthetic failure")
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for concurrent failures")
+		}
+	}
+
+	m, err := LoadGeoIPMatcher("cn")
+	if err != nil {
+		t.Fatalf("retry after concurrent failure: %v", err)
+	}
+	if f.callCount() != 2 {
+		t.Fatalf("concurrent failure then retry loaded %d times, want 2", f.callCount())
+	}
+	if m.Count() != 0 {
+		t.Fatalf("retried matcher count = %d, want 0", m.Count())
+	}
+}
+
+func TestGeodataSettingsConcurrentAccess(t *testing.T) {
+	oldMode, oldLoader, oldMatcher := GeodataMode(), LoaderName(), SiteMatcherName()
+	oldGeoIPUrl, oldGeoSiteUrl, oldMMDBUrl, oldASNUrl := GeoIpUrl(), GeoSiteUrl(), MmdbUrl(), ASNUrl()
+	t.Cleanup(func() {
+		SetGeodataMode(oldMode)
+		SetLoader(oldLoader)
+		SetSiteMatcher(oldMatcher)
+		SetGeoIpUrl(oldGeoIPUrl)
+		SetGeoSiteUrl(oldGeoSiteUrl)
+		SetMmdbUrl(oldMMDBUrl)
+		SetASNUrl(oldASNUrl)
+	})
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				SetGeodataMode(true)
+				SetLoader("memconservative")
+				SetSiteMatcher("mph")
+				SetGeoIpUrl("geoip-url")
+				SetGeoSiteUrl("geosite-url")
+				SetMmdbUrl("mmdb-url")
+				SetASNUrl("asn-url")
+				_ = GeodataMode()
+				_ = LoaderName()
+				_ = SiteMatcherName()
+				_ = GeoIpUrl()
+				_ = GeoSiteUrl()
+				_ = MmdbUrl()
+				_ = ASNUrl()
+			}
+		}()
+	}
+	time.Sleep(50 * time.Millisecond)
+	close(stop)
+	wg.Wait()
+}
+
 func TestLoadGeoSiteMatcherClearCache(t *testing.T) {
 	f := &fakeGeoLoader{lists: map[string][]*router.Domain{"cn": syntheticCNDomains()}}
 	setupFakeGeoSite(t, f)
@@ -396,5 +601,33 @@ func BenchmarkGeoSiteSameMatcherCacheHit(b *testing.B) {
 	b.StopTimer()
 	if f.ncalls("cn") != 1 {
 		b.Fatalf("cache hit path decoded %d times, want 1", f.ncalls("cn"))
+	}
+}
+
+func TestSettingsNormalizeAndKey(t *testing.T) {
+	normalized := NewSettings(true, "memc", "hybrid", "geoip-url", "geosite-url", "mmdb-url", "asn-url")
+	if normalized.LoaderName() != "memconservative" || normalized.SiteMatcherName() != "mph" {
+		t.Fatalf("NewSettings did not normalize loader/matcher: loader=%q matcher=%q", normalized.LoaderName(), normalized.SiteMatcherName())
+	}
+	explicit := Settings{
+		Mode:        true,
+		Loader:      "memconservative",
+		SiteMatcher: "mph",
+		GeoIPURL:    "geoip-url",
+		GeoSiteURL:  "geosite-url",
+		MMDBURL:     "mmdb-url",
+		ASNURL:      "asn-url",
+	}
+	if normalized.Key() != explicit.Key() {
+		t.Fatalf("equivalent settings produced different keys: %q vs %q", normalized.Key(), explicit.Key())
+	}
+	flipped := explicit
+	flipped.Mode = !explicit.Mode
+	if flipped.Key() == explicit.Key() {
+		t.Fatal("changing geodata mode did not change the settings key")
+	}
+	otherMatcher := NewSettings(true, "memconservative", "succinct", "geoip-url", "geosite-url", "mmdb-url", "asn-url")
+	if otherMatcher.Key() == explicit.Key() {
+		t.Fatal("changing geosite matcher did not change the settings key")
 	}
 }

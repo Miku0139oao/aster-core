@@ -37,6 +37,11 @@ func NewServerHandler(option *ServerOption, quicConn *quic.Conn, uuid uuid.UUID)
 	}
 }
 
+// maxUdpAssociations bounds the number of live UDP associations tracked per
+// connection. ASSOC_IDs are chosen by the client and only removed on
+// Dissociate, so the map needs a hard cap.
+const maxUdpAssociations = 1024
+
 type serverHandler struct {
 	*ServerOption
 	quicConn *quic.Conn
@@ -47,6 +52,7 @@ type serverHandler struct {
 	authOnce sync.Once
 
 	udpInputMap xsync.Map[uint32, *atomic.Bool]
+	udpInputMu  sync.Mutex
 }
 
 func (s *serverHandler) AuthOk() bool {
@@ -62,12 +68,45 @@ func (s *serverHandler) HandleTimeout() {
 }
 
 func (s *serverHandler) HandleMessage(message []byte) (err error) {
+	// Authenticate before decoding: the LEN field is attacker-controlled and
+	// must not drive allocations pre-auth.
+	<-s.authCh
+	if !s.authOk.Load() {
+		return
+	}
 	buffer := bytes.NewBuffer(message)
 	packet, err := ReadPacket(buffer)
 	if err != nil {
 		return
 	}
 	return s.parsePacket(&packet, types.NATIVE)
+}
+
+// udpInput returns the association state for assocId, creating it if the
+// per-connection association cap allows. It returns nil when the cap is reached.
+func (s *serverHandler) udpInput(assocId uint32) *atomic.Bool {
+	if writeClosed, ok := s.udpInputMap.Load(assocId); ok {
+		return writeClosed
+	}
+	s.udpInputMu.Lock()
+	defer s.udpInputMu.Unlock()
+	if writeClosed, ok := s.udpInputMap.Load(assocId); ok {
+		return writeClosed
+	}
+	if s.udpInputMap.Size() >= maxUdpAssociations {
+		return nil
+	}
+	writeClosed := &atomic.Bool{}
+	s.udpInputMap.Store(assocId, writeClosed)
+	return writeClosed
+}
+
+func (s *serverHandler) dissociate(assocId uint32) {
+	s.udpInputMu.Lock()
+	defer s.udpInputMu.Unlock()
+	if writeClosed, loaded := s.udpInputMap.LoadAndDelete(assocId); loaded {
+		writeClosed.Store(true)
+	}
 }
 
 func (s *serverHandler) parsePacket(packet *Packet, udpRelayMode types.UdpRelayMode) (err error) {
@@ -79,15 +118,14 @@ func (s *serverHandler) parsePacket(packet *Packet, udpRelayMode types.UdpRelayM
 
 	assocId = packet.ASSOC_ID
 
-	writeClosed, _ := s.udpInputMap.LoadOrStoreFn(assocId, func() *atomic.Bool { return &atomic.Bool{} })
-	if writeClosed.Load() {
+	writeClosed := s.udpInput(assocId)
+	if writeClosed == nil || writeClosed.Load() {
 		return nil
 	}
 
 	pc := &quicStreamPacketConn{
 		connId:                assocId,
 		quicConn:              s.quicConn,
-		inputConn:             nil,
 		udpRelayMode:          udpRelayMode,
 		maxUdpRelayPacketSize: s.MaxUdpRelayPacketSize,
 		deferQuicConnFn:       nil,
@@ -162,6 +200,12 @@ func (s *serverHandler) HandleUniStream(reader *bufio.Reader) (err error) {
 			close(s.authCh)
 		})
 	case PacketType:
+		// Authenticate before decoding: the LEN field is attacker-controlled
+		// and must not drive allocations pre-auth.
+		<-s.authCh
+		if !s.authOk.Load() {
+			return
+		}
 		var packet Packet
 		packet, err = ReadPacketWithHead(commandHead, reader)
 		if err != nil {
@@ -169,14 +213,16 @@ func (s *serverHandler) HandleUniStream(reader *bufio.Reader) (err error) {
 		}
 		return s.parsePacket(&packet, types.QUIC)
 	case DissociateType:
+		<-s.authCh
+		if !s.authOk.Load() {
+			return
+		}
 		var disassociate Dissociate
 		disassociate, err = ReadDissociateWithHead(commandHead, reader)
 		if err != nil {
 			return
 		}
-		if writeClosed, loaded := s.udpInputMap.LoadAndDelete(disassociate.ASSOC_ID); loaded {
-			writeClosed.Store(true)
-		}
+		s.dissociate(disassociate.ASSOC_ID)
 	case HeartbeatType:
 		_, err = ReadHeartbeatWithHead(commandHead, reader)
 		if err != nil {

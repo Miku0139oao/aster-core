@@ -17,7 +17,7 @@ func TestParseDNSFakeIPDisableMapping(t *testing.T) {
 				EnhancedMode:         C.DNSFakeIP,
 				FakeIPRange:          "198.18.0.1/16",
 				FakeIPDisableMapping: disableMapping,
-			}}, nil)
+			}}, nil, newParseContext(&General{}))
 			if err != nil {
 				t.Fatal(err)
 			}

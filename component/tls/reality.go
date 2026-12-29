@@ -123,7 +123,9 @@ func GetRealityConn(ctx context.Context, conn net.Conn, fingerprint UClientHello
 		log.Debugln("REALITY Authentication: %v, AEAD: %T", verifier.verified, aeadCipher)
 
 		if !verifier.verified {
-			go realityClientFallback(uConn, uConfig.ServerName, fingerprint)
+			// Callers close the raw connection as soon as an error is returned, so
+			// the fallback must own the connection and finish before returning.
+			realityClientFallback(ctx, uConn, uConfig.ServerName, fingerprint)
 			return nil, errors.New("REALITY authentication failed")
 		}
 
@@ -131,8 +133,14 @@ func GetRealityConn(ctx context.Context, conn net.Conn, fingerprint UClientHello
 	}
 }
 
-func realityClientFallback(uConn net.Conn, serverName string, fingerprint utls.ClientHelloID) {
+// realityFallbackTimeout bounds the whole decoy session so a stalled peer
+// cannot pin the dialer.
+var realityFallbackTimeout = 15 * time.Second
+
+func realityClientFallback(ctx context.Context, uConn net.Conn, serverName string, fingerprint utls.ClientHelloID) {
 	defer uConn.Close()
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), realityFallbackTimeout)
+	defer cancel()
 	// use h2c mode to disallow the net/http fallback to http1.1
 	//
 	// Note that this usage is only applicable to our own net/http fork.
@@ -148,7 +156,8 @@ func realityClientFallback(uConn net.Conn, serverName string, fingerprint utls.C
 			Protocols: protocols,
 		},
 	}
-	request, err := http.NewRequest("GET", "https://"+serverName, nil)
+	defer client.CloseIdleConnections()
+	request, err := http.NewRequestWithContext(ctx, "GET", "https://"+serverName, nil)
 	if err != nil {
 		return
 	}
@@ -158,10 +167,14 @@ func realityClientFallback(uConn net.Conn, serverName string, fingerprint utls.C
 	if err != nil {
 		return
 	}
+	defer response.Body.Close()
 	//_, _ = io.Copy(io.Discard, response.Body)
-	time.Sleep(time.Duration(5+randv2.IntN(10)) * time.Second)
-	response.Body.Close()
-	client.CloseIdleConnections()
+	timer := time.NewTimer(time.Duration(5+randv2.IntN(10)) * time.Second)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+	case <-ctx.Done():
+	}
 }
 
 type realityVerifier struct {

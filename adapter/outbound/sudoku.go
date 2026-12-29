@@ -50,7 +50,7 @@ type SudokuOption struct {
 }
 
 type SudokuHTTPMaskOptions struct {
-	Disable   bool   `proxy:"disable,omitempty"`
+	Disable   *bool  `proxy:"disable,omitempty"`
 	Mode      string `proxy:"mode,omitempty"`
 	TLS       bool   `proxy:"tls,omitempty"`
 	Host      string `proxy:"host,omitempty"`
@@ -180,7 +180,9 @@ func NewSudoku(option SudokuOption) (*Sudoku, error) {
 	}
 
 	if hm := option.HTTPMaskOptions; hm != nil {
-		disableHTTPMask = hm.Disable
+		if hm.Disable != nil {
+			disableHTTPMask = *hm.Disable
+		}
 		if hm.Mode != "" {
 			httpMaskMode = hm.Mode
 		}

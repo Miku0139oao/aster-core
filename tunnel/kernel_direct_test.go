@@ -70,6 +70,29 @@ func TestRuleProviderReferenced(t *testing.T) {
 	}
 }
 
+func TestRuleProviderReferencedIncludesExternalConsumers(t *testing.T) {
+	oldRules, oldSubRules, oldRuleProviders := rules, subRules, ruleProviders
+	previousExternal := externalRuleProviderRefs.Load()
+	t.Cleanup(func() {
+		UpdateRules(oldRules, oldSubRules, oldRuleProviders)
+		externalRuleProviderRefs.Store(previousExternal)
+	})
+	UpdateRules(nil, nil, nil)
+
+	UpdateExternalRuleProviderReferences([]string{"sniffer-provider"})
+	if !RuleProviderReferenced("sniffer-provider") {
+		t.Fatal("provider consumed outside tunnel rules not reported as referenced")
+	}
+	if RuleProviderReferenced("unused-provider") {
+		t.Fatal("unreferenced provider reported as referenced")
+	}
+
+	UpdateExternalRuleProviderReferences(nil)
+	if RuleProviderReferenced("sniffer-provider") {
+		t.Fatal("cleared external provider reference still reported as referenced")
+	}
+}
+
 func TestClassifyKernelDirectDestinationRules(t *testing.T) {
 	setupKernelDirectTest(t, []C.Rule{
 		RC.NewDomainSuffix("blocked.cn", "REJECT"),

@@ -2,6 +2,7 @@ package inbound
 
 import (
 	"strings"
+	"sync"
 
 	"github.com/Miku0139oao/aster-core/common/utils"
 	C "github.com/Miku0139oao/aster-core/constant"
@@ -70,6 +71,7 @@ type ShadowQuic struct {
 	config *ShadowQuicOption
 	l      *shadowquic.Listener
 	ss     LC.ShadowQuicServer
+	mu     sync.Mutex
 }
 
 func NewShadowQuic(options *ShadowQuicOption) (*ShadowQuic, error) {
@@ -109,6 +111,12 @@ func (s *ShadowQuic) Config() C.InboundConfig {
 }
 
 func (s *ShadowQuic) Address() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.addressLocked()
+}
+
+func (s *ShadowQuic) addressLocked() string {
 	var addrList []string
 	if s.l != nil {
 		for _, addr := range s.l.AddrList() {
@@ -119,16 +127,20 @@ func (s *ShadowQuic) Address() string {
 }
 
 func (s *ShadowQuic) Listen(tunnel C.Tunnel) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	var err error
 	s.l, err = shadowquic.New(s.ss, s.ListenConfig(), tunnel, s.Additions()...)
 	if err != nil {
 		return err
 	}
-	log.Infoln("ShadowQuic[%s] proxy listening at: %s", s.Name(), s.Address())
+	log.Infoln("ShadowQuic[%s] proxy listening at: %s", s.Name(), s.addressLocked())
 	return nil
 }
 
 func (s *ShadowQuic) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	l := s.l
 	s.l = nil
 	if l != nil {
