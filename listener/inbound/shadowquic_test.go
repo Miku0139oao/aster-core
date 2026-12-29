@@ -67,7 +67,7 @@ func TestShadowQUICVersionProbeWarnsOnce(t *testing.T) {
 		{name: "disabled", quicVersionProbe: false, warnings: 0},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			start := time.Now()
+			start := nextClockTick()
 			listenShadowQuic(t, []string{"v1"}, test.quicVersionProbe)
 
 			warnings := 0
@@ -78,6 +78,18 @@ func TestShadowQUICVersionProbeWarnsOnce(t *testing.T) {
 			}
 			assert.Equal(t, test.warnings, warnings)
 		})
+	}
+}
+
+// nextClockTick returns a wall clock time later than that of every event logged
+// so far. The Windows clock is coarse enough for two subtests to share a reading.
+func nextClockTick() time.Time {
+	last := time.Now().Round(0)
+	for {
+		if now := time.Now().Round(0); now.After(last) {
+			return now
+		}
+		time.Sleep(time.Millisecond)
 	}
 }
 
