@@ -141,8 +141,18 @@ func TestRequestHeaderLimit(t *testing.T) {
 		resp := writeHTTPProxyRequest(t, conn, br, plainKeepAliveRequest)
 		require.Equal(t, stdhttp.StatusOK, resp.StatusCode)
 
-		// The proxy closes before everything is sent, so this write may fail.
-		_, _ = io.WriteString(conn, oversizedRequest(false))
+		// Write in the background so a small socket buffer (e.g. macOS loopback)
+		// cannot stall the client until the deadline before it reads the reply.
+		writeDone := make(chan struct{})
+		go func() {
+			defer close(writeDone)
+			// The proxy closes before everything is sent, so this write may fail.
+			_, _ = io.WriteString(conn, oversizedRequest(false))
+		}()
+		t.Cleanup(func() {
+			_ = conn.Close()
+			<-writeDone
+		})
 		if reply := requireConnEnded(t, br, done); reply != "" {
 			require.Contains(t, reply, " 431 ")
 		}
