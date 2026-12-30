@@ -400,9 +400,23 @@ func (s *stream) dropLocked(err error) {
 	delete(s.c.flows, s.id)
 	if s.udp != nil {
 		delete(s.udp.flows, s.dst)
-	} else if !s.fin && s.c.lastID-s.id < 2*maxStreams {
+	} else if !s.fin {
 		if s.c.retired == nil {
 			s.c.retired = make(map[uint64]retiredStream)
+		}
+		if len(s.c.retired) >= 2*maxStreams {
+			var oldestID uint64
+			var oldest retiredStream
+			first := true
+			for id, rs := range s.c.retired {
+				if first || id < oldestID {
+					oldestID, oldest, first = id, rs, false
+				}
+			}
+			delete(s.c.retired, oldestID)
+			if oldest.limit > oldest.highest {
+				s.c.credit(oldest.limit - oldest.highest)
+			}
 		}
 		s.c.retired[s.id] = retiredStream{s.highest, s.lastCredit + streamWindow}
 	}

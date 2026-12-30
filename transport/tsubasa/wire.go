@@ -108,8 +108,13 @@ func parseStreamPacket(p []byte) (pn, back uint64, frames []streamFrame, own []b
 	return
 }
 
+const maxStreamFrames = 64
+
 func (r frameCursor) frames(dst []streamFrame, report bool) ([]streamFrame, error) {
 	for len(r) != 0 {
+		if len(dst) >= maxStreamFrames {
+			return nil, errStreamPacket
+		}
 		f := streamFrame{kind: r.octet()}
 		if report != (f.kind == frameTally || f.kind == frameGone) {
 			return nil, errStreamPacket

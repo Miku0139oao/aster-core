@@ -336,11 +336,14 @@ func (r *receiver) advance(w uint64) {
 }
 
 func (r *receiver) advanceNext() {
+	prev := r.next
 	for r.seen[r.next] {
 		delete(r.seen, r.next)
 		r.next++
 	}
-	r.pruneWhole()
+	if r.next != prev {
+		r.pruneWhole()
+	}
 }
 
 // pruneWhole 移除已完整、且末號低於 next 的條帶：next 本身已向對端表示
@@ -482,11 +485,11 @@ func (r *receiver) stripeAllowed(first, last uint64) bool {
 	if last >= r.floor+receiveSpan {
 		return false
 	}
-	at, found := r.locateStripe(first)
+	_, found := r.locateStripe(first)
 	if found {
 		return true
 	}
-	return at == 0 || len(r.stripes) < receiveStripes
+	return len(r.stripes) < receiveStripes
 }
 
 // memberFrame 掃描幀列表中的成員幀，回傳其條帶起點與成員下標。

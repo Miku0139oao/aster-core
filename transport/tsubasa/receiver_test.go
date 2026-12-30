@@ -561,12 +561,15 @@ func TestReceiverStripeLimitDropsNewest(t *testing.T) {
 	for i := 0; i < receiveStripes; i++ {
 		r.stripes = append(r.stripes, &receiveStripe{stripeSummary: stripeSummary{first: uint64(2 + i)}})
 	}
-	// 满员时只接收已有条带或比最老条带更靠前的条带，更新的按丢包处理。
+	// 满员时只接收已有条带，任何新条带（包括更靠前的）都按丢包处理，避免突破上限。
 	if r.stripeAllowed(uint64(2+receiveStripes), uint64(2+receiveStripes)) {
 		t.Fatal("accepted stripe beyond limit")
 	}
-	if !r.stripeAllowed(1, 1) || !r.stripeAllowed(uint64(2+receiveStripes-1), uint64(2+receiveStripes-1)) {
-		t.Fatal("rejected older or existing stripe")
+	if r.stripeAllowed(1, 1) {
+		t.Fatal("accepted older stripe beyond limit")
+	}
+	if !r.stripeAllowed(uint64(2+receiveStripes-1), uint64(2+receiveStripes-1)) {
+		t.Fatal("rejected existing stripe")
 	}
 }
 
