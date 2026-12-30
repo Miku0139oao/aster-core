@@ -470,13 +470,44 @@ func newSessionIntentTestConfig() *ProtocolConfig {
 	return cfg
 }
 
+func newTestTCPPair(t *testing.T) (net.Conn, net.Conn) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	accepted := make(chan net.Conn, 1)
+	acceptErr := make(chan error, 1)
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			acceptErr <- err
+			return
+		}
+		accepted <- conn
+	}()
+
+	clientConn, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	t.Cleanup(func() { _ = clientConn.Close() })
+
+	select {
+	case serverConn := <-accepted:
+		t.Cleanup(func() { _ = serverConn.Close() })
+		return serverConn, clientConn
+	case err := <-acceptErr:
+		t.Fatalf("accept: %v", err)
+		return nil, nil
+	}
+}
+
 func TestReadServerSessionBoundedByHandshakeTimeout(t *testing.T) {
 	t.Run("kip", func(t *testing.T) {
-		serverConn, clientConn := net.Pipe()
-		t.Cleanup(func() {
-			_ = serverConn.Close()
-			_ = clientConn.Close()
-		})
+		serverConn, clientConn := newTestTCPPair(t)
 		serverCfg := newSessionIntentTestConfig()
 		clientCfg := newSessionIntentTestConfig()
 
@@ -561,11 +592,7 @@ func TestReadServerSessionBoundedByHandshakeTimeout(t *testing.T) {
 }
 
 func TestReadServerSessionClearsDeadlineAfterIntent(t *testing.T) {
-	serverConn, clientConn := net.Pipe()
-	t.Cleanup(func() {
-		_ = serverConn.Close()
-		_ = clientConn.Close()
-	})
+	serverConn, clientConn := newTestTCPPair(t)
 	serverCfg := newSessionIntentTestConfig()
 	clientCfg := newSessionIntentTestConfig()
 

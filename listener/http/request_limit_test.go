@@ -83,7 +83,15 @@ func requireConnEnded(t *testing.T, br *bufio.Reader, done <-chan struct{}) stri
 	t.Helper()
 	reply, err := io.ReadAll(br)
 	var netErr net.Error
-	require.False(t, errors.As(err, &netErr) && netErr.Timeout(), "the proxy left the connection open")
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		proxyExited := false
+		select {
+		case <-done:
+			proxyExited = true
+		default:
+		}
+		t.Fatalf("the proxy left the connection open (proxyExited=%v, replyLen=%d, reply=%q)", proxyExited, len(reply), string(reply))
+	}
 	select {
 	case <-done:
 	case <-time.After(2 * time.Second):
