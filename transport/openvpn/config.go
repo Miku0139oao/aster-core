@@ -59,6 +59,13 @@ type ClientConfig struct {
 	PingInterval time.Duration
 	PingRestart  time.Duration
 
+	// TransitionWindow is how long packets of the previous key epoch are still
+	// accepted after a rekey (OpenVPN --tran-window). It only applies when
+	// TransitionWindowSet is true, where zero drops the previous key at once;
+	// otherwise the OpenVPN default is used.
+	TransitionWindow    time.Duration
+	TransitionWindowSet bool
+
 	TLSCryptKey []byte
 	TLSAuthKey  []byte
 
@@ -323,6 +330,9 @@ func (c *ClientConfig) ValidateInstallScriptSubset() error {
 	}
 	if c.PingRestart < 0 {
 		return errors.New("openvpn ping restart must be positive")
+	}
+	if c.TransitionWindow < 0 {
+		return errors.New("openvpn transition window must be non-negative")
 	}
 	return nil
 }

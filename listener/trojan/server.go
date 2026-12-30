@@ -34,6 +34,11 @@ import (
 	"github.com/metacubex/tls"
 )
 
+// handshakeTimeout bounds how long a client may take to deliver the Trojan
+// request header. HTTP based transports use it a second time, for the first
+// request of a connection.
+var handshakeTimeout = N.HandshakeTimeout
+
 type Listener struct {
 	closed     atomic.Bool
 	config     LC.TrojanServer
@@ -105,8 +110,11 @@ func New(config LC.TrojanServer, lc C.InboundListenConfig, tunnel C.Tunnel, addi
 	}()
 
 	httpServer := http.Server{
-		IdleTimeout: 30 * time.Second,
-		Protocols:   new(http.Protocols),
+		// No read or write timeout: a single request carries a whole session.
+		ReadHeaderTimeout: N.ReadHeaderTimeout,
+		IdleTimeout:       30 * time.Second,
+		ConnContext:       N.HandshakeConnContext(handshakeTimeout, nil),
+		Protocols:         new(http.Protocols),
 	}
 	tlsConfig := &tls.Config{Time: ntp.Now}
 	var shadowTLSBuilder *shadowtls.Builder
@@ -191,12 +199,16 @@ func New(config LC.TrojanServer, lc C.InboundListenConfig, tunnel C.Tunnel, addi
 		httpMux.HandleFunc(config.WsPath, func(w http.ResponseWriter, r *http.Request) {
 			conn, err := mihomoVMess.StreamUpgradedWebsocketConn(w, r)
 			if err != nil {
-				http.Error(w, err.Error(), 500)
+				status := http.StatusInternalServerError
+				if errors.Is(err, mihomoVMess.ErrNotWebSocketUpgrade) {
+					status = http.StatusBadRequest
+				}
+				http.Error(w, err.Error(), status)
 				return
 			}
 			created.HandleConn(conn, tunnel, additions...)
 		})
-		httpServer.Handler = httpMux
+		httpServer.Handler = limitRequestBody(httpMux)
 		httpServer.Protocols.SetHTTP1(true)
 		tlsConfig.NextProtos = append(tlsConfig.NextProtos, "http/1.1")
 	}
@@ -219,7 +231,13 @@ func New(config LC.TrojanServer, lc C.InboundListenConfig, tunnel C.Tunnel, addi
 		httpServer.Protocols.SetUnencryptedHTTP2(true)
 		tlsConfig.NextProtos = append([]string{"h2"}, tlsConfig.NextProtos...) // h2 must before http/1.1
 	}
-	if httpServer.Handler != nil {
+	if handler := httpServer.Handler; handler != nil {
+		httpServer.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			// The transport is up. HandleConn sets its own deadline for the
+			// Trojan request inside of it.
+			N.FinishHandshake(r.Context())
+			handler.ServeHTTP(w, r)
+		})
 		sl.httpServer = &httpServer
 	}
 
@@ -270,6 +288,20 @@ func New(config LC.TrojanServer, lc C.InboundListenConfig, tunnel C.Tunnel, addi
 	return sl, nil
 }
 
+// limitRequestBody bounds how long a request to handler may take to deliver its
+// body. The HTTP/1 server reads what handler leaves of the body, and at that
+// point neither the handshake timer nor the header timeout applies any more. The
+// server replaces the deadline before the next request and when a connection is
+// upgraded.
+func limitRequestBody(handler http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Body != http.NoBody {
+			_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(handshakeTimeout))
+		}
+		handler.ServeHTTP(w, r)
+	})
+}
+
 func (l *Listener) Close() error {
 	l.closeOnce.Do(func() {
 		l.closed.Store(true)
@@ -300,9 +332,11 @@ func (l *Listener) AddrList() (addrList []net.Addr) {
 
 func (l *Listener) HandleConn(conn net.Conn, tunnel C.Tunnel, additions ...inbound.Addition) {
 	defer conn.Close()
+	finishHandshake := N.SetHandshakeDeadline(conn, handshakeTimeout)
 
 	if l.pickCipher != nil {
 		conn = l.pickCipher.StreamConn(conn)
+		conn = N.NewDeadlineConn(conn) // embed ss can't handle readDeadline correctly
 	}
 
 	var key [trojan.KeyLength]byte
@@ -324,10 +358,14 @@ func (l *Listener) HandleConn(conn net.Conn, tunnel C.Tunnel, additions ...inbou
 		return
 	}
 
-	l.handleConn(false, conn, tunnel, additions...)
+	l.handleConn(false, conn, finishHandshake, tunnel, additions...)
 }
 
-func (l *Listener) handleConn(inMux bool, conn net.Conn, tunnel C.Tunnel, additions ...inbound.Addition) {
+// handleConn reads the request that follows the key and serves it.
+// finishHandshake is called once the request is complete and before anything is
+// relayed. It is nil for streams inside a mux connection, which has already
+// finished its handshake.
+func (l *Listener) handleConn(inMux bool, conn net.Conn, finishHandshake func(), tunnel C.Tunnel, additions ...inbound.Addition) {
 	if inMux {
 		defer conn.Close()
 	}
@@ -357,6 +395,7 @@ func (l *Listener) handleConn(inMux bool, conn net.Conn, tunnel C.Tunnel, additi
 			// log.Warnln("read crlf error: %s", err.Error())
 			return
 		}
+		finishHandshake()
 	}
 
 	switch command {
@@ -405,7 +444,7 @@ func (l *Listener) handleConn(inMux bool, conn net.Conn, tunnel C.Tunnel, additi
 			if err != nil {
 				return
 			}
-			go l.handleConn(true, stream, tunnel, additions...)
+			go l.handleConn(true, stream, nil, tunnel, additions...)
 		}
 	}
 }

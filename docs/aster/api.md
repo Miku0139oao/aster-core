@@ -160,9 +160,39 @@ GET /api/admin/users/{id}
 
 單一 user response 會包含 credential 及 eligible subscription URL。此 endpoint 的輸出應視為敏感資料。
 
+回應有 `subscription_url`，或是說明為什麼沒有網址的 `subscription_url_unavailable`，兩者只會出現一個。建立、更新、重設流量的回應也一樣；使用者列表兩者都沒有。
+
+| 代碼 | 意義 |
+| --- | --- |
+| `no_public_base_url` | 沒有設定 `aster.public-base-url` |
+| `user_disabled` | 使用者已停用 |
+| `not_managed` | 入站沒有在執行，或不是由 Aster 管理 |
+| `unsupported_protocol` | 分享連結無法表示這個入站的協定或傳輸方式，例如使用進階 XHTTP 設定 |
+| `unsupported_security` | 分享連結無法表示這個入站的安全層，例如 ShadowTLS、ResTLS、JLS，或 AnyTLS 既沒有憑證也沒有 REALITY |
+| `no_port` | 入站沒有可用的埠 |
+
+## Revision
+
+每個 listener 有自己的 `revision`，每次變更都會增加，但不保證只加一，請不要自行推算。
+
+- **建立使用者、重設流量、輪替訂閱：** 可以省略。省略時使用入站目前的 revision，遇到衝突會自動重試最多 3 次，仍衝突才回 `409`。
+- **更新與刪除使用者：** 必填，避免蓋掉別人的修改。缺少時回 `400`，訊息會指出可以從 `GET /api/admin/inbounds` 讀取。
+- 有帶時嚴格比對，不會重試；0 或負數一律回 `400`。
+
 ## Create VLESS user
 
-先從 `/inbounds` 取得 revision：
+最短的建立方式：
+
+```sh
+curl \
+  -X POST \
+  -H "Authorization: Bearer $ASTER_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"inbound": "edge-vless", "name": "alice"}' \
+  "$ASTER_API/api/admin/users"
+```
+
+也可以自己指定 credential，並帶上 `revision` 做嚴格比對：
 
 ```sh
 curl \
@@ -226,7 +256,7 @@ curl \
   "$ASTER_API/api/admin/users/user-id?revision=6"
 ```
 
-成功回傳 `204 No Content`。
+`revision` 必填。成功回傳 `204 No Content`。
 
 ## Reset traffic
 
@@ -234,12 +264,10 @@ curl \
 curl \
   -X POST \
   -H "Authorization: Bearer $ASTER_TOKEN" \
-  -H "Content-Type: application/json" \
-  -d '{"revision": 6}' \
   "$ASTER_API/api/admin/users/user-id/reset-traffic"
 ```
 
-回傳更新後 user view。
+可以完全不帶 body；要嚴格比對時帶 `{"revision": 6}`。回傳更新後 user view。
 
 ## Rotate subscription
 
@@ -247,10 +275,10 @@ curl \
 curl \
   -X POST \
   -H "Authorization: Bearer $ASTER_TOKEN" \
-  -H "Content-Type: application/json" \
-  -d '{"revision": 7}' \
   "$ASTER_API/api/admin/users/user-id/rotate-subscription"
 ```
+
+可以完全不帶 body；要嚴格比對時帶 `{"revision": 7}`。
 
 ```json
 {
@@ -259,7 +287,7 @@ curl \
 }
 ```
 
-舊 token 立即失效。
+舊 token 立即失效。輪替成功但使用者沒有訂閱網址時仍回 `200`，`subscription_url` 是空字串，原因在 `subscription_url_unavailable`。
 
 ## Subscription endpoint
 
@@ -270,10 +298,12 @@ HEAD /sub/aster/{token}
 
 - 不使用 Bearer token。
 - Token 必須不可預測。
-- 回應 `text/plain; charset=utf-8`。
-- Body 是 Base64 編碼的單一 proxy share link。
+- 不帶 `format` 時，回應 `text/plain; charset=utf-8`，body 是 Base64 編碼的單一 proxy share link。
+- `?format=clash` 回傳 `text/yaml; charset=utf-8`，內容是只有 `proxies` 的 YAML，可以直接當作 proxy provider 的網址。
+- 未知的 `format` 回 `400`；無效、停用或不 eligible user 等其他失敗一律回 `404`，不說明原因。
+- 成功時附上 `Subscription-Userinfo: upload=1024; download=4096`（目前用量，單位 byte）與 `Profile-Title: base64:YWxpY2U=`（使用者名稱）。Aster 沒有額度與到期日，所以不送 `total` 與 `expire`。
 - 帶 `Cache-Control: no-store`。
-- 無效、停用或不 eligible user 回傳 `404`。
+- `HEAD` 的標頭與 `GET` 相同，包含 `Content-Length`。
 
 ## Status codes
 
@@ -282,19 +312,27 @@ HEAD /sub/aster/{token}
 | `200` | 成功 |
 | `201` | User 建立成功 |
 | `204` | 刪除成功 |
-| `400` | JSON、欄位、credential 或 revision 無效 |
+| `400` | JSON、欄位、credential、revision 或訂閱 `format` 無效；更新與刪除缺少 revision |
 | `401` | Aster Bearer token 無效 |
 | `403` | Same-origin 檢查失敗 |
-| `404` | Aster 未啟用、資源不存在或 subscription 不 eligible |
+| `404` | Aster 未啟用、Controller 位址不提供 Admin API、資源不存在或 subscription 不 eligible |
 | `409` | Revision/store generation conflict |
 | `413` | Request body 超過 1 MiB |
 | `500` | Store、runtime apply 或內部錯誤 |
 
+Revision 衝突的 `409` 回應附上目前的 revision：
+
+```json
+{"message": "aster revision conflict: expected 4, current 5", "current_revision": 5}
+```
+
+狀態檔本身的衝突沒有 `current_revision`，因為換 revision 無法解決。
+
 ## 面板實作建議
 
 1. 先讀 `/inbounds` 與 `/users`。
-2. 每次 mutation 使用畫面最後讀到的 listener revision。
-3. 遇到 409 重新讀取並提示使用者合併變更。
+2. 更新與刪除使用畫面最後讀到的 listener revision；建立、重設流量與輪替訂閱可以省略。
+3. 遇到 409 重新讀取並提示使用者合併變更；`current_revision` 是目前的 revision。
 4. List view 不依賴 credentials；只有編輯單一 user 時才呼叫 GET one。
 5. 不把 Aster token 寫入 URL、localStorage 或前端 bundle。
 6. 管理端透過同 origin backend/BFF 呼叫 API。

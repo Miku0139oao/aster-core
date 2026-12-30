@@ -110,24 +110,18 @@ func New(config LC.ShadowQuicServer, lc C.InboundListenConfig, tunnel C.Tunnel, 
 		}
 		return inner.HandleUdp(tunnel, network, address, config.JLSUpstream.Proxy)
 	}
-	quicVersions, _, getVersionNegotiationProfile, err := shadowquic.ResolveQUICVersionProfile(
-		config.QUICVersions,
-		config.JLSUpstream.Addr,
-		config.JLSUpstream.QUICVersionProbe,
-		jlsPacketDialer,
-		log.Warnln,
-	)
-	if err != nil {
-		return nil, err
-	}
-	// Newer jls-quic-go forwards unsupported versions to the camouflage
-	// upstream itself, so the local VN profile hook is gone. Apply a probed
-	// profile to Config.Versions so authenticated JLS clients are still
-	// accepted locally.
-	if getVersionNegotiationProfile != nil {
-		if probed, _ := getVersionNegotiationProfile(); len(probed) > 0 {
-			quicVersions = probed
+	// jls-quic-go forwards packets with any version missing from this list to
+	// the camouflage upstream, which negotiates it itself. The list only has to
+	// cover authenticated clients.
+	quicVersions := shadowquic.DefaultQUICVersions()
+	if len(config.QUICVersions) > 0 {
+		quicVersions, _, err = shadowquic.ParseQUICVersionProfile(config.QUICVersions)
+		if err != nil {
+			return nil, err
 		}
+	}
+	if config.JLSUpstream.QUICVersionProbe {
+		log.Warnln("ShadowQuic[%s] jls-upstream.quic-version-probe is no longer needed and is ignored", config.Listen)
 	}
 
 	quicConfig := &quic.Config{

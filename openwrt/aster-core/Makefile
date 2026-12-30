@@ -5,13 +5,16 @@ include $(TOPDIR)/rules.mk
 #   ASTER_CORE_GO_TAGS=no_tailscale  keep TUN but drop Tailscale
 #   ASTER_CORE_LOW_MEMORY=1      add the with_low_memory build tag
 #   ASTER_CORE_UPX=0             skip UPX packing (strip only; image maps file-backed)
+#   ASTER_CORE_VERSION=<string>  version reported by the binary. Defaults to
+#                                alpha-main-<commit> when PKG_SOURCE_VERSION is a
+#                                full commit ID, alpha-openwrt-<PKG_VERSION> otherwise
 ASTER_CORE_GO_TAGS ?= with_gvisor
 ASTER_CORE_LOW_MEMORY ?= 0
 ASTER_CORE_UPX ?= 1
 
 PKG_NAME:=aster-core
-PKG_VERSION:=1.14.514
-PKG_RELEASE:=4
+PKG_VERSION:=2026.12.27
+PKG_RELEASE:=1
 
 PKG_SOURCE:=$(PKG_NAME)-$(PKG_VERSION).tar.gz
 PKG_SOURCE_SUBDIR:=$(PKG_NAME)-$(PKG_VERSION)
@@ -25,24 +28,29 @@ PKG_LICENSE_FILES:=LICENSE
 PKG_MAINTAINER:=Miku0139oao
 
 ifeq ($(strip $(ASTER_CORE_UPX)),1)
-PKG_BUILD_DEPENDS:=golang/host upx/host
+PKG_BUILD_DEPENDS:=golang1.27/host upx/host
 else
-PKG_BUILD_DEPENDS:=golang/host
+PKG_BUILD_DEPENDS:=golang1.27/host
 endif
 PKG_BUILD_PARALLEL:=1
 PKG_BUILD_FLAGS:=no-mips16
 
-# The recipe follows PKG_SOURCE_VERSION (main by default) instead of a tagged
-# release, so embed an alpha- prefixed version: the core updater's auto channel
-# routes alpha builds to the prerelease feed and never treats the opkg-managed
-# binary as a valid stable semver release.
-PKG_BUILD_VERSION:=alpha-$(PKG_SOURCE_VERSION)-r$(PKG_RELEASE)
 PKG_BUILD_DIR:=$(BUILD_DIR)/$(PKG_NAME)-$(PKG_VERSION)
 PKG_BUILD_TIME:=$(shell date -u -Iseconds)
 
+# The packed source has no .git, so the commit can only come from a pinned
+# PKG_SOURCE_VERSION. It says nothing about a local source tree.
+ASTER_CORE_COMMIT:=
 ifneq ($(ASTER_CORE_LOCAL_SOURCE),)
   USE_SOURCE_DIR:=$(ASTER_CORE_LOCAL_SOURCE)
+else
+  ASTER_CORE_COMMIT:=$(shell echo '$(PKG_SOURCE_VERSION)' | sed -nE 's/^([0-9a-f]{7})[0-9a-f]{33}$$/\1/p')
 endif
+
+# The recipe follows PKG_SOURCE_VERSION instead of a tagged release. Keep the
+# alpha- prefix: the auto channel of the core updater then selects the prerelease
+# and never takes this binary for a stable release.
+ASTER_CORE_VERSION ?= $(if $(ASTER_CORE_COMMIT),alpha-main-$(ASTER_CORE_COMMIT),alpha-openwrt-$(PKG_VERSION))
 
 GO_PKG:=github.com/Miku0139oao/aster-core
 GO_PKG_BUILD_PKG:=$(GO_PKG)
@@ -51,7 +59,7 @@ GO_PKG_TAGS:=$(strip $(ASTER_CORE_GO_TAGS))
 ifeq ($(strip $(ASTER_CORE_LOW_MEMORY)),1)
 GO_PKG_TAGS:=$(strip $(GO_PKG_TAGS) with_low_memory)
 endif
-GO_PKG_LDFLAGS_X:=$(GO_PKG)/constant.Version=$(PKG_BUILD_VERSION) $(GO_PKG)/constant.BuildTime=$(PKG_BUILD_TIME)
+GO_PKG_LDFLAGS_X:=$(GO_PKG)/constant.Version=$(ASTER_CORE_VERSION) $(GO_PKG)/constant.BuildTime=$(PKG_BUILD_TIME)
 
 include $(INCLUDE_DIR)/package.mk
 include $(TOPDIR)/feeds/packages/lang/golang/golang-package.mk

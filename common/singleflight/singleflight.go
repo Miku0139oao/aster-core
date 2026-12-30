@@ -68,6 +68,9 @@ type call[T any] struct {
 	// they may still be updated after the WaitGroup is done.
 	dups  int
 	chans []chan<- Result[T]
+
+	// done is set with the singleflight mutex held once val and err are final.
+	done bool
 }
 
 // Group represents a class of work and forms a namespace in
@@ -161,6 +164,7 @@ func (g *Group[T]) doCall(c *call[T], key string, fn func() (T, error)) (shared 
 
 		g.mu.Lock()
 		defer g.mu.Unlock()
+		c.done = true
 		shared = c.dups > 0
 		c.wg.Done()
 		if g.m[key] == c && (!g.StoreResult || c.err != nil) {
@@ -222,6 +226,19 @@ func (g *Group[T]) Forget(key string) {
 	g.mu.Lock()
 	delete(g.m, key)
 	g.mu.Unlock()
+}
+
+// Retain drops the stored results whose key keep rejects. Calls that are still
+// in flight are left alone, and keep is not asked about them. keep runs with the
+// group locked, so it must not use the group.
+func (g *Group[T]) Retain(keep func(key string) bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for key, c := range g.m {
+		if c.done && !keep(key) {
+			delete(g.m, key)
+		}
+	}
 }
 
 func (g *Group[T]) Reset() {

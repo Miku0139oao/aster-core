@@ -377,7 +377,7 @@ rule-providers:
 - `path` 應使用 home 下的獨立檔案，避免 providers 互相覆寫。
 - `interval` 單位是秒。
 - `proxy` 控制 provider 下載走哪個 outbound／group；若設成 `PROXY`，必須確保啟動時 proxy 已可用。
-- `size-limit` 可限制不可信或異常回應的最大尺寸。
+- `size-limit` 可限制不可信或異常回應的最大尺寸（bytes）；不設定時上限是 64 MiB，`with_low_memory` 版本是 16 MiB。
 - MRS 只支援 `domain` 與 `ipcidr`，不支援 `classical`。
 
 YAML provider 需要頂層 `payload:`（也支援 `rules:`）；text provider 則是一行一項。MRS 是二進位格式，可用 Aster 轉換：
@@ -686,7 +686,7 @@ HTTP CONNECT 主要處理 TCP。UDP 應用需要：
 
 ### Provider 更新後規則沒有改變
 
-- 檢查 `/providers/rules` 的 `updatedAt`、`ruleCount` 與 format。
+- 檢查 `/providers/rules` 的 `updatedAt`、`ruleCount` 與 format；最近一次載入失敗時會多一個 `lastError` 說明原因，載入成功後消失。
 - HTTP 回應可能不是預期 YAML/text/MRS。
 - YAML 缺少 `payload:`／`rules:`。
 - `behavior` 與資料內容不符。

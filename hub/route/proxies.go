@@ -3,11 +3,8 @@ package route
 import (
 	"context"
 	"fmt"
-	"strconv"
-	"time"
 
 	"github.com/Miku0139oao/aster-core/adapter/outboundgroup"
-	"github.com/Miku0139oao/aster-core/common/utils"
 	"github.com/Miku0139oao/aster-core/component/profile/cachefile"
 	C "github.com/Miku0139oao/aster-core/constant"
 	"github.com/Miku0139oao/aster-core/tunnel"
@@ -101,25 +98,16 @@ func updateProxy(w http.ResponseWriter, r *http.Request) {
 }
 
 func getProxyDelay(w http.ResponseWriter, r *http.Request) {
-	query := r.URL.Query()
-	url := query.Get("url")
-	timeout, err := strconv.ParseInt(query.Get("timeout"), 10, 16)
-	if err != nil {
+	url, timeout, expectedStatus, invalid := parseDelayQuery(r)
+	if invalid != nil {
 		render.Status(r, http.StatusBadRequest)
-		render.JSON(w, r, ErrBadRequest)
-		return
-	}
-
-	expectedStatus, err := utils.NewUnsignedRanges[uint16](query.Get("expected"))
-	if err != nil {
-		render.Status(r, http.StatusBadRequest)
-		render.JSON(w, r, ErrBadRequest)
+		render.JSON(w, r, invalid)
 		return
 	}
 
 	proxy := r.Context().Value(CtxKeyProxy).(C.Proxy)
 
-	ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond*time.Duration(timeout))
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
 	delay, err := proxy.URLTest(ctx, url, expectedStatus)
@@ -131,11 +119,7 @@ func getProxyDelay(w http.ResponseWriter, r *http.Request) {
 
 	if err != nil || delay == 0 {
 		render.Status(r, http.StatusServiceUnavailable)
-		if err != nil && delay != 0 {
-			render.JSON(w, r, err)
-		} else {
-			render.JSON(w, r, newError("An error occurred in the delay test"))
-		}
+		render.JSON(w, r, delayTestError(url, err))
 		return
 	}
 
@@ -153,5 +137,5 @@ func unfixedProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	render.Status(r, http.StatusBadRequest)
-	render.JSON(w, r, ErrBadRequest)
+	render.JSON(w, r, newErrorDetail(ErrBadRequest.Message, "only URLTest and Fallback groups have a fixed proxy to clear; a Selector always keeps its selection"))
 }

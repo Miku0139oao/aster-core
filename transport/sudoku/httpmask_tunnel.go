@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"strings"
+	"time"
 
 	"github.com/Miku0139oao/aster-core/transport/sudoku/obfs/httpmask"
 )
@@ -68,6 +69,8 @@ func newHTTPMaskTunnelServer(cfg *ProtocolConfig, passThroughOnReject bool) *HTT
 				),
 				// When upstream fallback is enabled, preserve rejected HTTP requests for the caller.
 				PassThroughOnReject: passThroughOnReject,
+				// Keep unfinished sessions at least as long as ServerHandshake may take on them.
+				HandshakeTimeout: time.Duration(cfg.HandshakeTimeoutSeconds) * time.Second,
 			})
 		}
 	}

@@ -1,0 +1,5 @@
+# Only the scripts belong in the build context; config/ and .env hold secrets.
+**
+!file-name.sh
+!fetch-geodata.sh
+!entrypoint.sh

@@ -1,13 +1,13 @@
 package route
 
 import (
-	"encoding/base64"
 	"errors"
+	"io"
 	"net"
 	"net/url"
 	"runtime"
-	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	asterManager "github.com/Miku0139oao/aster-core/component/aster"
@@ -20,6 +20,10 @@ import (
 	"github.com/metacubex/http"
 )
 
+// asterAdminUnavailableWarning is logged when Aster is enabled but a controller
+// address must not serve its admin API.
+const asterAdminUnavailableWarning = "Aster admin API is not available on external-controller because the address is plaintext and not loopback; use external-controller-tls or external-controller-unix, or bind external-controller to 127.0.0.1"
+
 var asterStartedAt = time.Now()
 
 type asterUserInput struct {
@@ -29,7 +33,8 @@ type asterUserInput struct {
 	Password *string `json:"password"`
 	Flow     *string `json:"flow"`
 	Enabled  *bool   `json:"enabled"`
-	Revision int64   `json:"revision"`
+	// Revision is nil when the client did not send one.
+	Revision *int64 `json:"revision"`
 }
 
 type asterUserView struct {
@@ -50,6 +55,9 @@ type asterUserView struct {
 	Revision          int64  `json:"revision"`
 	AppliedRevision   int64  `json:"applied_revision"`
 	SubscriptionURL   string `json:"subscription_url,omitempty"`
+	// SubscriptionURLUnavailable explains a missing SubscriptionURL. The user list
+	// has neither.
+	SubscriptionURLUnavailable asterManager.SubscriptionUnavailableReason `json:"subscription_url_unavailable,omitempty"`
 }
 
 type asterInboundSummary struct {
@@ -70,6 +78,7 @@ func addAsterRoutes(router chi.Router, policy asterRoutePolicy) {
 	router.Get("/sub/aster/{token}", getAsterSubscription)
 	router.Head("/sub/aster/{token}", getAsterSubscription)
 	if !policy.adminAllowed {
+		router.HandleFunc("/api/admin/*", asterAdminUnavailableHandler())
 		return
 	}
 	router.Group(func(router chi.Router) {
@@ -89,12 +98,35 @@ func addAsterRoutes(router chi.Router, policy asterRoutePolicy) {
 	})
 }
 
+// asterAdminUnavailableHandler answers in place of the admin API on a router that
+// must not serve it, and logs the reason once per router. Aster can also be
+// enabled after the router was built, in which case the first request logs it.
+func asterAdminUnavailableHandler() http.HandlerFunc {
+	var once sync.Once
+	warn := func() {
+		if asterManager.Default.Enabled() {
+			once.Do(func() { log.Warnln(asterAdminUnavailableWarning) })
+		}
+	}
+	warn()
+	return func(writer http.ResponseWriter, request *http.Request) {
+		warn()
+		writer.Header().Set("Cache-Control", "no-store")
+		writeAsterAdminNotFound(writer, request)
+	}
+}
+
+func writeAsterAdminNotFound(writer http.ResponseWriter, request *http.Request) {
+	render.Status(request, http.StatusNotFound)
+	render.JSON(writer, request, ErrNotFound)
+}
+
 func asterAdminMiddleware(secure bool) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 			writer.Header().Set("Cache-Control", "no-store")
 			if !asterManager.Default.Enabled() {
-				http.NotFound(writer, request)
+				writeAsterAdminNotFound(writer, request)
 				return
 			}
 			if !sameOriginAsterRequest(request, secure) {
@@ -220,9 +252,7 @@ func getAsterUser(writer http.ResponseWriter, request *http.Request) {
 		writeAsterManagerError(writer, request, err)
 		return
 	}
-	view := makeAsterUserView(user, revision, asterUserConnections(user), true)
-	view.SubscriptionURL, _ = asterManager.Default.SubscriptionURL(user.ID)
-	render.JSON(writer, request, view)
+	render.JSON(writer, request, makeAsterSingleUserView(user, revision, asterUserConnections(user)))
 }
 
 func createAsterUser(writer http.ResponseWriter, request *http.Request) {
@@ -230,20 +260,25 @@ func createAsterUser(writer http.ResponseWriter, request *http.Request) {
 	if !ok {
 		return
 	}
-	name := ""
-	if input.Name != nil {
-		name = *input.Name
+	createInput := asterManager.CreateUserInput{
+		Inbound: input.Inbound, Name: stringValue(input.Name), UUID: stringValue(input.UUID),
+		Password: stringValue(input.Password), Flow: stringValue(input.Flow), Enabled: input.Enabled,
 	}
-	created, revision, err := asterManager.Default.CreateUser(asterManager.CreateUserInput{
-		Inbound: input.Inbound, Name: name, UUID: stringValue(input.UUID), Password: stringValue(input.Password),
-		Flow: stringValue(input.Flow), Enabled: input.Enabled,
-	}, input.Revision)
+	var (
+		created  asterManager.User
+		revision int64
+	)
+	err := mutateAsterListener(input.Revision, func() (int64, error) {
+		return currentAsterInboundRevision(input.Inbound)
+	}, func(expected int64) (err error) {
+		created, revision, err = asterManager.Default.CreateUser(createInput, expected)
+		return err
+	})
 	if err != nil {
 		writeAsterManagerError(writer, request, err)
 		return
 	}
-	view := makeAsterUserView(created, revision, 0, true)
-	view.SubscriptionURL, _ = asterManager.Default.SubscriptionURL(created.ID)
+	view := makeAsterSingleUserView(created, revision, 0)
 	render.Status(request, http.StatusCreated)
 	render.JSON(writer, request, view)
 }
@@ -253,16 +288,20 @@ func updateAsterUser(writer http.ResponseWriter, request *http.Request) {
 	if !ok {
 		return
 	}
+	// Filling in the revision here could overwrite a change the client has not
+	// seen, so it stays mandatory.
+	if input.Revision == nil {
+		writeAsterError(writer, request, http.StatusBadRequest, errAsterRevisionRequired.Error())
+		return
+	}
 	updated, revision, err := asterManager.Default.UpdateUser(chi.URLParam(request, "id"), asterManager.UpdateUserInput{
 		Name: input.Name, UUID: input.UUID, Password: input.Password, Flow: input.Flow, Enabled: input.Enabled,
-	}, input.Revision)
+	}, *input.Revision)
 	if err != nil {
 		writeAsterManagerError(writer, request, err)
 		return
 	}
-	view := makeAsterUserView(updated, revision, asterUserConnections(updated), true)
-	view.SubscriptionURL, _ = asterManager.Default.SubscriptionURL(updated.ID)
-	render.JSON(writer, request, view)
+	render.JSON(writer, request, makeAsterSingleUserView(updated, revision, asterUserConnections(updated)))
 }
 
 func deleteAsterUser(writer http.ResponseWriter, request *http.Request) {
@@ -279,55 +318,26 @@ func deleteAsterUser(writer http.ResponseWriter, request *http.Request) {
 }
 
 func resetAsterUserTraffic(writer http.ResponseWriter, request *http.Request) {
-	input, ok := decodeAsterUserInput(writer, request)
+	input, ok := decodeOptionalAsterUserInput(writer, request)
 	if !ok {
 		return
 	}
-	user, revision, err := asterManager.Default.ResetTraffic(chi.URLParam(request, "id"), input.Revision)
+	userID := chi.URLParam(request, "id")
+	var (
+		user     asterManager.User
+		revision int64
+	)
+	err := mutateAsterListener(input.Revision, func() (int64, error) {
+		return currentAsterUserRevision(userID)
+	}, func(expected int64) (err error) {
+		user, revision, err = asterManager.Default.ResetTraffic(userID, expected)
+		return err
+	})
 	if err != nil {
 		writeAsterManagerError(writer, request, err)
 		return
 	}
-	view := makeAsterUserView(user, revision, asterUserConnections(user), true)
-	view.SubscriptionURL, _ = asterManager.Default.SubscriptionURL(user.ID)
-	render.JSON(writer, request, view)
-}
-
-func rotateAsterSubscription(writer http.ResponseWriter, request *http.Request) {
-	input, ok := decodeAsterUserInput(writer, request)
-	if !ok {
-		return
-	}
-	_, revision, err := asterManager.Default.RotateSubscription(chi.URLParam(request, "id"), input.Revision)
-	if err != nil {
-		writeAsterManagerError(writer, request, err)
-		return
-	}
-	url, err := asterManager.Default.SubscriptionURL(chi.URLParam(request, "id"))
-	if err != nil {
-		writeAsterManagerError(writer, request, err)
-		return
-	}
-	render.JSON(writer, request, render.M{"revision": revision, "subscription_url": url})
-}
-
-func getAsterSubscription(writer http.ResponseWriter, request *http.Request) {
-	writer.Header().Set("Cache-Control", "no-store")
-	token := chi.URLParam(request, "token")
-	link, err := asterManager.Default.SubscriptionLink(token)
-	if err != nil {
-		if !errors.Is(err, asterManager.ErrNotFound) {
-			log.Warnln("Build Aster subscription failed: %s", err)
-		}
-		http.NotFound(writer, request)
-		return
-	}
-	body := base64.StdEncoding.EncodeToString([]byte(link))
-	writer.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	writer.Header().Set("Content-Length", strconv.Itoa(len(body)))
-	if request.Method == http.MethodGet {
-		_, _ = writer.Write([]byte(body))
-	}
+	render.JSON(writer, request, makeAsterSingleUserView(user, revision, asterUserConnections(user)))
 }
 
 func asterInboundSummaries() ([]asterInboundSummary, error) {
@@ -394,6 +404,16 @@ func makeAsterUserView(user asterManager.User, revision int64, connections int, 
 	return view
 }
 
+// makeAsterSingleUserView is the view of a response about one user. Besides the
+// credentials it has the subscription address or the reason why there is none.
+func makeAsterSingleUserView(user asterManager.User, revision int64, connections int) asterUserView {
+	view := makeAsterUserView(user, revision, connections, true)
+	status := asterSubscriptionStatus(user.ID)
+	view.SubscriptionURL = status.URL
+	view.SubscriptionURLUnavailable = status.Unavailable
+	return view
+}
+
 func asterActiveConnections() map[statistic.Principal]int {
 	return statistic.DefaultManager.ActiveConnectionsByPrincipal()
 }
@@ -402,9 +422,31 @@ func asterUserConnections(user asterManager.User) int {
 	return statistic.DefaultManager.ActiveConnections(statistic.Principal{Inbound: user.Inbound, UserID: user.ID})
 }
 
+// decodeAsterUserInput reads the JSON body of a mutation. A revision may be
+// missing, but one that is present must be valid. It answers the request itself
+// when it returns false.
 func decodeAsterUserInput(writer http.ResponseWriter, request *http.Request) (asterUserInput, bool) {
 	var input asterUserInput
-	if err := decodeRequestJSON(writer, request, &input); err != nil {
+	err := decodeRequestJSON(writer, request, &input)
+	return checkAsterUserInput(writer, request, input, err)
+}
+
+// decodeOptionalAsterUserInput is decodeAsterUserInput for actions that need no
+// field at all and therefore no body either.
+func decodeOptionalAsterUserInput(writer http.ResponseWriter, request *http.Request) (asterUserInput, bool) {
+	var input asterUserInput
+	err := decodeRequestJSON(writer, request, &input)
+	if errors.Is(err, io.EOF) {
+		err = nil
+	}
+	return checkAsterUserInput(writer, request, input, err)
+}
+
+func checkAsterUserInput(writer http.ResponseWriter, request *http.Request, input asterUserInput, err error) (asterUserInput, bool) {
+	if err == nil && input.Revision != nil && *input.Revision <= 0 {
+		err = errAsterRevisionInvalid
+	}
+	if err != nil {
 		if isRequestBodyTooLarge(err) {
 			writeAsterError(writer, request, http.StatusRequestEntityTooLarge, err.Error())
 			return asterUserInput{}, false
@@ -412,23 +454,7 @@ func decodeAsterUserInput(writer http.ResponseWriter, request *http.Request) (as
 		writeAsterError(writer, request, http.StatusBadRequest, err.Error())
 		return asterUserInput{}, false
 	}
-	if input.Revision <= 0 {
-		writeAsterError(writer, request, http.StatusBadRequest, "revision must be a positive integer")
-		return asterUserInput{}, false
-	}
 	return input, true
-}
-
-func asterRequestedRevision(request *http.Request) (int64, error) {
-	value := request.URL.Query().Get("revision")
-	if value == "" {
-		return 0, errors.New("revision is required")
-	}
-	revision, err := strconv.ParseInt(value, 10, 64)
-	if err != nil || revision <= 0 {
-		return 0, errors.New("revision must be a positive integer")
-	}
-	return revision, nil
 }
 
 func stringValue(value *string) string {
@@ -443,7 +469,7 @@ func writeAsterManagerError(writer http.ResponseWriter, request *http.Request, e
 	case errors.Is(err, asterManager.ErrDisabled), errors.Is(err, asterManager.ErrNotFound):
 		writeAsterError(writer, request, http.StatusNotFound, err.Error())
 	case errors.Is(err, asterManager.ErrConflict):
-		writeAsterError(writer, request, http.StatusConflict, err.Error())
+		writeAsterConflict(writer, request, err)
 	case errors.Is(err, asterManager.ErrInvalid):
 		writeAsterError(writer, request, http.StatusBadRequest, err.Error())
 	default:

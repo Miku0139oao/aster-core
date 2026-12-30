@@ -5,12 +5,46 @@ import (
 	"encoding/base64"
 	"io"
 	"net"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 )
 
 const handshakeTestPadding = "100-35-35"
+
+func TestGenerateKeyLengthErrorHidesValue(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		generate func(string) (string, string, string, error)
+		size     int
+	}{
+		{name: "mlkem768", generate: GenMLKEM768, size: MLKEM768SeedLength},
+		{name: "x25519", generate: GenX25519, size: X25519PrivateKeySize},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			encode := func(size int) string {
+				return base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{0x42}, size))
+			}
+			for _, size := range []int{tc.size / 2, tc.size - 1, tc.size + 1, tc.size * 2} {
+				value := encode(size)
+				secret, public, hash32, err := tc.generate(value)
+				if err == nil {
+					t.Fatalf("accepted a %d-byte value, want %d bytes", size, tc.size)
+				}
+				if strings.Contains(err.Error(), value) {
+					t.Fatalf("error for a %d-byte value repeats the value: %v", size, err)
+				}
+				if secret != "" || public != "" || hash32 != "" {
+					t.Fatalf("returned a key for a %d-byte value", size)
+				}
+			}
+			if _, _, _, err := tc.generate(encode(tc.size)); err != nil {
+				t.Fatalf("rejected a %d-byte value: %v", tc.size, err)
+			}
+		})
+	}
+}
 
 func x25519NFSKeys(t *testing.T) (priv, pub []byte) {
 	t.Helper()

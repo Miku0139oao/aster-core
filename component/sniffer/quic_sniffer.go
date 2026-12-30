@@ -22,6 +22,7 @@ import (
 	"github.com/Miku0139oao/aster-core/constant/sniffer"
 
 	"github.com/metacubex/quic-go/quicvarint"
+	singBuf "github.com/metacubex/sing/common/buf"
 )
 
 // Modified from https://github.com/v2fly/v2ray-core/blob/master/common/protocol/quic/sniff.go
@@ -40,6 +41,13 @@ const (
 	// rustls permits a 65,535-byte Handshake payload plus its four-byte header;
 	// covering that boundary case would exceed the shared 64 KiB sniffing budget.
 	maxCryptoStreamOffset = 64 * (1 << 10)
+
+	// maxQUICInitialPacketSize bounds one Initial packet, header included, that
+	// the sniffer decrypts. The scratch buffer also holds the header protection
+	// mask, so one AES block is reserved for it. The limit follows the buffer
+	// size of the build and stays far above Initial packets seen on real paths,
+	// which fit in the MTU.
+	maxQUICInitialPacketSize = singBuf.UDPBufferSize - aes.BlockSize
 )
 
 // RFC 9000 §19
@@ -350,6 +358,11 @@ func (q *quicPacketSender) readQUICPacket(b []byte, coalesced bool) (int, error)
 		// Skip coalesced 0-RTT and Handshake packets at their declared boundary.
 		return packetEnd, nil
 	}
+	if packetEnd > maxQUICInitialPacketSize {
+		// Ignore this Initial like one that fails authentication, and continue
+		// with the packets coalesced after it. Send still forwards the datagram.
+		return packetEnd, nil
+	}
 
 	cache := buf.NewPacket()
 	defer cache.Release()
@@ -451,14 +464,6 @@ func decryptQUICInitialPacket(b []byte, hdrLen, packetEnd int, key *quicInitialK
 
 	if key.hpBlock == nil || key.aead == nil {
 		return nil, -1, errNotQUIC
-	}
-
-	// The header-protection mask, the unprotected header and the plaintext are
-	// laid out back to back in cache. Reject a packet that would not fit instead
-	// of letting Extend panic on an oversized UDP datagram; the caller ignores
-	// this Initial and keeps walking the datagram.
-	if key.hpBlock.BlockSize()+packetEnd > cache.Cap() {
-		return nil, -1, errQUICDecryptionFailed
 	}
 
 	if hdrLen+4+16 > packetEnd {

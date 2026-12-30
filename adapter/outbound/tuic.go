@@ -29,6 +29,9 @@ type Tuic struct {
 	quicConfig *quic.Config
 	tlsConfig  *tls.Config
 	echConfig  *ech.Config
+	// echServerName is the name whose ECH config is looked up.
+	// Unlike tlsConfig.ServerName it stays set when disable-sni is on.
+	echServerName string
 }
 
 func (t *Tuic) Close() error {
@@ -118,9 +121,15 @@ func (t *Tuic) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (_
 }
 
 func (t *Tuic) dial(ctx context.Context) (quicConn *quic.Conn, err error) {
-	tlsConfig := t.tlsConfig.Clone()
-	if err = t.echConfig.ClientHandle(ctx, tlsConfig); err != nil {
-		return nil, err
+	tlsConfig := t.tlsConfig
+	if t.echConfig != nil {
+		tlsConfig = tlsConfig.Clone() // ClientHandle modifies the config, but t.tlsConfig is shared by concurrent dials
+		sni := tlsConfig.ServerName
+		tlsConfig.ServerName = t.echServerName
+		if err = t.echConfig.ClientHandle(ctx, tlsConfig); err != nil {
+			return nil, err
+		}
+		tlsConfig.ServerName = sni
 	}
 	_, quicConn, err = common.DialQuic(ctx, t.addr, t.DialOptions(), t.dialer, tlsConfig, t.quicConfig, t.option.ReduceRtt)
 	if err != nil {
@@ -261,10 +270,11 @@ func NewTuic(option TuicOption) (*Tuic, error) {
 			RoutingMark:  option.RoutingMark,
 			Prefer:       option.IPVersion,
 		}),
-		option:     &option,
-		quicConfig: quicConfig,
-		tlsConfig:  tlsConfig,
-		echConfig:  echConfig,
+		option:        &option,
+		quicConfig:    quicConfig,
+		tlsConfig:     tlsConfig,
+		echConfig:     echConfig,
+		echServerName: serverName,
 	}
 	t.dialer = option.NewDialer(t.DialOptions())
 

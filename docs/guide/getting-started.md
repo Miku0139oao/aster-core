@@ -6,7 +6,7 @@
 
 ## 系統需求
 
-- Go 1.27.4 或更新版本（從原始碼建置時）。
+- Go 1.27.5 或更新版本（從原始碼建置時）。
 - 一般 HTTP/SOCKS 使用不需要 root。
 - TUN、TProxy、Redir、iptables 或低連接埠可能需要 root、capabilities 或平台權限。
 - `with_gvisor` 是正式發行的標準 build tag。
@@ -26,7 +26,7 @@ chmod +x aster-core
 
 `checksums.txt` 是整個 release 的清單；只下載單一 asset 時，`--ignore-missing` 會略過其他尚未下載的檔案，但仍會驗證目前目錄中存在的目標檔。
 
-Windows asset 是 `.zip`；解壓後執行 `aster-core-<os>-<arch>.exe -v`。Asset 後綴以 release 內的 `version.txt` 為準，不要自行改成未在該 release 頁存在的 tag。
+Windows asset 是 `.zip`；解壓後的檔案是 `aster-core-windows-<arch>.exe`，請改名為 `aster-core.exe`，再執行 `.\aster-core.exe -v`。Asset 後綴以 release 內的 `version.txt` 為準，不要自行改成未在該 release 頁存在的 tag。
 
 ### 從原始碼建置
 
@@ -90,7 +90,7 @@ rules:
 configuration file ... test is successful
 ```
 
-`-t` 只負責解析與驗證，不會持續啟動 listeners。
+`-t` 只負責解析與驗證，不會啟動 listeners，也不會建立設定檔；檔案不存在時以 exit code 1 結束。其他選項見[檢查設定](/reference/cli#檢查設定)。
 
 ## 啟動
 

@@ -123,6 +123,23 @@ func TestClassicalStrategyNoResolveCidrDoesNotForceDNS(t *testing.T) {
 	}
 }
 
+func TestClassicalStrategyWithoutValidDomainHasNoDomainSet(t *testing.T) {
+	// The trailing dot is not a valid pattern, so the rule stays a linear one.
+	s := loadClassicalStrategy([]string{"DOMAIN,example.com."})
+	if s.domainSet != nil {
+		t.Fatal("a rejected domain should not build a domain fast path")
+	}
+	if s.domainTrie != nil {
+		t.Fatal("FinishInsert left the builder in place")
+	}
+	if len(s.rules) != 1 || s.Count() != 1 {
+		t.Fatalf("remaining rules=%d count=%d want 1, 1", len(s.rules), s.Count())
+	}
+	if s.Match(&C.Metadata{Host: "other.example"}, C.RuleMatchHelper{}) {
+		t.Fatal("unexpected hit")
+	}
+}
+
 func TestIPCidrStrategyResolveIPSideEffects(t *testing.T) {
 	s := loadIPCidrStrategy(1)
 	resolved := 0

@@ -5,12 +5,16 @@ import (
 	"net"
 	"net/netip"
 	"strconv"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/Miku0139oao/aster-core/adapter/outbound"
 	"github.com/Miku0139oao/aster-core/listener/inbound"
+	"github.com/Miku0139oao/aster-core/log"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestNewMieru(t *testing.T) {
@@ -216,6 +220,48 @@ func TestNewMieru(t *testing.T) {
 			if err == nil {
 				got.Close()
 			}
+		})
+	}
+}
+
+// Old configurations may still set user-hint-is-mandatory. The listener has to
+// be created anyway and tell the user once that the option has no effect.
+func TestMieruUserHintIsMandatoryWarnsOnce(t *testing.T) {
+	for _, test := range []struct {
+		name                string
+		listenerName        string
+		userHintIsMandatory bool
+		warnings            int
+	}{
+		{name: "enabled", listenerName: "mieru_user_hint_enabled", userHintIsMandatory: true, warnings: 1},
+		{name: "disabled", listenerName: "mieru_user_hint_disabled", userHintIsMandatory: false, warnings: 0},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			start := time.Now()
+			in, err := inbound.NewMieru(&inbound.MieruOption{
+				BaseOption: inbound.BaseOption{
+					NameStr: test.listenerName,
+					Listen:  "127.0.0.1",
+					Port:    "8080",
+				},
+				Transport:           "TCP",
+				Users:               map[string]string{"user": "pass"},
+				UserHintIsMandatory: test.userHintIsMandatory,
+			})
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = in.Close() })
+
+			// Other tests in this package enable the option too, so only
+			// count the warnings that name this listener.
+			warnings := 0
+			for _, entry := range log.Recent() {
+				if entry.Level == log.WARNING && !entry.Time.Before(start) &&
+					strings.Contains(entry.Message, test.listenerName) &&
+					strings.Contains(entry.Message, "user-hint-is-mandatory") {
+					warnings++
+				}
+			}
+			assert.Equal(t, test.warnings, warnings)
 		})
 	}
 }

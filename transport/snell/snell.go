@@ -276,8 +276,8 @@ func writePacket(w io.Writer, socks5Addr, payload []byte) (int, error) {
 	buf.WriteByte(CommondUDPForward)
 	switch socks5Addr[0] {
 	case socks5.AtypDomainName:
-		hostLen := socks5Addr[1]
-		if len(socks5Addr) < 1+1+int(hostLen)+2 {
+		hostLen := int(socks5Addr[1])
+		if len(socks5Addr) < 1+1+hostLen+2 {
 			return 0, errors.New("snell UDP address invalid")
 		}
 		buf.Write(socks5Addr[1 : 1+1+hostLen+2])

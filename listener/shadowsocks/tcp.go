@@ -22,6 +22,10 @@ import (
 	"github.com/Miku0139oao/aster-core/transport/socks5"
 )
 
+// handshakeTimeout bounds how long a client may take to send its encrypted
+// target address.
+var handshakeTimeout = N.HandshakeTimeout
+
 type Listener struct {
 	closed       atomic.Bool
 	config       LC.ShadowsocksServer
@@ -181,6 +185,7 @@ func (l *Listener) AddrList() (addrList []net.Addr) {
 }
 
 func (l *Listener) HandleConn(conn net.Conn, tunnel C.Tunnel, additions ...inbound.Addition) {
+	finishHandshake := N.SetHandshakeDeadline(conn, handshakeTimeout)
 	user, loaded := shadowtls.UserFromConn(conn)
 	if jlsUser, jlsLoaded := jls.UserFromConn(conn); jlsLoaded {
 		user, loaded = jlsUser, true
@@ -199,6 +204,7 @@ func (l *Listener) HandleConn(conn net.Conn, tunnel C.Tunnel, additions ...inbou
 		_ = conn.Close()
 		return
 	}
+	finishHandshake()
 	l.handler.HandleSocket(target, conn, additions...)
 	// tunnel.HandleTCPConn(inbound.NewSocket(target, conn, C.SHADOWSOCKS, additions...))
 }

@@ -1,6 +1,9 @@
 package mmdb
 
 import (
+	"bytes"
+	"encoding/binary"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -16,30 +19,93 @@ import (
 // tests do not leak state into each other.
 func optResetMMDBState(t *testing.T) {
 	t.Helper()
-	reset := func() {
-		ipMu.Lock()
-		if ipReader != nil {
-			_ = ipReader.Close()
-		}
-		ipReader, ipType, ipLoaded = nil, typeMaxmind, false
-		ipMu.Unlock()
-
-		asnMu.Lock()
-		if asnReader != nil {
-			_ = asnReader.Close()
-		}
-		asnReader, asnLoaded = nil, false
-		asnMu.Unlock()
-	}
-	reset()
-	t.Cleanup(reset)
+	optCloseMMDBReaders()
+	t.Cleanup(optCloseMMDBReaders)
 }
 
+func optCloseMMDBReaders() {
+	ipMu.Lock()
+	closeDatabase(setIPReader(nil))
+	ipMu.Unlock()
+
+	asnMu.Lock()
+	closeDatabase(setASNReader(nil))
+	asnMu.Unlock()
+}
+
+// optSetTestHomeDir points the core at dir. Call it after t.TempDir: its cleanup
+// then runs first and closes the databases in dir, which Windows does not delete
+// while they are mapped.
 func optSetTestHomeDir(t *testing.T, dir string) {
 	t.Helper()
 	old := C.Path.HomeDir()
 	C.SetHomeDir(dir)
-	t.Cleanup(func() { C.SetHomeDir(old) })
+	t.Cleanup(func() {
+		optCloseMMDBReaders()
+		C.SetHomeDir(old)
+	})
+}
+
+// optASNDatabase encodes a small GeoLite2-ASN database. IPv4 addresses below
+// 128.0.0.0 belong to the given network, all others are absent.
+func optASNDatabase(number uint32, organization string) []byte {
+	const (
+		nodeCount     = 1
+		separatorSize = 16
+		firstRecord   = nodeCount + separatorSize
+	)
+	var b bytes.Buffer
+	str := func(s string) {
+		if len(s) < 29 {
+			b.WriteByte(0x40 | byte(len(s)))
+		} else {
+			b.Write([]byte{0x40 | 29, byte(len(s) - 29)})
+		}
+		b.WriteString(s)
+	}
+
+	// Search tree: a single node with two 24-bit records.
+	b.Write([]byte{0, 0, firstRecord, 0, 0, nodeCount})
+	b.Write(make([]byte, separatorSize))
+
+	b.WriteByte(0xe0 | 2) // map with two entries
+	str("autonomous_system_number")
+	b.WriteByte(0xc0 | 4) // uint32
+	b.Write(binary.BigEndian.AppendUint32(nil, number))
+	str("autonomous_system_organization")
+	str(organization)
+
+	b.WriteString("\xab\xcd\xefMaxMind.com")
+	b.WriteByte(0xe0 | 6) // map with six entries
+	str("binary_format_major_version")
+	b.Write([]byte{0xa0 | 1, 2}) // uint16
+	str("binary_format_minor_version")
+	b.WriteByte(0xa0)
+	str("database_type")
+	str("GeoLite2-ASN")
+	str("ip_version")
+	b.Write([]byte{0xa0 | 1, 4})
+	str("node_count")
+	b.Write([]byte{0xc0 | 1, nodeCount})
+	str("record_size")
+	b.Write([]byte{0xa0 | 1, 24})
+	return b.Bytes()
+}
+
+func TestLookupASNGeoLite2(t *testing.T) {
+	for _, number := range []uint32{1, 15169, 4294967295} {
+		reader, err := maxminddb.FromBytes(optASNDatabase(number, "Test Network"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		direct := ASNReader{Reader: reader}
+		if asn, name := direct.LookupASN(net.ParseIP("1.2.3.4")); asn != fmt.Sprint(number) || name != "Test Network" {
+			t.Errorf("LookupASN hit = (%q, %q), want (%d, Test Network)", asn, name, number)
+		}
+		if asn, name := direct.LookupASN(net.ParseIP("200.0.0.1")); asn != "0" || name != "" {
+			t.Errorf("LookupASN miss = (%q, %q), want (0, empty)", asn, name)
+		}
+	}
 }
 
 func TestLookupWithoutDatabaseReturnsEmpty(t *testing.T) {

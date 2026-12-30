@@ -3,10 +3,12 @@ package config
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/netip"
 	"net/url"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"time"
 	_ "unsafe"
@@ -16,13 +18,16 @@ import (
 	"github.com/Miku0139oao/aster-core/adapter/outboundgroup"
 	"github.com/Miku0139oao/aster-core/adapter/provider"
 	"github.com/Miku0139oao/aster-core/common/orderedmap"
+	"github.com/Miku0139oao/aster-core/common/structure"
 	"github.com/Miku0139oao/aster-core/common/utils"
 	"github.com/Miku0139oao/aster-core/common/yaml"
 	"github.com/Miku0139oao/aster-core/component/age"
 	"github.com/Miku0139oao/aster-core/component/auth"
+	"github.com/Miku0139oao/aster-core/component/ca"
 	"github.com/Miku0139oao/aster-core/component/cidr"
 	"github.com/Miku0139oao/aster-core/component/fakeip"
 	"github.com/Miku0139oao/aster-core/component/geodata"
+	mihomoHttp "github.com/Miku0139oao/aster-core/component/http"
 	"github.com/Miku0139oao/aster-core/component/kerneldirect"
 	"github.com/Miku0139oao/aster-core/component/process"
 	"github.com/Miku0139oao/aster-core/component/resolver"
@@ -225,6 +230,10 @@ type Config struct {
 	Tunnels        []LC.Tunnel
 	Sniffer        *sniffer.Config
 	TLS            *TLS
+
+	// GeoMatcherGeneration identifies the geo matchers this configuration
+	// loaded, so the others can be released once it has been applied.
+	GeoMatcherGeneration uint64
 }
 
 type RawCors struct {
@@ -374,6 +383,7 @@ type RawTuicServer struct {
 	ALPN                  []string          `yaml:"alpn" json:"alpn,omitempty"`
 	MaxUdpRelayPacketSize int               `yaml:"max-udp-relay-packet-size" json:"max-udp-relay-packet-size,omitempty"`
 	CWND                  int               `yaml:"cwnd" json:"cwnd,omitempty"`
+	BBRProfile            string            `yaml:"bbr-profile" json:"bbr-profile,omitempty"`
 }
 
 type RawIPTables struct {
@@ -431,6 +441,9 @@ type RawTLS struct {
 	ClientAuthCert  string   `yaml:"client-auth-cert" json:"client-auth-cert"`
 	EchKey          string   `yaml:"ech-key" json:"ech-key"`
 	CustomTrustCert []string `yaml:"custom-certifactes" json:"custom-certifactes"`
+	// CustomCertificates is the correct spelling of custom-certifactes, which
+	// wins when a configuration has both.
+	CustomCertificates []string `yaml:"custom-certificates" json:"custom-certificates,omitempty"`
 }
 
 type RawAster struct {
@@ -514,13 +527,23 @@ type RawConfig struct {
 
 // Parse config
 func Parse(buf []byte) (*Config, error) {
-	rawCfg, err := UnmarshalRawConfig(buf)
+	rawCfg, node, err := unmarshalRawConfig(buf)
 	if err != nil {
 		return nil, err
 	}
 
-	return ParseRawConfig(rawCfg)
+	issues := &issueCollector{issues: findUnknownFields(node, reflect.TypeFor[RawConfig](), "")}
+	cfg, err := parseRawConfig(rawCfg, issues)
+	// The warnings of a rejected configuration are printed too, because a
+	// misspelled field is often the reason for the error.
+	issues.resolve(node)
+	logWarnings(defaultSourceName, issues.issues)
+	return cfg, err
 }
+
+// defaultSourceName stands for the configuration in warnings. The parser only
+// sees its content, not where it came from.
+const defaultSourceName = "config.yaml"
 
 func DefaultRawConfig() *RawConfig {
 	return &RawConfig{
@@ -650,24 +673,49 @@ func DefaultRawConfig() *RawConfig {
 }
 
 func UnmarshalRawConfig(buf []byte) (*RawConfig, error) {
-	// config with default value
-	rawCfg := DefaultRawConfig()
+	rawCfg, _, err := unmarshalRawConfig(buf)
+	return rawCfg, err
+}
 
+// unmarshalRawConfig is UnmarshalRawConfig that also returns the parsed
+// document, which knows the position of every value. The document is still
+// returned when it cannot be decoded, and nil when it cannot be decrypted or is
+// not valid YAML.
+func unmarshalRawConfig(buf []byte) (*RawConfig, *yaml.Node, error) {
 	// decrypt config
 	buf, err := age.DecryptBytes(buf)
 	if err != nil {
-		return nil, fmt.Errorf("decrypt config error: %w", err)
+		return nil, nil, fmt.Errorf("decrypt config error: %w", err)
 	}
 
-	if err := yaml.Unmarshal(buf, rawCfg); err != nil {
-		return nil, err
+	node, err := yaml.ParseNode(buf)
+	if err != nil {
+		return nil, nil, err
 	}
 
-	return rawCfg, nil
+	// config with default value
+	rawCfg := DefaultRawConfig()
+	if err := node.Decode(rawCfg); err != nil {
+		return nil, node, err
+	}
+
+	return rawCfg, node, nil
 }
 
 func ParseRawConfig(rawCfg *RawConfig) (*Config, error) {
-	config := &Config{}
+	issues := &issueCollector{}
+	cfg, err := parseRawConfig(rawCfg, issues)
+	logWarnings(defaultSourceName, issues.issues)
+	return cfg, err
+}
+
+// parseRawConfig is ParseRawConfig with the collector of the caller, who also
+// has to print the warnings. When issues keeps going, everything that does not
+// depend on a rejected item is still parsed. The returned configuration is
+// incomplete then and must not be applied if issues holds an error. An error is
+// only returned in that mode when the rest cannot be checked at all.
+func parseRawConfig(rawCfg *RawConfig, issues *issueCollector) (*Config, error) {
+	config := &Config{GeoMatcherGeneration: geodata.BeginMatcherGeneration()}
 	log.Infoln("Start initial configuration in progress") // Segment finished in xxm
 	startTime := time.Now()
 
@@ -689,7 +737,7 @@ func ParseRawConfig(rawCfg *RawConfig) (*Config, error) {
 	rollback := temporaryUpdateGeneral(config.General)
 	defer rollback()
 
-	controller, err := parseController(rawCfg)
+	controller, err := parseController(rawCfg, issues)
 	if err != nil {
 		return nil, err
 	}
@@ -697,7 +745,9 @@ func ParseRawConfig(rawCfg *RawConfig) (*Config, error) {
 
 	experimental, err := parseExperimental(rawCfg)
 	if err != nil {
-		return nil, err
+		if err := issues.fail("experimental.idle-memory-scavenge-idle", "", "", err); err != nil {
+			return nil, err
+		}
 	}
 	config.Experimental = experimental
 
@@ -725,20 +775,27 @@ func ParseRawConfig(rawCfg *RawConfig) (*Config, error) {
 	}
 	config.TLS = tlsCfg
 
-	proxies, providers, err := parseProxies(rawCfg)
+	// Some proxies keep the certificate pool that is current while they are
+	// created, so the custom certificates have to be in place before that. The
+	// pool they keep stays valid after the rollback because a published pool never
+	// changes. Invalid certificates are reported when the configuration is applied.
+	_, rollbackCertificates := ca.ReplaceCertificates(tlsCfg.CustomTrustCert)
+	defer rollbackCertificates()
+
+	proxies, providers, err := parseProxies(rawCfg, issues)
 	if err != nil {
 		return nil, err
 	}
 	config.Proxies = proxies
 	config.Providers = providers
 
-	listeners, err := parseListeners(rawCfg)
+	listeners, err := parseListeners(rawCfg, issues)
 	if err != nil {
 		return nil, err
 	}
 	config.Listeners = listeners
 
-	aster, err := parseAster(rawCfg.Aster, listeners)
+	aster, err := parseAster(rawCfg.Aster, listeners, issues)
 	if err != nil {
 		return nil, err
 	}
@@ -752,31 +809,48 @@ func ParseRawConfig(rawCfg *RawConfig) (*Config, error) {
 		return resolved, nil
 	})
 	if err != nil {
-		return nil, err
+		if err := issues.fail("traffic-control", "", "", err); err != nil {
+			return nil, err
+		}
 	}
 	config.TrafficControl = trafficControl
 
 	log.Infoln("Geodata Loader mode: %s", pc.settings.LoaderName())
 	log.Infoln("Geosite Matcher implementation: %s", pc.settings.SiteMatcherName())
-	ruleProviders, err := parseRuleProviders(rawCfg, pc)
+	ruleProviders, err := parseRuleProviders(rawCfg, pc, issues)
 	if err != nil {
 		return nil, err
 	}
 	config.RuleProviders = ruleProviders
 
-	subRules, err := parseSubRules(rawCfg, proxies, ruleProviders, pc)
-	if err != nil {
-		return nil, err
+	parser := &ruleParser{
+		proxies:       proxies,
+		ruleProviders: ruleProviders,
+		subRuleLines:  rawCfg.SubRules,
+		subRules:      make(map[string][]C.Rule, len(rawCfg.SubRules)),
+		issues:        issues,
+		pc:            pc,
 	}
-	config.SubRules = subRules
 
-	rules, err := parseRules(rawCfg.Rule, proxies, ruleProviders, subRules, "rules", pc)
+	subRules, err := parser.parseSubRules()
 	if err != nil {
 		return nil, err
 	}
+
+	rules, err := parser.parseRules(rawCfg.Rule, "rules")
+	if err != nil {
+		return nil, err
+	}
+	for i, rule := range rules { // only wrap top level rules
+		rules[i] = RW.NewRuleWrapper(rule)
+	}
+	RW.BindStats(rules)
 	config.Rules = rules
 
-	hosts, err := parseHosts(rawCfg)
+	maps.Copy(parser.subRules, subRules)
+	config.SubRules = parser.subRules
+
+	hosts, err := parseHosts(rawCfg, issues)
 	if err != nil {
 		return nil, err
 	}
@@ -784,7 +858,7 @@ func ParseRawConfig(rawCfg *RawConfig) (*Config, error) {
 
 	parseIPV6(rawCfg) // must before DNS and Tun
 
-	dnsCfg, err := parseDNS(rawCfg, ruleProviders, pc)
+	dnsCfg, err := parseDNS(rawCfg, ruleProviders, pc, issues)
 	if err != nil {
 		return nil, err
 	}
@@ -792,7 +866,15 @@ func ParseRawConfig(rawCfg *RawConfig) (*Config, error) {
 
 	err = parseTun(rawCfg.Tun, dnsCfg, config.General)
 	if err != nil {
-		return nil, err
+		if err := issues.fail("tun", "", "", err); err != nil {
+			return nil, err
+		}
+	}
+
+	if err := ValidateIPTables(config); err != nil { // must after DNS and Tun
+		if err := issues.fail("iptables", "", "", err); err != nil {
+			return nil, err
+		}
 	}
 
 	err = parseTuicServer(rawCfg.TuicServer, config.General)
@@ -804,15 +886,21 @@ func ParseRawConfig(rawCfg *RawConfig) (*Config, error) {
 
 	config.Tunnels = rawCfg.Tunnels
 	// verify tunnels
-	for _, t := range config.Tunnels {
+	for idx, t := range config.Tunnels {
 		if len(t.Proxy) > 0 {
 			if _, ok := config.Proxies[t.Proxy]; !ok {
-				return nil, fmt.Errorf("tunnel proxy %s not found", t.Proxy)
+				missing := &notFoundError{
+					kindProxy, t.Proxy, fmt.Sprintf("tunnel proxy %s not found", t.Proxy),
+					func() []string { return sortedKeys(config.Proxies) },
+				}
+				if err := issues.failItem(elementPath("tunnels", idx), "", missing); err != nil {
+					return nil, err
+				}
 			}
 		}
 	}
 
-	config.Sniffer, err = parseSniffer(rawCfg.Sniffer, ruleProviders, pc)
+	config.Sniffer, err = parseSniffer(rawCfg.Sniffer, ruleProviders, pc, issues)
 	if err != nil {
 		return nil, err
 	}
@@ -820,7 +908,11 @@ func ParseRawConfig(rawCfg *RawConfig) (*Config, error) {
 	// Publish the rule providers consumed outside tunnel rules (sniffer
 	// matchers and DNS fake-ip-filter / nameserver-policy), so a provider
 	// refresh that can change their results is still treated as referenced.
-	T.UpdateExternalRuleProviderReferences(pc.externalRuleProviderNames())
+	// A check keeps going after errors and is never applied, so it must not
+	// replace the references of the running configuration.
+	if !issues.keepGoing {
+		T.UpdateExternalRuleProviderReferences(pc.externalRuleProviderNames())
+	}
 
 	elapsedTime := time.Since(startTime) / time.Millisecond                     // duration in ms
 	log.Infoln("Initial configuration complete, total time: %dms", elapsedTime) // Segment finished in xxm
@@ -926,12 +1018,17 @@ func parseGeneral(cfg *RawConfig) (*General, error) {
 	}, nil
 }
 
-func parseController(cfg *RawConfig) (*Controller, error) {
+func parseController(cfg *RawConfig, issues *issueCollector) (*Controller, error) {
 	if path := cfg.ExternalUI; path != "" && !C.Path.IsSafePath(path) {
-		return nil, C.Path.ErrNotSafePath(path)
+		if err := issues.fail("external-ui", "", "", C.Path.ErrNotSafePath(path)); err != nil {
+			return nil, err
+		}
 	}
 	if uiName := cfg.ExternalUIName; uiName != "" && !filepath.IsLocal(uiName) {
-		return nil, fmt.Errorf("external UI name is not local: %s", uiName)
+		err := fmt.Errorf("external UI name is not local: %s", uiName)
+		if err := issues.fail("external-ui-name", "", "", err); err != nil {
+			return nil, err
+		}
 	}
 	return &Controller{
 		ExternalController:            cfg.ExternalController,
@@ -964,15 +1061,6 @@ func parseExperimental(cfg *RawConfig) (*Experimental, error) {
 	}, nil
 }
 
-func parseIPTables(cfg *RawConfig) (*IPTables, error) {
-	return &IPTables{
-		Enable:           cfg.IPTables.Enable,
-		InboundInterface: cfg.IPTables.InboundInterface,
-		Bypass:           cfg.IPTables.Bypass,
-		DnsRedirect:      cfg.IPTables.DnsRedirect,
-	}, nil
-}
-
 func parseNTP(cfg *RawConfig) (*NTP, error) {
 	return &NTP{
 		Enable:        cfg.NTP.Enable,
@@ -992,22 +1080,23 @@ func parseProfile(cfg *RawConfig) (*Profile, error) {
 }
 
 func parseTLS(cfg *RawConfig) (*TLS, error) {
+	customTrustCert := cfg.TLS.CustomTrustCert
+	if customTrustCert == nil {
+		customTrustCert = cfg.TLS.CustomCertificates
+	}
 	return &TLS{
 		Certificate:     cfg.TLS.Certificate,
 		PrivateKey:      cfg.TLS.PrivateKey,
 		ClientAuthType:  cfg.TLS.ClientAuthType,
 		ClientAuthCert:  cfg.TLS.ClientAuthCert,
 		EchKey:          cfg.TLS.EchKey,
-		CustomTrustCert: cfg.TLS.CustomTrustCert,
+		CustomTrustCert: customTrustCert,
 	}, nil
 }
 
-func parseProxies(cfg *RawConfig) (proxies map[string]C.Proxy, providersMap map[string]P.ProxyProvider, err error) {
+func parseProxies(cfg *RawConfig, issues *issueCollector) (proxies map[string]C.Proxy, providersMap map[string]P.ProxyProvider, err error) {
 	proxies = make(map[string]C.Proxy)
 	providersMap = make(map[string]P.ProxyProvider)
-	proxiesConfig := cfg.Proxy
-	groupsConfig := cfg.ProxyGroup
-	providersConfig := cfg.ProxyProvider
 
 	var (
 		proxyList  []string
@@ -1024,50 +1113,99 @@ func parseProxies(cfg *RawConfig) (proxies map[string]C.Proxy, providersMap map[
 	proxyList = append(proxyList, "DIRECT", "REJECT")
 
 	// parse proxy
-	for idx, mapping := range proxiesConfig {
-		proxy, err := adapter.ParseProxy(mapping, adapter.WithTunnelForAPI(T.Tunnel))
+	proxyPaths := make(map[string]string, len(cfg.Proxy))
+	for idx, mapping := range cfg.Proxy {
+		path, name := elementPath("proxies", idx), itemName(mapping)
+		proxy, err := adapter.ParseProxy(
+			mapping,
+			adapter.WithTunnelForAPI(T.Tunnel),
+			adapter.WithUnusedKeyReporter(unknownKeyReporter(issues, path, name)),
+		)
+		if err == nil {
+			if proxy.Name() == "GLOBAL" {
+				err = fmt.Errorf("proxy %s is the reserved name", proxy.Name())
+			} else if _, exist := proxies[proxy.Name()]; exist {
+				err = errors.New("duplicate name")
+			}
+		}
 		if err != nil {
-			return nil, nil, fmt.Errorf("proxy %d: %w", idx, err)
-		}
-
-		if proxy.Name() == "GLOBAL" {
-			return nil, nil, fmt.Errorf("proxy %s is the reserved name", proxy.Name())
-		}
-		if _, exist := proxies[proxy.Name()]; exist {
-			return nil, nil, fmt.Errorf("proxy %s is the duplicate name", proxy.Name())
+			if err := issues.fail(path, name, "", err); err != nil {
+				return nil, nil, itemError("proxy", idx, name, err)
+			}
+			issues.markFailed(kindProxy, name)
+			continue
 		}
 		proxies[proxy.Name()] = proxy
+		proxyPaths[proxy.Name()] = path
 		proxyList = append(proxyList, proxy.Name())
 		AllProxies = append(AllProxies, proxy.Name())
 	}
 
 	// keep the original order of ProxyGroups in config file
-	for idx, mapping := range groupsConfig {
-		groupName, existName := mapping["name"].(string)
-		if !existName {
-			return nil, nil, fmt.Errorf("proxy group %d: missing name", idx)
+	groups := make([]proxyGroupItem, 0, len(cfg.ProxyGroup))
+	groupNames := make(map[string]struct{}, len(cfg.ProxyGroup))
+	groupDecoder := structure.NewDecoder(structure.Option{TagName: "group", WeaklyTypedInput: true})
+	for idx, mapping := range cfg.ProxyGroup {
+		group := proxyGroupItem{index: idx, config: mapping}
+		groupName, _ := mapping["name"].(string)
+		var err error
+		if groupName == "" {
+			err = errors.New("missing name")
+		} else if _, exist := groupNames[groupName]; exist {
+			err = errors.New("duplicate name")
+		} else {
+			groupNames[groupName] = struct{}{}
+			err = groupDecoder.Decode(mapping, &group.option)
+		}
+		if err != nil {
+			if err := issues.fail(elementPath("proxy-groups", idx), groupName, "", err); err != nil {
+				return nil, nil, itemError("proxy group", idx, groupName, err)
+			}
+			issues.markFailed(kindProxy, groupName)
+			continue
 		}
 		if groupName == "GLOBAL" {
 			hasGlobal = true
 		}
+		groups = append(groups, group)
 		proxyList = append(proxyList, groupName)
 	}
 
 	// check if any loop exists and sort the ProxyGroups
-	if err := proxyGroupsDagSort(groupsConfig); err != nil {
-		return nil, nil, err
+	sortedGroups, err := proxyGroupsDagSort(groups)
+	if err != nil {
+		if err := issues.fail("proxy-groups", "", "", err); err != nil {
+			return nil, nil, err
+		}
+		// Without an order none of the groups can be created.
+		for _, group := range groups {
+			issues.markFailed(kindProxy, group.option.Name)
+		}
 	}
 
 	var AllProviders []string
 	// parse and initial providers
-	for name, mapping := range providersConfig {
+	for _, name := range sortedKeys(cfg.ProxyProvider) {
+		path := joinPath("proxy-providers", name)
 		if name == provider.ReservedName {
-			return nil, nil, fmt.Errorf("can not defined a provider called `%s`", provider.ReservedName)
+			err := fmt.Errorf("can not defined a provider called `%s`", provider.ReservedName)
+			if err := issues.fail(path, "", "", err); err != nil {
+				return nil, nil, err
+			}
+			issues.markFailed(kindProxyProvider, name)
+			continue
 		}
 
-		pd, err := provider.ParseProxyProvider(name, mapping, T.Tunnel)
+		pd, err := provider.ParseProxyProvider(
+			name, cfg.ProxyProvider[name], T.Tunnel,
+			provider.WithUnusedKeyReporter(unknownKeyReporter(issues, path, "")),
+		)
 		if err != nil {
-			return nil, nil, fmt.Errorf("parse proxy provider %s error: %w", name, err)
+			if err := issues.fail(path, "", "", err); err != nil {
+				return nil, nil, fmt.Errorf("parse proxy provider %s error: %w", name, err)
+			}
+			issues.markFailed(kindProxyProvider, name)
+			continue
 		}
 
 		providersMap[name] = pd
@@ -1075,18 +1213,36 @@ func parseProxies(cfg *RawConfig) (proxies map[string]C.Proxy, providersMap map[
 	}
 
 	slices.Sort(AllProxies)
-	slices.Sort(AllProviders)
 
 	// parse proxy group
-	for idx, mapping := range groupsConfig {
-		group, err := outboundgroup.ParseProxyGroup(mapping, proxies, providersMap, AllProxies, AllProviders)
+	groupContext := &proxyGroupContext{
+		proxies:         proxies,
+		providers:       providersMap,
+		groupNames:      groupNames,
+		providersFailed: len(AllProviders) == 0 && len(cfg.ProxyProvider) != 0,
+	}
+	for _, item := range sortedGroups {
+		path, groupName := elementPath("proxy-groups", item.index), item.option.Name
+		mapping, err := groupContext.checkReferences(item, path, issues)
 		if err != nil {
-			return nil, nil, fmt.Errorf("proxy group[%d]: %w", idx, err)
+			return nil, nil, itemError("proxy group", item.index, groupName, err)
 		}
 
-		groupName := group.Name()
-		if _, exist := proxies[groupName]; exist {
-			return nil, nil, fmt.Errorf("proxy group %s: the duplicate name", groupName)
+		group, err := outboundgroup.ParseProxyGroup(
+			mapping, proxies, providersMap, AllProxies, AllProviders,
+			outboundgroup.WithUnusedKeyReporter(unknownKeyReporter(issues, path, groupName)),
+		)
+		if err == nil {
+			if _, exist := proxies[groupName]; exist {
+				err = errors.New("duplicate name")
+			}
+		}
+		if err != nil {
+			if err := issues.fail(path, groupName, "", err); err != nil {
+				return nil, nil, itemError("proxy group", item.index, groupName, err)
+			}
+			issues.markFailed(kindProxy, groupName)
+			continue
 		}
 
 		proxies[groupName] = adapter.NewProxy(group)
@@ -1094,10 +1250,14 @@ func parseProxies(cfg *RawConfig) (proxies map[string]C.Proxy, providersMap map[
 
 	var ps []C.Proxy
 	for _, v := range proxyList {
-		if proxies[v].Type() == C.Pass || proxies[v].Type() == C.PassRule {
+		proxy, ok := proxies[v]
+		if !ok { // a group that could not be parsed
 			continue
 		}
-		ps = append(ps, proxies[v])
+		if proxy.Type() == C.Pass || proxy.Type() == C.PassRule {
+			continue
+		}
+		ps = append(ps, proxy)
 	}
 	hc := provider.NewHealthCheck(ps, "", 5000, 0, true, nil)
 	pd, _ := provider.NewCompatibleProvider(provider.ReservedName, ps, hc)
@@ -1119,70 +1279,80 @@ func parseProxies(cfg *RawConfig) (proxies map[string]C.Proxy, providersMap map[
 	}
 
 	// validate dialer-proxy references
-	if err := validateDialerProxies(proxies); err != nil {
+	if err := validateDialerProxies(proxies, proxyPaths, issues); err != nil {
 		return nil, nil, err
 	}
 
 	return proxies, providersMap, nil
 }
 
-func parseListeners(cfg *RawConfig) (listeners map[string]C.InboundListener, err error) {
-	listeners = make(map[string]C.InboundListener)
+func parseListeners(cfg *RawConfig, issues *issueCollector) (map[string]C.InboundListener, error) {
+	listeners := make(map[string]C.InboundListener)
 	for index, mapping := range cfg.Listeners {
-		inboundListener, err := listener.ParseListener(mapping)
+		path, name := elementPath("listeners", index), itemName(mapping)
+		inboundListener, err := listener.ParseListener(mapping, listener.WithUnusedKeyReporter(unknownKeyReporter(issues, path, name)))
+		if err == nil {
+			if _, exist := listeners[inboundListener.Name()]; exist {
+				err = errors.New("duplicate name")
+			}
+		}
 		if err != nil {
-			return nil, fmt.Errorf("listener %d: %w", index, err)
+			if err := issues.fail(path, name, "", err); err != nil {
+				return nil, itemError("listener", index, name, err)
+			}
+			issues.markFailed(kindListener, name)
+			continue
 		}
 
-		name := inboundListener.Name()
-		if _, exist := listeners[name]; exist {
-			return nil, fmt.Errorf("listener %s is the duplicate name", name)
-		}
-
-		listeners[name] = inboundListener
-
+		listeners[inboundListener.Name()] = inboundListener
 	}
-	return
+	return listeners, nil
 }
 
-func parseAster(raw *RawAster, listeners map[string]C.InboundListener) (*Aster, error) {
+func parseAster(raw *RawAster, listeners map[string]C.InboundListener, issues *issueCollector) (*Aster, error) {
 	if raw == nil {
 		return nil, nil
 	}
 	if len(raw.Secret) < 32 || strings.TrimSpace(raw.Secret) != raw.Secret {
-		return nil, errors.New("aster secret must contain at least 32 bytes and cannot have leading or trailing whitespace")
+		err := errors.New("aster secret must contain at least 32 bytes and cannot have leading or trailing whitespace")
+		if err := issues.fail("aster.secret", "", "", err); err != nil {
+			return nil, err
+		}
 	}
 
-	publicBaseURL := ""
-	if raw.PublicBaseURL != "" {
-		if strings.TrimSpace(raw.PublicBaseURL) != raw.PublicBaseURL {
-			return nil, errors.New("aster public-base-url cannot have leading or trailing whitespace")
+	publicBaseURL, err := parseAsterPublicBaseURL(raw.PublicBaseURL)
+	if err != nil {
+		if err := issues.fail("aster.public-base-url", "", "", err); err != nil {
+			return nil, err
 		}
-		parsedURL, err := url.Parse(raw.PublicBaseURL)
-		if err != nil || !parsedURL.IsAbs() || parsedURL.Scheme != "https" || parsedURL.Host == "" || parsedURL.Opaque != "" {
-			return nil, errors.New("aster public-base-url must be an absolute HTTPS URL")
-		}
-		if parsedURL.User != nil || parsedURL.RawQuery != "" || parsedURL.ForceQuery || parsedURL.Fragment != "" {
-			return nil, errors.New("aster public-base-url cannot contain user information, a query, or a fragment")
-		}
-		publicBaseURL = strings.TrimRight(parsedURL.String(), "/")
 	}
 
 	managedListeners := make([]string, 0, len(raw.ManagedListeners))
 	seen := make(map[string]struct{}, len(raw.ManagedListeners))
-	for _, name := range raw.ManagedListeners {
-		if name == "" {
-			return nil, errors.New("aster managed listener name cannot be empty")
-		}
-		if _, exists := seen[name]; exists {
-			return nil, fmt.Errorf("aster managed listener %q is duplicated", name)
-		}
+	for idx, name := range raw.ManagedListeners {
 		inboundListener, exists := listeners[name]
-		if !exists {
-			return nil, fmt.Errorf("aster managed listener %q does not exist", name)
+		_, managed := inboundListener.(C.ManagedUserListener)
+		_, duplicated := seen[name]
+
+		var err error
+		switch {
+		case name == "":
+			err = errors.New("aster managed listener name cannot be empty")
+		case duplicated:
+			err = fmt.Errorf("aster managed listener %q is duplicated", name)
+		case !exists:
+			err = &notFoundError{
+				kindListener, name, fmt.Sprintf("aster managed listener %q does not exist", name),
+				func() []string { return sortedKeys(listeners) },
+			}
+		case !managed:
+			err = fmt.Errorf("aster managed listener %q does not support managed users", name)
 		}
-		if _, ok := inboundListener.(C.ManagedUserListener); !ok {
-			return nil, fmt.Errorf("aster managed listener %q does not support managed users", name)
+		if err != nil {
+			if err := issues.failItem(elementPath("aster.managed-listeners", idx), "", err); err != nil {
+				return nil, err
+			}
+			continue
 		}
 		seen[name] = struct{}{}
 		managedListeners = append(managedListeners, name)
@@ -1194,7 +1364,9 @@ func parseAster(raw *RawAster, listeners map[string]C.InboundListener) (*Aster, 
 	}
 	storePath = C.Path.Resolve(storePath)
 	if !C.Path.IsSafePath(storePath) {
-		return nil, C.Path.ErrNotSafePath(storePath)
+		if err := issues.fail("aster.store", "", "", C.Path.ErrNotSafePath(storePath)); err != nil {
+			return nil, err
+		}
 	}
 
 	return &Aster{
@@ -1205,58 +1377,106 @@ func parseAster(raw *RawAster, listeners map[string]C.InboundListener) (*Aster, 
 	}, nil
 }
 
-func parseRuleProviders(cfg *RawConfig, pc *parseContext) (ruleProviders map[string]P.RuleProvider, err error) {
+func parseAsterPublicBaseURL(raw string) (string, error) {
+	if raw == "" {
+		return "", nil
+	}
+	if strings.TrimSpace(raw) != raw {
+		return "", errors.New("aster public-base-url cannot have leading or trailing whitespace")
+	}
+	parsedURL, err := url.Parse(raw)
+	if err != nil || !parsedURL.IsAbs() || parsedURL.Scheme != "https" || parsedURL.Host == "" || parsedURL.Opaque != "" {
+		return "", errors.New("aster public-base-url must be an absolute HTTPS URL")
+	}
+	if parsedURL.User != nil || parsedURL.RawQuery != "" || parsedURL.ForceQuery || parsedURL.Fragment != "" {
+		return "", errors.New("aster public-base-url cannot contain user information, a query, or a fragment")
+	}
+	return strings.TrimRight(parsedURL.String(), "/"), nil
+}
+
+func parseRuleProviders(cfg *RawConfig, pc *parseContext, issues *issueCollector) (map[string]P.RuleProvider, error) {
 	RP.SetTunnel(T.Tunnel)
-	ruleProviders = map[string]P.RuleProvider{}
+	ruleProviders := map[string]P.RuleProvider{}
 	parse := pc.ruleParser()
 	parseKey := pc.settings.Key()
 	// parse rule provider
-	for name, mapping := range cfg.RuleProvider {
-		rp, err := RP.ParseRuleProviderWithParseKey(name, mapping, parse, parseKey, RB.MakeBundleFile)
+	for _, name := range sortedKeys(cfg.RuleProvider) {
+		path := joinPath("rule-providers", name)
+		rp, err := RP.ParseRuleProviderWithParseKey(
+			name, cfg.RuleProvider[name], parse, parseKey, RB.MakeBundleFile,
+			RP.WithUnusedKeyReporter(unknownKeyReporter(issues, path, "")),
+		)
 		if err != nil {
-			return nil, err
+			if err := issues.fail(path, "", "", err); err != nil {
+				return nil, fmt.Errorf("rule provider %s: %w", name, err)
+			}
+			issues.markFailed(kindRuleProvider, name)
+			continue
 		}
 
 		ruleProviders[name] = rp
 	}
-	// Release removed/replaced providers from the cross-reload reuse registry
-	// once parsing succeeds so they can be finalized and closed.
-	RP.RetainReusableRuleProviders(ruleProviders)
-	return
+	return ruleProviders, nil
 }
 
-func parseSubRules(cfg *RawConfig, proxies map[string]C.Proxy, ruleProviders map[string]P.RuleProvider, pc *parseContext) (subRules map[string][]C.Rule, err error) {
-	subRules = map[string][]C.Rule{}
-	for name := range cfg.SubRules {
-		subRules[name] = make([]C.Rule, 0)
+// missingRuleSet is the error for a rule set that no rule provider has.
+func missingRuleSet(name string, ruleProviders map[string]P.RuleProvider) error {
+	return &notFoundError{
+		kindRuleProvider, name, fmt.Sprintf("rule set [%s] not found", name),
+		func() []string { return sortedKeys(ruleProviders) },
 	}
-	for name, rawRules := range cfg.SubRules {
-		if len(name) == 0 {
-			return nil, fmt.Errorf("sub-rule name is empty")
+}
+
+// ruleParser parses the rules and sub-rules of a configuration.
+type ruleParser struct {
+	proxies       map[string]C.Proxy
+	ruleProviders map[string]P.RuleProvider
+	// subRuleLines are the sub-rules as they are written, by name.
+	subRuleLines map[string][]string
+	// subRules is the map that every SUB-RULE rule keeps and looks its target up
+	// in once traffic arrives. Parsing and binding the rules never read it, so
+	// it is filled in one go after the last rule is parsed.
+	subRules map[string][]C.Rule
+	pc       *parseContext
+	issues   *issueCollector
+}
+
+// parseSubRules returns the sub-rules by name. The caller has to add them to
+// p.subRules, the map the parsed SUB-RULE rules refer to, before the rules are
+// used.
+func (p *ruleParser) parseSubRules() (map[string][]C.Rule, error) {
+	subRules := make(map[string][]C.Rule, len(p.subRuleLines))
+	complete := true
+	names := sortedKeys(p.subRuleLines)
+	for _, name := range names {
+		if name == "" {
+			if err := p.issues.fail("sub-rules", "", "", errors.New("sub-rule name is empty")); err != nil {
+				return nil, err
+			}
+			continue
 		}
-		var rules []C.Rule
-		rules, err = parseRules(rawRules, proxies, ruleProviders, subRules, fmt.Sprintf("sub-rules[%s]", name), pc)
+		rules, err := p.parseRules(p.subRuleLines[name], joinPath("sub-rules", name))
 		if err != nil {
 			return nil, err
 		}
 		subRules[name] = rules
+		complete = complete && len(rules) == len(p.subRuleLines[name])
+	}
+	if !complete {
+		// The errors below count rules, which is only right when none is left out.
+		return subRules, nil
 	}
 
-	if err = verifySubRule(subRules); err != nil {
-		return nil, err
-	}
-
-	return
-}
-
-func verifySubRule(subRules map[string][]C.Rule) error {
-	for name := range subRules {
-		err := verifySubRuleCircularReferences(name, subRules, []string{})
-		if err != nil {
-			return err
+	for _, name := range names {
+		if err := verifySubRuleCircularReferences(name, subRules, []string{}); err != nil {
+			if err := p.issues.fail(joinPath("sub-rules", name), "", "", err); err != nil {
+				return nil, err
+			}
+			// Every sub-rule that leads to the same loop would be reported as well.
+			break
 		}
 	}
-	return nil
+	return subRules, nil
 }
 
 func verifySubRuleCircularReferences(n string, subRules map[string][]C.Rule, arr []string) error {
@@ -1288,51 +1508,66 @@ func verifySubRuleCircularReferences(n string, subRules map[string][]C.Rule, arr
 	return nil
 }
 
-func parseRules(rulesConfig []string, proxies map[string]C.Proxy, ruleProviders map[string]P.RuleProvider, subRules map[string][]C.Rule, format string, pc *parseContext) ([]C.Rule, error) {
+// parseRules parses the rules at path.
+func (p *ruleParser) parseRules(lines []string, path string) ([]C.Rule, error) {
 	var rules []C.Rule
 
 	// parse rules
-	for idx, line := range rulesConfig {
-		tp, payload, target, params := RC.ParseRulePayload(line, true)
-		if target == "" {
-			return nil, fmt.Errorf("%s[%d] [%s] error: format invalid", format, idx, line)
-		}
-
-		if _, ok := proxies[target]; !ok {
-			if tp != "SUB-RULE" {
-				return nil, fmt.Errorf("%s[%d] [%s] error: proxy [%s] not found", format, idx, line, target)
-			} else if _, ok = subRules[target]; !ok {
-				return nil, fmt.Errorf("%s[%d] [%s] error: sub-rule [%s] not found", format, idx, line, target)
+	for idx, line := range lines {
+		rule, err := p.parseRule(line)
+		if err != nil {
+			if err := p.issues.failRule(elementPath(path, idx), line, err); err != nil {
+				return nil, err
 			}
+			continue
 		}
 
-		parsed, parseErr := pc.parseRule(tp, payload, target, params, subRules)
-		if parseErr != nil {
-			return nil, fmt.Errorf("%s[%d] [%s] error: %s", format, idx, line, parseErr.Error())
-		}
-
-		for _, name := range parsed.ProviderNames() {
-			if _, ok := ruleProviders[name]; !ok {
-				return nil, fmt.Errorf("%s[%d] [%s] error: rule set [%s] not found", format, idx, line, name)
-			}
-		}
-		if binder, ok := parsed.(interface {
-			BindRuleProviders(map[string]P.RuleProvider)
-		}); ok {
-			binder.BindRuleProviders(ruleProviders)
-		}
-
-		if format == "rules" { // only wrap top level rules
-			parsed = RW.NewRuleWrapper(parsed)
-		}
-
-		rules = append(rules, parsed)
+		rules = append(rules, rule)
 	}
 
 	return rules, nil
 }
 
-func parseHosts(cfg *RawConfig) (*trie.DomainTrie[resolver.HostValue], error) {
+func (p *ruleParser) parseRule(line string) (C.Rule, error) {
+	tp, payload, target, params := RC.ParseRulePayload(line, true)
+	if target == "" {
+		return nil, errors.New("format invalid")
+	}
+
+	if _, ok := p.proxies[target]; !ok {
+		if tp != "SUB-RULE" {
+			return nil, &notFoundError{
+				kindProxy, target, fmt.Sprintf("proxy [%s] not found", target),
+				func() []string { return sortedKeys(p.proxies) },
+			}
+		} else if _, ok = p.subRuleLines[target]; !ok {
+			return nil, &notFoundError{
+				kindSubRule, target, fmt.Sprintf("sub-rule [%s] not found", target),
+				func() []string { return sortedKeys(p.subRuleLines) },
+			}
+		}
+	}
+
+	parsed, err := p.pc.parseRule(tp, payload, target, params, p.subRules)
+	if err != nil {
+		return nil, err
+	}
+
+	for _, name := range parsed.ProviderNames() {
+		if _, ok := p.ruleProviders[name]; !ok {
+			return nil, missingRuleSet(name, p.ruleProviders)
+		}
+	}
+	if binder, ok := parsed.(interface {
+		BindRuleProviders(map[string]P.RuleProvider)
+	}); ok {
+		binder.BindRuleProviders(p.ruleProviders)
+	}
+
+	return parsed, nil
+}
+
+func parseHosts(cfg *RawConfig, issues *issueCollector) (*trie.DomainTrie[resolver.HostValue], error) {
 	tree := trie.New[resolver.HostValue]()
 
 	// add default hosts
@@ -1342,43 +1577,71 @@ func parseHosts(cfg *RawConfig) (*trie.DomainTrie[resolver.HostValue], error) {
 		log.Errorln("insert localhost to host error: %s", err.Error())
 	}
 
-	if len(cfg.Hosts) != 0 {
-		for domain, anyValue := range cfg.Hosts {
-			hosts, err := utils.ToStringSlice(anyValue)
-			if err != nil {
+	for _, domain := range sortedKeys(cfg.Hosts) {
+		path := joinPath("hosts", domain)
+		value, err := parseHostValue(cfg.Hosts[domain])
+		if err == nil && value.IsDomain && isHostCycle(tree, domain, value.Domain) {
+			err = errors.New("there is a cycle in domain name mapping")
+		}
+		if err != nil {
+			if err := issues.failAt(path, err); err != nil {
 				return nil, err
 			}
-			if len(hosts) == 1 && hosts[0] == "lan" {
-				if addrs, err := net.InterfaceAddrs(); err != nil {
-					log.Errorln("insert lan to host error: %s", err)
-				} else {
-					hosts = make([]string, 0, len(addrs))
-					for _, addr := range addrs {
-						if ipnet, ok := addr.(*net.IPNet); ok && !ipnet.IP.IsLoopback() && !ipnet.IP.IsLinkLocalUnicast() {
-							hosts = append(hosts, ipnet.IP.String())
-						}
-					}
-				}
-			}
-			value, err := resolver.NewHostValue(hosts)
-			if err != nil {
-				return nil, fmt.Errorf("%s is not a valid value", anyValue)
-			}
-			if value.IsDomain {
-				node := tree.Search(value.Domain)
-				for node != nil && node.Data().IsDomain {
-					if strings.EqualFold(node.Data().Domain, domain) {
-						return nil, fmt.Errorf("%s, there is a cycle in domain name mapping", domain)
-					}
-					node = tree.Search(node.Data().Domain)
-				}
-			}
-			_ = tree.Insert(domain, value)
+			continue
+		}
+		if err := tree.Insert(domain, value); err != nil {
+			issues.warn(path, "", "", fmt.Sprintf("%s, the entry is ignored", err))
 		}
 	}
 	tree.Optimize()
 
 	return tree, nil
+}
+
+func parseHostValue(raw any) (resolver.HostValue, error) {
+	hosts, err := utils.ToStringSlice(raw)
+	if err != nil {
+		return resolver.HostValue{}, err
+	}
+	if len(hosts) == 1 && hosts[0] == "lan" {
+		if addrs, err := net.InterfaceAddrs(); err != nil {
+			log.Errorln("insert lan to host error: %s", err)
+		} else {
+			hosts = make([]string, 0, len(addrs))
+			for _, addr := range addrs {
+				if ipnet, ok := addr.(*net.IPNet); ok && !ipnet.IP.IsLoopback() && !ipnet.IP.IsLinkLocalUnicast() {
+					hosts = append(hosts, ipnet.IP.String())
+				}
+			}
+		}
+	}
+	value, err := resolver.NewHostValue(hosts)
+	if err != nil {
+		return resolver.HostValue{}, fmt.Errorf("%v is not a valid value", raw)
+	}
+	return value, nil
+}
+
+// isHostCycle reports whether the entries in tree map target back to domain. Like
+// the lookup in tree, it ignores the case of the names.
+func isHostCycle(tree *trie.DomainTrie[resolver.HostValue], domain, target string) bool {
+	visited := make(map[string]struct{})
+	for {
+		key := strings.ToLower(target)
+		if _, ok := visited[key]; ok {
+			return false // a cycle that domain is not a part of
+		}
+		visited[key] = struct{}{}
+
+		node := tree.Search(target)
+		if node == nil || !node.Data().IsDomain {
+			return false
+		}
+		target = node.Data().Domain
+		if strings.EqualFold(target, domain) {
+			return true
+		}
+	}
 }
 
 func hostWithDefaultPort(host string, defPort string) (string, error) {
@@ -1396,98 +1659,17 @@ func hostWithDefaultPort(host string, defPort string) (string, error) {
 	return net.JoinHostPort(hostname, port), nil
 }
 
-func parseNameServer(servers []string, respectRules bool, preferH3 bool) ([]dns.NameServer, error) {
+// parseNameServers parses the list of nameservers at path.
+func parseNameServers(servers []string, respectRules bool, preferH3 bool, path string, issues *issueCollector) ([]dns.NameServer, error) {
 	var nameservers []dns.NameServer
 
 	for idx, server := range servers {
-		server = parsePureDNSServer(server)
-		u, err := url.Parse(server)
+		nameserver, err := parseNameServer(server, respectRules, preferH3)
 		if err != nil {
-			return nil, fmt.Errorf("DNS NameServer[%d] format error: %s", idx, err.Error())
-		}
-
-		var proxyName string
-		params := map[string]string{}
-		for _, s := range strings.Split(u.Fragment, "&") {
-			arr := strings.SplitN(s, "=", 2)
-			switch len(arr) {
-			case 1:
-				proxyName = arr[0]
-			case 2:
-				params[arr[0]] = arr[1]
+			if err := issues.failAt(elementPath(path, idx), err); err != nil {
+				return nil, err
 			}
-		}
-
-		var addr, dnsNetType string
-		switch u.Scheme {
-		case "udp":
-			addr, err = hostWithDefaultPort(u.Host, "53")
-			dnsNetType = "" // UDP
-		case "tcp":
-			addr, err = hostWithDefaultPort(u.Host, "53")
-			dnsNetType = "tcp" // TCP
-		case "tls":
-			addr, err = hostWithDefaultPort(u.Host, "853")
-			dnsNetType = "tls" // DNS over TLS
-		case "http", "https":
-			addr, err = hostWithDefaultPort(u.Host, "443")
-			dnsNetType = "https" // DNS over HTTPS
-			if u.Scheme == "http" {
-				addr, err = hostWithDefaultPort(u.Host, "80")
-			}
-			if err == nil {
-				clearURL := url.URL{Scheme: u.Scheme, Host: addr, Path: u.Path, User: u.User}
-				addr = clearURL.String()
-			}
-		case "quic":
-			addr, err = hostWithDefaultPort(u.Host, "853")
-			dnsNetType = "quic" // DNS over QUIC
-		case "system":
-			dnsNetType = "system" // System DNS
-		case "ts", "tailscale":
-			addr = u.Host
-			dnsNetType = "tailscale" // Tailscale DNS via proxy name
-			if addr == "" {
-				err = errors.New("missing Tailscale proxy name")
-			}
-		case "dhcp":
-			addr = server[len("dhcp://"):] // some special notation cannot be parsed by url
-			dnsNetType = "dhcp"            // UDP from DHCP
-			if addr == "system" {          // Compatible with old writing "dhcp://system"
-				dnsNetType = "system"
-				addr = ""
-			}
-		case "rcode":
-			dnsNetType = "rcode"
-			addr = u.Host
-			switch addr {
-			case "success",
-				"format_error",
-				"server_failure",
-				"name_error",
-				"not_implemented",
-				"refused":
-			default:
-				err = fmt.Errorf("unsupported RCode type: %s", addr)
-			}
-		default:
-			return nil, fmt.Errorf("DNS NameServer[%d] unsupport scheme: %s", idx, u.Scheme)
-		}
-
-		if err != nil {
-			return nil, fmt.Errorf("DNS NameServer[%d] format error: %s", idx, err.Error())
-		}
-
-		if respectRules && len(proxyName) == 0 {
-			proxyName = dns.RespectRules
-		}
-
-		nameserver := dns.NameServer{
-			Net:       dnsNetType,
-			Addr:      addr,
-			ProxyName: proxyName,
-			Params:    params,
-			PreferH3:  preferH3,
+			continue
 		}
 		if slices.ContainsFunc(nameservers, nameserver.Equal) {
 			continue // skip duplicates nameserver
@@ -1498,9 +1680,103 @@ func parseNameServer(servers []string, respectRules bool, preferH3 bool) ([]dns.
 	return nameservers, nil
 }
 
+func parseNameServer(raw string, respectRules bool, preferH3 bool) (dns.NameServer, error) {
+	server := parsePureDNSServer(raw)
+	u, err := url.Parse(server)
+	if err != nil {
+		if strings.Contains(raw, "://") { // may contain credentials
+			err = mihomoHttp.RedactURLError(err)
+		}
+		return dns.NameServer{}, err
+	}
+
+	var proxyName string
+	params := map[string]string{}
+	for _, s := range strings.Split(u.Fragment, "&") {
+		arr := strings.SplitN(s, "=", 2)
+		switch len(arr) {
+		case 1:
+			proxyName = arr[0]
+		case 2:
+			params[arr[0]] = arr[1]
+		}
+	}
+
+	var addr, dnsNetType string
+	switch u.Scheme {
+	case "udp":
+		addr, err = hostWithDefaultPort(u.Host, "53")
+		dnsNetType = "" // UDP
+	case "tcp":
+		addr, err = hostWithDefaultPort(u.Host, "53")
+		dnsNetType = "tcp" // TCP
+	case "tls":
+		addr, err = hostWithDefaultPort(u.Host, "853")
+		dnsNetType = "tls" // DNS over TLS
+	case "http", "https":
+		addr, err = hostWithDefaultPort(u.Host, "443")
+		dnsNetType = "https" // DNS over HTTPS
+		if u.Scheme == "http" {
+			addr, err = hostWithDefaultPort(u.Host, "80")
+		}
+		if err == nil {
+			clearURL := url.URL{Scheme: u.Scheme, Host: addr, Path: u.Path, User: u.User}
+			addr = clearURL.String()
+		}
+	case "quic":
+		addr, err = hostWithDefaultPort(u.Host, "853")
+		dnsNetType = "quic" // DNS over QUIC
+	case "system":
+		dnsNetType = "system" // System DNS
+	case "ts", "tailscale":
+		addr = u.Host
+		dnsNetType = "tailscale" // Tailscale DNS via proxy name
+		if addr == "" {
+			err = errors.New("missing Tailscale proxy name")
+		}
+	case "dhcp":
+		addr = server[len("dhcp://"):] // some special notation cannot be parsed by url
+		dnsNetType = "dhcp"            // UDP from DHCP
+		if addr == "system" {          // Compatible with old writing "dhcp://system"
+			dnsNetType = "system"
+			addr = ""
+		}
+	case "rcode":
+		dnsNetType = "rcode"
+		addr = u.Host
+		switch addr {
+		case "success",
+			"format_error",
+			"server_failure",
+			"name_error",
+			"not_implemented",
+			"refused":
+		default:
+			err = fmt.Errorf("unsupported RCode type: %s", addr)
+		}
+	default:
+		err = fmt.Errorf("unsupported scheme: %s", u.Scheme)
+	}
+	if err != nil {
+		return dns.NameServer{}, err
+	}
+
+	if respectRules && len(proxyName) == 0 {
+		proxyName = dns.RespectRules
+	}
+
+	return dns.NameServer{
+		Net:       dnsNetType,
+		Addr:      addr,
+		ProxyName: proxyName,
+		Params:    params,
+		PreferH3:  preferH3,
+	}, nil
+}
+
 func init() {
 	dns.ParseNameServer = func(servers []string) ([]dns.NameServer, error) { // using by wireguard
-		return parseNameServer(servers, false, false)
+		return parseNameServers(servers, false, false, "dns", &issueCollector{})
 	}
 }
 
@@ -1527,93 +1803,106 @@ func parsePureDNSServer(server string) string {
 	}
 }
 
-func parseNameServerPolicy(nsPolicy *orderedmap.OrderedMap[string, any], ruleProviders map[string]P.RuleProvider, respectRules bool, preferH3 bool, pc *parseContext) ([]dns.Policy, error) {
+// parseNameServerPolicy parses the policy at path.
+func parseNameServerPolicy(nsPolicy *orderedmap.OrderedMap[string, any], ruleProviders map[string]P.RuleProvider, respectRules bool, preferH3 bool, path string, pc *parseContext, issues *issueCollector) ([]dns.Policy, error) {
 	var policy []dns.Policy
 
 	for pair := nsPolicy.Oldest(); pair != nil; pair = pair.Next() {
-		k, v := pair.Key, pair.Value
-		servers, err := utils.ToStringSlice(v)
+		keyPath := joinPath(path, pair.Key)
+		servers, err := utils.ToStringSlice(pair.Value)
+		if err != nil {
+			if err := issues.failAt(keyPath, err); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		nameservers, err := parseNameServers(servers, respectRules, preferH3, keyPath, issues)
 		if err != nil {
 			return nil, err
 		}
-		nameservers, err := parseNameServer(servers, respectRules, preferH3)
-		if err != nil {
-			return nil, err
-		}
-		kLower := strings.ToLower(k)
-		if strings.Contains(kLower, ",") {
-			if strings.HasPrefix(kLower, "geosite:") {
-				subkeys := strings.Split(k, ":")
-				subkeys = subkeys[1:]
-				subkeys = strings.Split(subkeys[0], ",")
-				for _, subkey := range subkeys {
-					newKey := "geosite:" + subkey
-					policy = append(policy, dns.Policy{Domain: newKey, NameServers: nameservers})
-				}
-			} else if strings.HasPrefix(kLower, "rule-set:") {
-				subkeys := strings.Split(k, ":")
-				subkeys = subkeys[1:]
-				subkeys = strings.Split(subkeys[0], ",")
-				for _, subkey := range subkeys {
-					newKey := "rule-set:" + subkey
-					policy = append(policy, dns.Policy{Domain: newKey, NameServers: nameservers})
-				}
-			} else {
-				subkeys := strings.Split(k, ",")
-				for _, subkey := range subkeys {
-					policy = append(policy, dns.Policy{Domain: subkey, NameServers: nameservers})
-				}
-			}
-		} else {
-			if strings.HasPrefix(kLower, "geosite:") {
-				policy = append(policy, dns.Policy{Domain: "geosite:" + k[8:], NameServers: nameservers})
-			} else if strings.HasPrefix(kLower, "rule-set:") {
-				policy = append(policy, dns.Policy{Domain: "rule-set:" + k[9:], NameServers: nameservers})
-			} else {
-				policy = append(policy, dns.Policy{Domain: k, NameServers: nameservers})
-			}
-		}
-	}
-
-	for idx, p := range policy {
-		domain, nameservers := p.Domain, p.NameServers
-
-		if strings.HasPrefix(domain, "rule-set:") {
-			domainSetName := domain[9:]
-			matcher, err := parseDomainRuleSet(domainSetName, "dns.nameserver-policy", ruleProviders)
+		for _, domain := range splitPolicyKey(pair.Key) {
+			entry, err := parsePolicyDomain(domain, path, ruleProviders, pc)
 			if err != nil {
-				return nil, err
+				if err := issues.failAt(keyPath, err); err != nil {
+					return nil, err
+				}
+				continue
 			}
-			pc.addExternalRuleProvider(domainSetName)
-			policy[idx] = dns.Policy{Matcher: matcher, NameServers: nameservers}
-		} else if strings.HasPrefix(domain, "geosite:") {
-			country := domain[8:]
-			matcher, err := RC.NewGEOSITEWithSettings(pc.settings, country, "dns.nameserver-policy")
-			if err != nil {
-				return nil, err
-			}
-			policy[idx] = dns.Policy{Matcher: matcher, NameServers: nameservers}
-		} else {
-			if _, valid := trie.ValidAndSplitDomain(domain); !valid {
-				return nil, fmt.Errorf("DNS ResoverRule invalid domain: %s", domain)
-			}
+			entry.NameServers = nameservers
+			policy = append(policy, entry)
 		}
 	}
 
 	return policy, nil
 }
 
-func parseDNS(rawCfg *RawConfig, ruleProviders map[string]P.RuleProvider, pc *parseContext) (*DNS, error) {
+// splitPolicyKey returns what a key of a nameserver policy applies to. The
+// prefix of a list counts for all of it, so "geosite:cn,private" becomes
+// "geosite:cn" and "geosite:private".
+func splitPolicyKey(key string) []string {
+	for _, prefix := range []string{"geosite:", "rule-set:"} {
+		names, ok := matcherNames(key, prefix)
+		if !ok {
+			continue
+		}
+		if !strings.Contains(key, ",") {
+			return []string{prefix + key[len(prefix):]}
+		}
+		domains := make([]string, 0, len(names))
+		for _, name := range names {
+			domains = append(domains, prefix+name)
+		}
+		return domains
+	}
+	return strings.Split(key, ",")
+}
+
+// parsePolicyDomain returns the policy for an element of splitPolicyKey, without
+// its nameservers.
+func parsePolicyDomain(domain string, adapterName string, ruleProviders map[string]P.RuleProvider, pc *parseContext) (dns.Policy, error) {
+	if name, ok := strings.CutPrefix(domain, "rule-set:"); ok {
+		matcher, err := parseDomainRuleSet(name, adapterName, ruleProviders)
+		if err != nil {
+			return dns.Policy{}, err
+		}
+		pc.addExternalRuleProvider(name)
+		return dns.Policy{Matcher: matcher}, nil
+	}
+	if country, ok := strings.CutPrefix(domain, "geosite:"); ok {
+		matcher, err := RC.NewGEOSITEWithSettings(pc.settings, country, adapterName)
+		if err != nil {
+			return dns.Policy{}, err
+		}
+		return dns.Policy{Matcher: matcher}, nil
+	}
+	if err := trie.ValidateDomain(domain); err != nil {
+		return dns.Policy{}, err
+	}
+	return dns.Policy{Domain: domain}, nil
+}
+
+// parseDNS returns an incomplete configuration instead of nil when issues keeps
+// going, because the TUN and iptables checks need one.
+func parseDNS(rawCfg *RawConfig, ruleProviders map[string]P.RuleProvider, pc *parseContext, issues *issueCollector) (*DNS, error) {
 	cfg := rawCfg.DNS
 	if cfg.Enable && len(cfg.NameServer) == 0 {
-		return nil, fmt.Errorf("if DNS configuration is turned on, NameServer cannot be empty")
+		err := errors.New("if DNS configuration is turned on, NameServer cannot be empty")
+		if err := issues.fail("dns.nameserver", "", "", err); err != nil {
+			return nil, err
+		}
 	}
 
 	if cfg.RespectRules && len(cfg.ProxyServerNameserver) == 0 {
-		return nil, fmt.Errorf("if “respect-rules” is turned on, “proxy-server-nameserver” cannot be empty")
+		err := errors.New("if “respect-rules” is turned on, “proxy-server-nameserver” cannot be empty")
+		if err := issues.fail("dns.respect-rules", "", "", err); err != nil {
+			return nil, err
+		}
 	}
 	if cfg.CacheMaxSize < 0 {
-		return nil, errors.New("DNS cache-max-size cannot be negative")
+		err := errors.New("DNS cache-max-size cannot be negative")
+		if err := issues.fail("dns.cache-max-size", "", "", err); err != nil {
+			return nil, err
+		}
 	}
 
 	dnsCfg := &DNS{
@@ -1630,98 +1919,108 @@ func parseDNS(rawCfg *RawConfig, ruleProviders map[string]P.RuleProvider, pc *pa
 		CacheMaxSize:      cfg.CacheMaxSize,
 	}
 	var err error
-	if dnsCfg.NameServer, err = parseNameServer(cfg.NameServer, cfg.RespectRules, cfg.PreferH3); err != nil {
+	if dnsCfg.NameServer, err = parseNameServers(cfg.NameServer, cfg.RespectRules, cfg.PreferH3, "dns.nameserver", issues); err != nil {
 		return nil, err
 	}
 
-	if dnsCfg.Fallback, err = parseNameServer(cfg.Fallback, cfg.RespectRules, cfg.PreferH3); err != nil {
+	if dnsCfg.Fallback, err = parseNameServers(cfg.Fallback, cfg.RespectRules, cfg.PreferH3, "dns.fallback", issues); err != nil {
 		return nil, err
 	}
 
-	if dnsCfg.NameServerPolicy, err = parseNameServerPolicy(cfg.NameServerPolicy, ruleProviders, cfg.RespectRules, cfg.PreferH3, pc); err != nil {
+	if dnsCfg.NameServerPolicy, err = parseNameServerPolicy(cfg.NameServerPolicy, ruleProviders, cfg.RespectRules, cfg.PreferH3, "dns.nameserver-policy", pc, issues); err != nil {
 		return nil, err
 	}
 
-	if dnsCfg.ProxyServerNameserver, err = parseNameServer(cfg.ProxyServerNameserver, false, cfg.PreferH3); err != nil {
+	if dnsCfg.ProxyServerNameserver, err = parseNameServers(cfg.ProxyServerNameserver, false, cfg.PreferH3, "dns.proxy-server-nameserver", issues); err != nil {
 		return nil, err
 	}
 
-	if dnsCfg.ProxyServerPolicy, err = parseNameServerPolicy(cfg.ProxyServerNameserverPolicy, ruleProviders, false, cfg.PreferH3, pc); err != nil {
+	if dnsCfg.ProxyServerPolicy, err = parseNameServerPolicy(cfg.ProxyServerNameserverPolicy, ruleProviders, false, cfg.PreferH3, "dns.proxy-server-nameserver-policy", pc, issues); err != nil {
 		return nil, err
 	}
-	if len(dnsCfg.ProxyServerPolicy) != 0 && len(dnsCfg.ProxyServerNameserver) == 0 {
-		return nil, errors.New("disallow empty `proxy-server-nameserver` when `proxy-server-nameserver-policy` is set")
+	if len(dnsCfg.ProxyServerPolicy) != 0 && len(cfg.ProxyServerNameserver) == 0 {
+		err := errors.New("disallow empty `proxy-server-nameserver` when `proxy-server-nameserver-policy` is set")
+		if err := issues.fail("dns.proxy-server-nameserver-policy", "", "", err); err != nil {
+			return nil, err
+		}
 	}
 
-	if dnsCfg.DirectNameServer, err = parseNameServer(cfg.DirectNameServer, false, cfg.PreferH3); err != nil {
+	if dnsCfg.DirectNameServer, err = parseNameServers(cfg.DirectNameServer, false, cfg.PreferH3, "dns.direct-nameserver", issues); err != nil {
 		return nil, err
 	}
 	dnsCfg.DirectFollowPolicy = cfg.DirectNameServerFollowPolicy
 
 	if len(cfg.DefaultNameserver) == 0 {
-		return nil, errors.New("default nameserver should have at least one nameserver")
+		err := errors.New("default nameserver should have at least one nameserver")
+		if err := issues.fail("dns.default-nameserver", "", "", err); err != nil {
+			return nil, err
+		}
 	}
-	if dnsCfg.DefaultNameserver, err = parseNameServer(cfg.DefaultNameserver, false, cfg.PreferH3); err != nil {
+	if dnsCfg.DefaultNameserver, err = parseNameServers(cfg.DefaultNameserver, false, cfg.PreferH3, "dns.default-nameserver", issues); err != nil {
 		return nil, err
 	}
 	// check default nameserver is pure ip addr
-	for _, ns := range dnsCfg.DefaultNameserver {
-		if ns.Net == "system" {
+	for idx, server := range cfg.DefaultNameserver {
+		ns, err := parseNameServer(server, false, cfg.PreferH3)
+		if err != nil || isPureIPNameServer(ns) { // the error is already handled above
 			continue
 		}
-		host, _, err := net.SplitHostPort(ns.Addr)
-		if err != nil || net.ParseIP(host) == nil {
-			u, err := url.Parse(ns.Addr)
-			if err == nil && net.ParseIP(u.Host) == nil {
-				if ip, _, err := net.SplitHostPort(u.Host); err != nil || net.ParseIP(ip) == nil {
-					return nil, errors.New("default nameserver should be pure IP")
-				}
-			}
+		err = errors.New("default nameserver should be pure IP")
+		if err := issues.failAt(elementPath("dns.default-nameserver", idx), err); err != nil {
+			return nil, err
 		}
 	}
 
 	if cfg.FakeIPRange != "" {
-		dnsCfg.FakeIPRange, err = netip.ParsePrefix(cfg.FakeIPRange)
-		if err != nil {
-			return nil, err
+		fakeIPRange, err := netip.ParsePrefix(cfg.FakeIPRange)
+		if err == nil && !fakeIPRange.Addr().Is4() {
+			err = errors.New("must be a IPv4 prefix")
 		}
-		if !dnsCfg.FakeIPRange.Addr().Is4() {
-			return nil, errors.New("dns.fake-ip-range must be a IPv4 prefix")
+		if err == nil {
+			dnsCfg.FakeIPRange = fakeIPRange
+		} else if err := issues.failAt("dns.fake-ip-range", err); err != nil {
+			return nil, err
 		}
 	}
 
 	if cfg.FakeIPRange6 != "" {
-		dnsCfg.FakeIPRange6, err = netip.ParsePrefix(cfg.FakeIPRange6)
-		if err != nil {
-			return nil, err
+		fakeIPRange6, err := netip.ParsePrefix(cfg.FakeIPRange6)
+		if err == nil && !fakeIPRange6.Addr().Is6() {
+			err = errors.New("must be a IPv6 prefix")
 		}
-		if !dnsCfg.FakeIPRange6.Addr().Is6() {
-			return nil, errors.New("dns.fake-ip-range6 must be a IPv6 prefix")
+		if err == nil {
+			dnsCfg.FakeIPRange6 = fakeIPRange6
+		} else if err := issues.failAt("dns.fake-ip-range6", err); err != nil {
+			return nil, err
 		}
 	}
 
 	if cfg.EnhancedMode == C.DNSFakeIP {
-		var fakeIPTrie *trie.DomainTrie[struct{}]
-		if len(dnsCfg.Fallback) != 0 {
-			fakeIPTrie = trie.New[struct{}]()
-			for _, fb := range dnsCfg.Fallback {
-				if net.ParseIP(fb.Addr) != nil {
-					continue
-				}
-				_ = fakeIPTrie.Insert(fb.Addr, struct{}{})
-			}
-		}
-
 		skipper := &fakeip.Skipper{Mode: cfg.FakeIPFilterMode}
 
 		if cfg.FakeIPFilterMode == C.FilterRule {
-			rules, err := parseFakeIPRules(cfg.FakeIPFilter, ruleProviders, pc)
+			rules, err := parseFakeIPRules(cfg.FakeIPFilter, ruleProviders, pc, issues)
 			if err != nil {
 				return nil, err
 			}
 			skipper.Rules = rules
 		} else {
-			host, err := parseDomain(cfg.FakeIPFilter, fakeIPTrie, "dns.fake-ip-filter", ruleProviders, pc)
+			// The fallback servers need their real addresses.
+			domains := &trie.DomainSetBuilder{}
+			for _, fb := range dnsCfg.Fallback {
+				if fb.Addr == "" || net.ParseIP(fb.Addr) != nil {
+					continue
+				}
+				if err := domains.Insert(fb.Addr); err != nil {
+					reason := err.Error()
+					if strings.Contains(fb.Addr, "://") { // may contain credentials
+						reason = fmt.Sprintf("%s %q", trie.ErrInvalidDomain, mihomoHttp.RedactURL(fb.Addr))
+					}
+					issues.warn("dns.fallback", "", "", reason+", the server is not excluded from fake-ip")
+				}
+			}
+
+			host, err := parseDomain(cfg.FakeIPFilter, domains, "dns.fake-ip-filter", ruleProviders, pc, issues)
 			if err != nil {
 				return nil, err
 			}
@@ -1738,10 +2037,11 @@ func parseDNS(rawCfg *RawConfig, ruleProviders map[string]P.RuleProvider, pc *pa
 				Size:        1000,
 				Persistence: rawCfg.Profile.StoreFakeIP,
 			})
-			if err != nil {
+			if err == nil {
+				dnsCfg.FakeIPPool = pool
+			} else if err := issues.failAt("dns.fake-ip-range", err); err != nil {
 				return nil, err
 			}
-			dnsCfg.FakeIPPool = pool
 		}
 
 		if dnsCfg.FakeIPRange6.IsValid() {
@@ -1750,57 +2050,70 @@ func parseDNS(rawCfg *RawConfig, ruleProviders map[string]P.RuleProvider, pc *pa
 				Size:        1000,
 				Persistence: rawCfg.Profile.StoreFakeIP,
 			})
-			if err != nil {
+			if err == nil {
+				dnsCfg.FakeIPPool6 = pool6
+			} else if err := issues.failAt("dns.fake-ip-range6", err); err != nil {
 				return nil, err
 			}
-			dnsCfg.FakeIPPool6 = pool6
 		}
 
-		if dnsCfg.FakeIPPool == nil && dnsCfg.FakeIPPool6 == nil {
-			return nil, errors.New("disallow `fake-ip-range` and `fake-ip-range6` both empty with fake-ip mode")
+		if cfg.FakeIPRange == "" && cfg.FakeIPRange6 == "" {
+			err := errors.New("disallow `fake-ip-range` and `fake-ip-range6` both empty with fake-ip mode")
+			if err := issues.fail("dns.fake-ip-range", "", "", err); err != nil {
+				return nil, err
+			}
 		}
 	}
 
 	if len(cfg.Fallback) != 0 {
 		if cfg.FallbackFilter.GeoIP {
 			matcher, err := RC.NewGEOIPWithSettings(pc.settings, cfg.FallbackFilter.GeoIPCode, "dns.fallback-filter.geoip", false, true)
-			if err != nil {
-				return nil, fmt.Errorf("load GeoIP dns fallback filter error, %w", err)
+			if err == nil {
+				dnsCfg.FallbackIPFilter = append(dnsCfg.FallbackIPFilter, matcher.DnsFallbackFilter())
+			} else if err := issues.failAt("dns.fallback-filter.geoip", err); err != nil {
+				return nil, err
 			}
-			dnsCfg.FallbackIPFilter = append(dnsCfg.FallbackIPFilter, matcher.DnsFallbackFilter())
 		}
 		if len(cfg.FallbackFilter.IPCIDR) > 0 {
 			cidrSet := cidr.NewIpCidrSet()
 			for idx, ipcidr := range cfg.FallbackFilter.IPCIDR {
-				err = cidrSet.AddIpCidrForString(ipcidr)
-				if err != nil {
-					return nil, fmt.Errorf("DNS FallbackIP[%d] format error: %w", idx, err)
+				if err := cidrSet.AddIpCidrForString(ipcidr); err != nil {
+					if err := issues.failAt(elementPath("dns.fallback-filter.ipcidr", idx), err); err != nil {
+						return nil, err
+					}
 				}
 			}
-			err = cidrSet.Merge()
-			if err != nil {
-				return nil, err
+			if !cidrSet.IsEmpty() {
+				if err := cidrSet.Merge(); err != nil {
+					return nil, err
+				}
+				matcher := cidrSet // dns.fallback-filter.ipcidr
+				dnsCfg.FallbackIPFilter = append(dnsCfg.FallbackIPFilter, matcher)
 			}
-			matcher := cidrSet // dns.fallback-filter.ipcidr
-			dnsCfg.FallbackIPFilter = append(dnsCfg.FallbackIPFilter, matcher)
 		}
 		if len(cfg.FallbackFilter.Domain) > 0 {
-			domainTrie := trie.New[struct{}]()
+			domains := &trie.DomainSetBuilder{}
 			for idx, domain := range cfg.FallbackFilter.Domain {
-				err = domainTrie.Insert(domain, struct{}{})
-				if err != nil {
-					return nil, fmt.Errorf("DNS FallbackDomain[%d] format error: %w", idx, err)
+				if err := domains.Insert(domain); err != nil {
+					if err := issues.failAt(elementPath("dns.fallback-filter.domain", idx), err); err != nil {
+						return nil, err
+					}
 				}
 			}
-			matcher := domainTrie.NewDomainSet() // dns.fallback-filter.domain
-			dnsCfg.FallbackDomainFilter = append(dnsCfg.FallbackDomainFilter, matcher)
+			if !domains.IsEmpty() {
+				matcher := domains.Build() // dns.fallback-filter.domain
+				dnsCfg.FallbackDomainFilter = append(dnsCfg.FallbackDomainFilter, matcher)
+			}
 		}
 		if len(cfg.FallbackFilter.GeoSite) > 0 {
 			log.Warnln("replace fallback-filter.geosite with nameserver-policy, it will be removed in the future")
 			for idx, geoSite := range cfg.FallbackFilter.GeoSite {
 				matcher, err := RC.NewGEOSITEWithSettings(pc.settings, geoSite, "dns.fallback-filter.geosite")
 				if err != nil {
-					return nil, fmt.Errorf("DNS FallbackGeosite[%d] format error: %w", idx, err)
+					if err := issues.failAt(elementPath("dns.fallback-filter.geosite", idx), err); err != nil {
+						return nil, err
+					}
+					continue
 				}
 				dnsCfg.FallbackDomainFilter = append(dnsCfg.FallbackDomainFilter, matcher)
 			}
@@ -1811,56 +2124,85 @@ func parseDNS(rawCfg *RawConfig, ruleProviders map[string]P.RuleProvider, pc *pa
 	return dnsCfg, nil
 }
 
-func parseFakeIPRules(rawRules []string, ruleProviders map[string]P.RuleProvider, pc *parseContext) ([]C.Rule, error) {
+// isPureIPNameServer reports whether ns can be reached without resolving a
+// domain name first.
+func isPureIPNameServer(ns dns.NameServer) bool {
+	if ns.Net == "system" {
+		return true
+	}
+	if host, _, err := net.SplitHostPort(ns.Addr); err == nil && net.ParseIP(host) != nil {
+		return true
+	}
+	u, err := url.Parse(ns.Addr)
+	if err != nil || net.ParseIP(u.Host) != nil {
+		return true
+	}
+	ip, _, err := net.SplitHostPort(u.Host)
+	return err == nil && net.ParseIP(ip) != nil
+}
+
+func parseFakeIPRules(rawRules []string, ruleProviders map[string]P.RuleProvider, pc *parseContext, issues *issueCollector) ([]C.Rule, error) {
 	var rules []C.Rule
 
 	for idx, line := range rawRules {
-		tp, payload, action, params := RC.ParseRulePayload(line, true)
-
-		action = strings.ToLower(action)
-		if action != fakeip.UseFakeIP && action != fakeip.UseRealIP {
-			return nil, fmt.Errorf("dns.fake-ip-filter[%d] [%s] error: invalid action '%s', must be 'fake-ip' or 'real-ip'", idx, line, action)
-		}
-
-		if tp == "RULE-SET" {
-			if rp, ok := ruleProviders[payload]; !ok {
-				return nil, fmt.Errorf("dns.fake-ip-filter[%d] [%s] error: rule-set '%s' not found", idx, line, payload)
-			} else {
-				switch rp.Behavior() {
-				case P.IPCIDR:
-					return nil, fmt.Errorf("dns.fake-ip-filter[%d] [%s] error: rule-set behavior is %s, must be domain or classical", idx, line, rp.Behavior())
-				case P.Classical:
-					log.Warnln("%s provider is %s, only matching domain rules in fake-ip-filter", rp.Name(), rp.Behavior())
-				default:
-				}
-			}
-		}
-
-		parsed, err := pc.parseRule(tp, payload, action, params, nil)
+		rule, err := parseFakeIPRule(line, ruleProviders, pc)
 		if err != nil {
-			return nil, fmt.Errorf("dns.fake-ip-filter[%d] [%s] error: %w", idx, line, err)
-		}
-
-		if !isDomainRule(parsed.RuleType()) && parsed.RuleType() != C.MATCH {
-			return nil, fmt.Errorf("dns.fake-ip-filter[%d] [%s] error: rule type '%s' not supported, only domain-based rules allowed", idx, line, tp)
-		}
-
-		for _, name := range parsed.ProviderNames() {
-			if _, ok := ruleProviders[name]; !ok {
-				return nil, fmt.Errorf("dns.fake-ip-filter[%d] [%s] error: rule-set '%s' not found", idx, line, name)
+			if err := issues.failRule(elementPath("dns.fake-ip-filter", idx), line, err); err != nil {
+				return nil, err
 			}
-			pc.addExternalRuleProvider(name)
-		}
-		if binder, ok := parsed.(interface {
-			BindRuleProviders(map[string]P.RuleProvider)
-		}); ok {
-			binder.BindRuleProviders(ruleProviders)
+			continue
 		}
 
-		rules = append(rules, parsed)
+		rules = append(rules, rule)
 	}
 
 	return rules, nil
+}
+
+func parseFakeIPRule(line string, ruleProviders map[string]P.RuleProvider, pc *parseContext) (C.Rule, error) {
+	tp, payload, action, params := RC.ParseRulePayload(line, true)
+
+	action = strings.ToLower(action)
+	if action != fakeip.UseFakeIP && action != fakeip.UseRealIP {
+		return nil, fmt.Errorf("invalid action '%s', must be 'fake-ip' or 'real-ip'", action)
+	}
+
+	if tp == "RULE-SET" {
+		rp, ok := ruleProviders[payload]
+		if !ok {
+			return nil, missingRuleSet(payload, ruleProviders)
+		}
+		switch rp.Behavior() {
+		case P.IPCIDR:
+			return nil, fmt.Errorf("rule-set behavior is %s, must be domain or classical", rp.Behavior())
+		case P.Classical:
+			log.Warnln("%s provider is %s, only matching domain rules in fake-ip-filter", rp.Name(), rp.Behavior())
+		default:
+		}
+	}
+
+	parsed, err := pc.parseRule(tp, payload, action, params, nil)
+	if err != nil {
+		return nil, err
+	}
+
+	if !isDomainRule(parsed.RuleType()) && parsed.RuleType() != C.MATCH {
+		return nil, fmt.Errorf("rule type '%s' not supported, only domain-based rules allowed", tp)
+	}
+
+	for _, name := range parsed.ProviderNames() {
+		if _, ok := ruleProviders[name]; !ok {
+			return nil, missingRuleSet(name, ruleProviders)
+		}
+		pc.addExternalRuleProvider(name)
+	}
+	if binder, ok := parsed.(interface {
+		BindRuleProviders(map[string]P.RuleProvider)
+	}); ok {
+		binder.BindRuleProviders(ruleProviders)
+	}
+
+	return parsed, nil
 }
 
 func isDomainRule(rt C.RuleType) bool {
@@ -2086,11 +2428,31 @@ func parseTuicServer(rawTuic RawTuicServer, general *General) error {
 		ALPN:                  rawTuic.ALPN,
 		MaxUdpRelayPacketSize: rawTuic.MaxUdpRelayPacketSize,
 		CWND:                  rawTuic.CWND,
+		BBRProfile:            rawTuic.BBRProfile,
 	}
 	return nil
 }
 
-func parseSniffer(snifferRaw RawSniffer, ruleProviders map[string]P.RuleProvider, pc *parseContext) (*sniffer.Config, error) {
+// parseSnifferType looks up a protocol by its name, regardless of case.
+func parseSnifferType(name string) (snifferTypes.Type, error) {
+	for _, snifferType := range snifferTypes.List {
+		if snifferType.String() == strings.ToUpper(name) {
+			return snifferType, nil
+		}
+	}
+	return 0, &notFoundError{
+		kindSniffer, name, fmt.Sprintf("sniffer [%s] not found", name),
+		func() []string {
+			names := make([]string, 0, len(snifferTypes.List))
+			for _, snifferType := range snifferTypes.List {
+				names = append(names, snifferType.String())
+			}
+			return names
+		},
+	}
+}
+
+func parseSniffer(snifferRaw RawSniffer, ruleProviders map[string]P.RuleProvider, pc *parseContext, issues *issueCollector) (*sniffer.Config, error) {
 	snifferConfig := &sniffer.Config{
 		Enable:          snifferRaw.Enable,
 		ForceDnsMapping: snifferRaw.ForceDnsMapping,
@@ -2099,28 +2461,29 @@ func parseSniffer(snifferRaw RawSniffer, ruleProviders map[string]P.RuleProvider
 	loadSniffer := make(map[snifferTypes.Type]sniffer.SnifferConfig)
 
 	if len(snifferRaw.Sniff) != 0 {
-		for sniffType, sniffConfig := range snifferRaw.Sniff {
-			find := false
+		for _, sniffType := range sortedKeys(snifferRaw.Sniff) {
+			sniffConfig := snifferRaw.Sniff[sniffType]
+			path := joinPath("sniffer.sniff", sniffType)
 			ports, err := utils.NewUnsignedRangesFromList[uint16](sniffConfig.Ports)
 			if err != nil {
-				return nil, err
+				if err := issues.failAt(path+".ports", err); err != nil {
+					return nil, err
+				}
 			}
 			overrideDest := snifferRaw.OverrideDest
 			if sniffConfig.OverrideDest != nil {
 				overrideDest = *sniffConfig.OverrideDest
 			}
-			for _, snifferType := range snifferTypes.List {
-				if snifferType.String() == strings.ToUpper(sniffType) {
-					find = true
-					loadSniffer[snifferType] = sniffer.SnifferConfig{
-						Ports:        ports,
-						OverrideDest: overrideDest,
-					}
+			snifferType, err := parseSnifferType(sniffType)
+			if err != nil {
+				if err := issues.failAt(path, err); err != nil {
+					return nil, err
 				}
+				continue
 			}
-
-			if !find {
-				return nil, fmt.Errorf("not find the sniffer[%s]", sniffType)
+			loadSniffer[snifferType] = sniffer.SnifferConfig{
+				Ports:        ports,
+				OverrideDest: overrideDest,
 			}
 		}
 	} else {
@@ -2130,156 +2493,160 @@ func parseSniffer(snifferRaw RawSniffer, ruleProviders map[string]P.RuleProvider
 		}
 		globalPorts, err := utils.NewUnsignedRangesFromList[uint16](snifferRaw.Ports)
 		if err != nil {
-			return nil, err
+			if err := issues.failAt("sniffer.port-whitelist", err); err != nil {
+				return nil, err
+			}
 		}
 
-		for _, snifferName := range snifferRaw.Sniffing {
-			find := false
-			for _, snifferType := range snifferTypes.List {
-				if snifferType.String() == strings.ToUpper(snifferName) {
-					find = true
-					loadSniffer[snifferType] = sniffer.SnifferConfig{
-						Ports:        globalPorts,
-						OverrideDest: snifferRaw.OverrideDest,
-					}
+		for idx, snifferName := range snifferRaw.Sniffing {
+			snifferType, err := parseSnifferType(snifferName)
+			if err != nil {
+				if err := issues.failAt(elementPath("sniffer.sniffing", idx), err); err != nil {
+					return nil, err
 				}
+				continue
 			}
-
-			if !find {
-				return nil, fmt.Errorf("not find the sniffer[%s]", snifferName)
+			loadSniffer[snifferType] = sniffer.SnifferConfig{
+				Ports:        globalPorts,
+				OverrideDest: snifferRaw.OverrideDest,
 			}
 		}
 	}
 
 	snifferConfig.Sniffers = loadSniffer
 
-	forceDomain, err := parseDomain(snifferRaw.ForceDomain, nil, "sniffer.force-domain", ruleProviders, pc)
+	forceDomain, err := parseDomain(snifferRaw.ForceDomain, nil, "sniffer.force-domain", ruleProviders, pc, issues)
 	if err != nil {
-		return nil, fmt.Errorf("error in force-domain, error:%w", err)
+		return nil, err
 	}
 	snifferConfig.ForceDomain = forceDomain
 
-	skipSrcAddress, err := parseIPCIDR(snifferRaw.SkipSrcAddress, nil, "sniffer.skip-src-address", ruleProviders, pc)
+	skipSrcAddress, err := parseIPCIDR(snifferRaw.SkipSrcAddress, "sniffer.skip-src-address", ruleProviders, pc, issues)
 	if err != nil {
-		return nil, fmt.Errorf("error in skip-src-address, error:%w", err)
+		return nil, err
 	}
 	snifferConfig.SkipSrcAddress = skipSrcAddress
 
-	skipDstAddress, err := parseIPCIDR(snifferRaw.SkipDstAddress, nil, "sniffer.skip-dst-address", ruleProviders, pc)
+	skipDstAddress, err := parseIPCIDR(snifferRaw.SkipDstAddress, "sniffer.skip-dst-address", ruleProviders, pc, issues)
 	if err != nil {
-		return nil, fmt.Errorf("error in skip-dst-address, error:%w", err)
+		return nil, err
 	}
 	snifferConfig.SkipDstAddress = skipDstAddress
 
-	skipDomain, err := parseDomain(snifferRaw.SkipDomain, nil, "sniffer.skip-domain", ruleProviders, pc)
+	skipDomain, err := parseDomain(snifferRaw.SkipDomain, nil, "sniffer.skip-domain", ruleProviders, pc, issues)
 	if err != nil {
-		return nil, fmt.Errorf("error in skip-domain, error:%w", err)
+		return nil, err
 	}
 	snifferConfig.SkipDomain = skipDomain
 
 	return snifferConfig, nil
 }
 
-func parseIPCIDR(addresses []string, cidrSet *cidr.IpCidrSet, adapterName string, ruleProviders map[string]P.RuleProvider, pc *parseContext) (matchers []C.IpMatcher, err error) {
-	var matcher C.IpMatcher
-	for _, ipcidr := range addresses {
-		ipcidrLower := strings.ToLower(ipcidr)
-		if strings.HasPrefix(ipcidrLower, "geoip:") {
-			subkeys := strings.Split(ipcidr, ":")
-			subkeys = subkeys[1:]
-			subkeys = strings.Split(subkeys[0], ",")
-			for _, country := range subkeys {
-				matcher, err = RC.NewGEOIPWithSettings(pc.settings, country, adapterName, false, false)
+// matcherNames returns the names in an entry such as "geosite:cn,private". ok is
+// false when the entry does not start with prefix, whose case does not matter.
+func matcherNames(entry, prefix string) (names []string, ok bool) {
+	if !strings.HasPrefix(strings.ToLower(entry), prefix) {
+		return nil, false
+	}
+	return strings.Split(strings.Split(entry, ":")[1], ","), true
+}
+
+// parseIPCIDR parses the addresses in the field called adapterName.
+func parseIPCIDR(addresses []string, adapterName string, ruleProviders map[string]P.RuleProvider, pc *parseContext, issues *issueCollector) ([]C.IpMatcher, error) {
+	var matchers []C.IpMatcher
+	cidrSet := cidr.NewIpCidrSet()
+	for idx, ipcidr := range addresses {
+		path := elementPath(adapterName, idx)
+		if countries, ok := matcherNames(ipcidr, "geoip:"); ok {
+			for _, country := range countries {
+				matcher, err := RC.NewGEOIPWithSettings(pc.settings, country, adapterName, false, false)
 				if err != nil {
-					return nil, err
+					if err := issues.failAt(path, err); err != nil {
+						return nil, err
+					}
+					continue
 				}
 				matchers = append(matchers, matcher)
 			}
-		} else if strings.HasPrefix(ipcidrLower, "rule-set:") {
-			subkeys := strings.Split(ipcidr, ":")
-			subkeys = subkeys[1:]
-			subkeys = strings.Split(subkeys[0], ",")
-			for _, domainSetName := range subkeys {
-				matcher, err = parseIPRuleSet(domainSetName, adapterName, ruleProviders)
+		} else if names, ok := matcherNames(ipcidr, "rule-set:"); ok {
+			for _, name := range names {
+				matcher, err := parseIPRuleSet(name, adapterName, ruleProviders)
 				if err != nil {
-					return nil, err
+					if err := issues.failAt(path, err); err != nil {
+						return nil, err
+					}
+					continue
 				}
-				pc.addExternalRuleProvider(domainSetName)
+				pc.addExternalRuleProvider(name)
 				matchers = append(matchers, matcher)
 			}
-		} else {
-			if cidrSet == nil {
-				cidrSet = cidr.NewIpCidrSet()
-			}
-			err = cidrSet.AddIpCidrForString(ipcidr)
-			if err != nil {
+		} else if err := cidrSet.AddIpCidrForString(ipcidr); err != nil {
+			if err := issues.failAt(path, err); err != nil {
 				return nil, err
 			}
 		}
 	}
 	if !cidrSet.IsEmpty() {
-		err = cidrSet.Merge()
-		if err != nil {
+		if err := cidrSet.Merge(); err != nil {
 			return nil, err
 		}
-		matcher = cidrSet
-		matchers = append(matchers, matcher)
+		matchers = append(matchers, cidrSet)
 	}
-	return
+	return matchers, nil
 }
 
-func parseDomain(domains []string, domainTrie *trie.DomainTrie[struct{}], adapterName string, ruleProviders map[string]P.RuleProvider, pc *parseContext) (matchers []C.DomainMatcher, err error) {
-	var matcher C.DomainMatcher
-	for _, domain := range domains {
-		domainLower := strings.ToLower(domain)
-		if strings.HasPrefix(domainLower, "geosite:") {
-			subkeys := strings.Split(domain, ":")
-			subkeys = subkeys[1:]
-			subkeys = strings.Split(subkeys[0], ",")
-			for _, country := range subkeys {
-				matcher, err = RC.NewGEOSITEWithSettings(pc.settings, country, adapterName)
+// parseDomain parses the domains in the field called adapterName. The plain ones
+// end up in one matcher with those that are already in builder, which may be nil.
+func parseDomain(domains []string, builder *trie.DomainSetBuilder, adapterName string, ruleProviders map[string]P.RuleProvider, pc *parseContext, issues *issueCollector) ([]C.DomainMatcher, error) {
+	var matchers []C.DomainMatcher
+	if builder == nil {
+		builder = &trie.DomainSetBuilder{}
+	}
+	for idx, domain := range domains {
+		path := elementPath(adapterName, idx)
+		if countries, ok := matcherNames(domain, "geosite:"); ok {
+			for _, country := range countries {
+				matcher, err := RC.NewGEOSITEWithSettings(pc.settings, country, adapterName)
 				if err != nil {
-					return nil, err
+					if err := issues.failAt(path, err); err != nil {
+						return nil, err
+					}
+					continue
 				}
 				matchers = append(matchers, matcher)
 			}
-		} else if strings.HasPrefix(domainLower, "rule-set:") {
-			subkeys := strings.Split(domain, ":")
-			subkeys = subkeys[1:]
-			subkeys = strings.Split(subkeys[0], ",")
-			for _, domainSetName := range subkeys {
-				matcher, err = parseDomainRuleSet(domainSetName, adapterName, ruleProviders)
+		} else if names, ok := matcherNames(domain, "rule-set:"); ok {
+			for _, name := range names {
+				matcher, err := parseDomainRuleSet(name, adapterName, ruleProviders)
 				if err != nil {
-					return nil, err
+					if err := issues.failAt(path, err); err != nil {
+						return nil, err
+					}
+					continue
 				}
-				pc.addExternalRuleProvider(domainSetName)
+				pc.addExternalRuleProvider(name)
 				matchers = append(matchers, matcher)
 			}
-		} else {
-			if domainTrie == nil {
-				domainTrie = trie.New[struct{}]()
-			}
-			err = domainTrie.Insert(domain, struct{}{})
-			if err != nil {
+		} else if err := builder.Insert(domain); err != nil {
+			if err := issues.failAt(path, err); err != nil {
 				return nil, err
 			}
 		}
 	}
-	if !domainTrie.IsEmpty() {
-		matcher = domainTrie.NewDomainSet()
-		matchers = append(matchers, matcher)
+	if !builder.IsEmpty() {
+		matchers = append(matchers, builder.Build())
 	}
-	return
+	return matchers, nil
 }
 
 func parseIPRuleSet(domainSetName string, adapterName string, ruleProviders map[string]P.RuleProvider) (C.IpMatcher, error) {
 	rp, ok := ruleProviders[domainSetName]
 	if !ok {
-		return nil, fmt.Errorf("not found rule-set: %s", domainSetName)
+		return nil, missingRuleSet(domainSetName, ruleProviders)
 	}
 	switch rp.Behavior() {
 	case P.Domain:
-		return nil, fmt.Errorf("rule provider type error, except ipcidr,actual %s", rp.Behavior())
+		return nil, fmt.Errorf("rule provider type error, expect ipcidr, actual %s", rp.Behavior())
 	case P.Classical:
 		log.Warnln("%s provider is %s, only matching it contain ip rule", rp.Name(), rp.Behavior())
 	}
@@ -2289,11 +2656,11 @@ func parseIPRuleSet(domainSetName string, adapterName string, ruleProviders map[
 func parseDomainRuleSet(domainSetName string, adapterName string, ruleProviders map[string]P.RuleProvider) (C.DomainMatcher, error) {
 	rp, ok := ruleProviders[domainSetName]
 	if !ok {
-		return nil, fmt.Errorf("not found rule-set: %s", domainSetName)
+		return nil, missingRuleSet(domainSetName, ruleProviders)
 	}
 	switch rp.Behavior() {
 	case P.IPCIDR:
-		return nil, fmt.Errorf("rule provider type error, except domain,actual %s", rp.Behavior())
+		return nil, fmt.Errorf("rule provider type error, expect domain, actual %s", rp.Behavior())
 	case P.Classical:
 		log.Warnln("%s provider is %s, only matching it contain domain rule", rp.Name(), rp.Behavior())
 	}

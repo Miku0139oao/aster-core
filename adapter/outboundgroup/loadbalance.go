@@ -21,6 +21,7 @@ import (
 
 type LoadBalanceOption struct {
 	Strategy string `group:"strategy,omitempty"`
+	HashKey  string `group:"hash-key,omitempty"`
 }
 
 type LoadBalance struct {
@@ -33,7 +34,13 @@ type LoadBalance struct {
 
 type strategyFn = func(proxies []C.Proxy, metadata *C.Metadata, touch bool) C.Proxy
 
-var errStrategy = errors.New("unsupported strategy")
+var (
+	errStrategy = errors.New("unsupported strategy")
+	errHashKey  = errors.New("unsupported hash-key")
+)
+
+// keyFn derives the value a hashing strategy pins a request on.
+type keyFn = func(metadata *C.Metadata) string
 
 func getKey(metadata *C.Metadata) string {
 	if metadata == nil {
@@ -66,6 +73,32 @@ func getKeyWithSrcAndDst(metadata *C.Metadata) string {
 	}
 
 	return fmt.Sprintf("%s%s", src, dst)
+}
+
+// getKeyWithInUser pins on the authenticated inbound user, the same field the
+// IN-USER rule matches, so one user keeps one egress across destinations.
+// Requests without a user keep the strategy's own key instead of all landing on
+// one proxy.
+func getKeyWithInUser(fallback keyFn) keyFn {
+	return func(metadata *C.Metadata) string {
+		if metadata != nil && metadata.InUser != "" {
+			return metadata.InUser
+		}
+		return fallback(metadata)
+	}
+}
+
+// hashKey resolves the hash-key option into a decorator for the key the chosen
+// strategy uses by default.
+func hashKey(name string) (func(keyFn) keyFn, error) {
+	switch name {
+	case "":
+		return func(key keyFn) keyFn { return key }, nil
+	case "in-user":
+		return getKeyWithInUser, nil
+	default:
+		return nil, fmt.Errorf("%w: %s", errHashKey, name)
+	}
 }
 
 func jumpHash(key uint64, buckets int32) int32 {
@@ -155,10 +188,10 @@ func strategyRoundRobin(url string) strategyFn {
 	}
 }
 
-func strategyConsistentHashing(url string) strategyFn {
+func strategyConsistentHashing(url string, keyOf keyFn) strategyFn {
 	maxRetry := 5
 	return func(proxies []C.Proxy, metadata *C.Metadata, touch bool) C.Proxy {
-		key := utils.MapHash(getKey(metadata))
+		key := utils.MapHash(keyOf(metadata))
 		buckets := int32(len(proxies))
 		for i := 0; i < maxRetry; i, key = i+1, key+1 {
 			idx := jumpHash(key, buckets)
@@ -179,14 +212,14 @@ func strategyConsistentHashing(url string) strategyFn {
 	}
 }
 
-func strategyStickySessions(url string) strategyFn {
+func strategyStickySessions(url string, keyOf keyFn) strategyFn {
 	ttl := time.Minute * 10
 	maxRetry := 5
 	lruCache := lru.New[uint64, int](
 		lru.WithAge[uint64, int](int64(ttl.Seconds())),
 		lru.WithSize[uint64, int](1000))
 	return func(proxies []C.Proxy, metadata *C.Metadata, touch bool) C.Proxy {
-		key := utils.MapHash(getKeyWithSrcAndDst(metadata))
+		key := utils.MapHash(keyOf(metadata))
 		length := len(proxies)
 		idx, has := lruCache.Get(key)
 		recomputed := !has || idx >= length
@@ -249,14 +282,23 @@ func (lb *LoadBalance) Now() string {
 }
 
 func NewLoadBalance(option GroupCommonOption, loadBalanceOption LoadBalanceOption, emptyFallback C.Proxy, providers []P.ProxyProvider) (lb *LoadBalance, err error) {
+	withKey, err := hashKey(loadBalanceOption.HashKey)
+	if err != nil {
+		return nil, err
+	}
 	var strategyFn strategyFn
 	switch loadBalanceOption.Strategy {
 	case "", "consistent-hashing":
-		strategyFn = strategyConsistentHashing(option.URL)
+		strategyFn = strategyConsistentHashing(option.URL, withKey(getKey))
 	case "round-robin":
+		// The configuration expects sessions to stay on one proxy, which
+		// round-robin cannot provide.
+		if loadBalanceOption.HashKey != "" {
+			return nil, fmt.Errorf("%w: round-robin does not hash", errHashKey)
+		}
 		strategyFn = strategyRoundRobin(option.URL)
 	case "sticky-sessions":
-		strategyFn = strategyStickySessions(option.URL)
+		strategyFn = strategyStickySessions(option.URL, withKey(getKeyWithSrcAndDst))
 	default:
 		return nil, fmt.Errorf("%w: %s", errStrategy, loadBalanceOption.Strategy)
 	}

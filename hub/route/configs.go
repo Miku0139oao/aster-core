@@ -1,11 +1,18 @@
 package route
 
 import (
+	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"net/netip"
+	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 
 	"github.com/Miku0139oao/aster-core/adapter/inbound"
+	asterManager "github.com/Miku0139oao/aster-core/component/aster"
 	"github.com/Miku0139oao/aster-core/component/dialer"
 	"github.com/Miku0139oao/aster-core/component/kerneldirect"
 	"github.com/Miku0139oao/aster-core/component/process"
@@ -24,11 +31,78 @@ import (
 	"github.com/metacubex/http"
 )
 
-func configRouter() http.Handler {
+// configAccess describes how the controller that serves a request was started.
+type configAccess struct {
+	// authenticated is true when requests had to present the controller secret.
+	authenticated bool
+	// asterConfigured is true when the controller was started with a
+	// configuration that has an aster section, even if activating it failed.
+	asterConfigured bool
+}
+
+// allowsReplacement reports whether a request may replace the running
+// configuration with payload or the file at path. Without a controller secret,
+// the credentials and accounts Aster manages must not be exchanged through the
+// API: while Aster is in use only the current configuration file can be loaded
+// again, and a payload can never bring its own aster section. Another file is
+// checked by applyOtherFile, once its path is known to be safe to read.
+func (a configAccess) allowsReplacement(path, payload string) bool {
+	if a.authenticated {
+		return true
+	}
+	// Enabled is false after a failed activation, although the accounts are still
+	// stored, so the configuration of the controller counts as well.
+	if a.asterConfigured || asterManager.Default.Enabled() {
+		return payload == "" && (path == "" || isCurrentConfigPath(path))
+	}
+	return payload == "" || !hasAsterSection([]byte(payload))
+}
+
+// hasAsterSection reports whether content is a configuration with an aster
+// section. Content that cannot be read is not applied either, so it is left to
+// the ordinary parse, which reports why.
+func hasAsterSection(content []byte) bool {
+	rawConfig, err := config.UnmarshalRawConfig(content)
+	return err == nil && rawConfig.Aster != nil
+}
+
+var errReplacementForbidden = errors.New("replacing the configuration while using Aster requires a controller secret: set secret in the configuration file and restart. Without it, only the current configuration file can be reloaded")
+
+// applyOtherFile applies a file that is not the current configuration file for
+// a request without a controller secret. Such a file may have been downloaded,
+// for example by a provider, so it is no more trusted than a payload. It is read
+// only once: what was checked is what gets applied.
+func applyOtherFile(path string, force bool) error {
+	content, err := os.ReadFile(path)
+	if err == nil && len(content) == 0 {
+		err = fmt.Errorf("configuration file %s is empty", path)
+	}
+	if err != nil {
+		err = &executor.ParseError{Err: err}
+		executor.RecordApply(err)
+		return err
+	}
+	if hasAsterSection(content) {
+		return errReplacementForbidden
+	}
+	return executor.ApplyFromBytes(content, force)
+}
+
+func isCurrentConfigPath(path string) bool {
+	path, current := filepath.Clean(path), filepath.Clean(C.Path.Config())
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(path, current)
+	}
+	return path == current
+}
+
+func configRouter(access configAccess) http.Handler {
 	r := chi.NewRouter()
 	r.Get("/", getConfigs)
 	if !embedMode { // disallow update/patch configs in embed mode
-		r.Put("/", updateConfigs)
+		r.Put("/", func(w http.ResponseWriter, r *http.Request) {
+			applyConfigRequest(w, r, access)
+		})
 		r.Post("/geo", updateGeoDatabases)
 		r.Patch("/", patchConfigs)
 	}
@@ -422,25 +496,50 @@ type tunPatchValidationError struct {
 func (e *tunPatchValidationError) Error() string { return e.err.Error() }
 func (e *tunPatchValidationError) Unwrap() error { return e.err }
 
+// decodeStrictRequestJSON is decodeRequestJSON that rejects unknown fields.
+func decodeStrictRequestJSON(w http.ResponseWriter, r *http.Request, value any) error {
+	r.Body = http.MaxBytesReader(w, r.Body, requestBodyLimit)
+	defer io.Copy(io.Discard, r.Body) //nolint:errcheck
+	decoder := json.NewDecoder(r.Body)
+	decoder.DisallowUnknownFields()
+	return decoder.Decode(value)
+}
+
+// patchConfigs changes single settings of the running configuration. A listener
+// that cannot be started does not undo the other changes: it is reported in the
+// warning header, or as an error when the request asks for strict handling.
 func patchConfigs(w http.ResponseWriter, r *http.Request) {
+	strict := r.URL.Query().Get("strict") == "true"
+	decode := decodeRequestJSON
+	if strict {
+		decode = decodeStrictRequestJSON
+	}
 	var general *configSchema
-	if err := decodeRequestJSON(w, r, &general); err != nil {
-		writeDecodeJSONError(w, r, err)
+	if err := decode(w, r, &general); err != nil {
+		status, bodyErr := decodeJSONError(err)
+		if strings.HasPrefix(bodyErr.Detail, "unknown field ") {
+			bodyErr.Detail += "; use PUT /configs to replace the full configuration"
+		}
+		render.Status(r, status)
+		render.JSON(w, r, bodyErr)
 		return
 	}
 	// A JSON null body decodes to a nil pointer; reject it instead of
 	// dereferencing nil in applyConfigPatch.
 	if general == nil {
+		bodyErr := newErrorDetail(ErrBadRequest.Message, "request body must be a JSON object")
 		render.Status(r, http.StatusBadRequest)
-		render.JSON(w, r, ErrBadRequest)
+		render.JSON(w, r, bodyErr)
 		return
 	}
 
 	// PATCH mutates the same live globals and listeners that a full reload
 	// replaces, so it runs under the executor's configuration lock. Taking the
 	// lock here rather than around ApplyConfig avoids a self-deadlock.
-	if err := executor.PatchConfig(func() error {
-		return applyConfigPatch(general)
+	var warnings []string
+	if err := executor.PatchConfig(func() (err error) {
+		warnings, err = applyConfigPatch(general)
+		return err
 	}); err != nil {
 		var validationErr *tunPatchValidationError
 		if errors.As(err, &validationErr) {
@@ -452,10 +551,22 @@ func patchConfigs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if len(warnings) > 0 {
+		text := warningText(warnings)
+		if strict {
+			render.Status(r, http.StatusInternalServerError)
+			render.JSON(w, r, newError(text))
+			return
+		}
+		w.Header().Set(headerWarning, text)
+	}
 	render.NoContent(w, r)
 }
 
-func applyConfigPatch(general *configSchema) error {
+// applyConfigPatch applies the fields that are set in general. An error means
+// that nothing was changed. The warnings name the listeners affected by the
+// request that could not be started; everything else was applied.
+func applyConfigPatch(general *configSchema) (warnings []string, err error) {
 	previousInterface := dialer.DefaultInterface.Load()
 	if general.InterfaceName != nil {
 		dialer.DefaultInterface.Store(*general.InterfaceName)
@@ -484,7 +595,7 @@ func applyConfigPatch(general *configSchema) error {
 		if general.InterfaceName != nil {
 			dialer.DefaultInterface.Store(previousInterface)
 		}
-		return err
+		return nil, err
 	}
 
 	if general.AllowLan != nil {
@@ -515,16 +626,40 @@ func applyConfigPatch(general *configSchema) error {
 		dialer.SetTcpConcurrent(*general.TcpConcurrent)
 	}
 
-	ports := listener.GetPorts()
+	// The listeners log their failures. Only those the request has to do with are
+	// reported to the client, not one that already failed before.
+	addressChanged := general.AllowLan != nil || general.BindAddress != nil
+	report := func(requested bool, err error) {
+		if err != nil && (requested || addressChanged) {
+			warnings = append(warnings, err.Error())
+		}
+	}
 
-	listener.ReCreateHTTP(pointerOrDefault(general.Port, ports.Port), tunnel.Tunnel)
-	listener.ReCreateSocks(pointerOrDefault(general.SocksPort, ports.SocksPort), tunnel.Tunnel)
-	listener.ReCreateRedir(pointerOrDefault(general.RedirPort, ports.RedirPort), tunnel.Tunnel)
-	listener.ReCreateTProxy(pointerOrDefault(general.TProxyPort, ports.TProxyPort), tunnel.Tunnel)
-	listener.ReCreateMixed(pointerOrDefault(general.MixedPort, ports.MixedPort), tunnel.Tunnel)
-	listener.ReCreateShadowSocks(pointerOrDefault(general.ShadowSocksConfig, ports.ShadowSocksConfig), tunnel.Tunnel)
-	listener.ReCreateVmess(pointerOrDefault(general.VmessConfig, ports.VmessConfig), tunnel.Tunnel)
-	listener.ReCreateTuic(pointerOrDefaultTuicServer(general.TuicServer, listener.GetLastTuicConf()), tunnel.Tunnel)
+	// The requested ports include those of listeners that are down, so that a
+	// request that does not mention them tries again instead of turning them off.
+	current := listener.GetRequestedPorts()
+	ports := listener.Ports{
+		Port:              pointerOrDefault(general.Port, current.Port),
+		SocksPort:         pointerOrDefault(general.SocksPort, current.SocksPort),
+		RedirPort:         pointerOrDefault(general.RedirPort, current.RedirPort),
+		TProxyPort:        pointerOrDefault(general.TProxyPort, current.TProxyPort),
+		MixedPort:         pointerOrDefault(general.MixedPort, current.MixedPort),
+		ShadowSocksConfig: pointerOrDefault(general.ShadowSocksConfig, current.ShadowSocksConfig),
+		VmessConfig:       pointerOrDefault(general.VmessConfig, current.VmessConfig),
+	}
+	tuicServer := pointerOrDefaultTuicServer(general.TuicServer, listener.GetLastTuicConf())
+
+	// A listener that is turned off may hold the port another one moves to.
+	listener.ReleaseDisabled(ports, tuicServer.Enable, tunnel.Tunnel)
+
+	report(general.Port != nil, listener.ReCreateHTTP(ports.Port, tunnel.Tunnel))
+	report(general.SocksPort != nil, listener.ReCreateSocks(ports.SocksPort, tunnel.Tunnel))
+	report(general.RedirPort != nil, listener.ReCreateRedir(ports.RedirPort, tunnel.Tunnel))
+	report(general.TProxyPort != nil, listener.ReCreateTProxy(ports.TProxyPort, tunnel.Tunnel))
+	report(general.MixedPort != nil, listener.ReCreateMixed(ports.MixedPort, tunnel.Tunnel))
+	report(general.ShadowSocksConfig != nil, listener.ReCreateShadowSocks(ports.ShadowSocksConfig, tunnel.Tunnel))
+	report(general.VmessConfig != nil, listener.ReCreateVmess(ports.VmessConfig, tunnel.Tunnel))
+	report(general.TuicServer != nil, listener.ReCreateTuic(tuicServer, tunnel.Tunnel))
 
 	if general.Mode != nil {
 		tunnel.SetMode(*general.Mode)
@@ -541,16 +676,29 @@ func applyConfigPatch(general *configSchema) error {
 	if general.IPv6 != nil {
 		resolver.SetDisableIPv6(!*general.IPv6)
 	}
-	return nil
+	return warnings, nil
 }
 
+// updateConfigs handles PUT /configs for a request that is already authenticated.
 func updateConfigs(w http.ResponseWriter, r *http.Request) {
+	applyConfigRequest(w, r, configAccess{authenticated: true})
+}
+
+// applyConfigRequest replaces the running configuration with the payload or the
+// file named by the request, as far as access permits it.
+func applyConfigRequest(w http.ResponseWriter, r *http.Request, access configAccess) {
 	req := struct {
 		Path    string `json:"path"`
 		Payload string `json:"payload"`
 	}{}
 	if err := decodeRequestJSONLimit(w, r, &req, configPayloadBodyLimit); err != nil {
 		writeDecodeJSONError(w, r, err)
+		return
+	}
+
+	if !access.allowsReplacement(req.Path, req.Payload) {
+		render.Status(r, http.StatusForbidden)
+		render.JSON(w, r, newError(errReplacementForbidden.Error()))
 		return
 	}
 
@@ -576,10 +724,19 @@ func updateConfigs(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
-		err = executor.ApplyFromPath(req.Path, force)
+		if access.authenticated || isCurrentConfigPath(req.Path) {
+			err = executor.ApplyFromPath(req.Path, force)
+		} else {
+			err = applyOtherFile(req.Path, force)
+		}
 	}
 
 	if err != nil {
+		if errors.Is(err, errReplacementForbidden) {
+			render.Status(r, http.StatusForbidden)
+			render.JSON(w, r, newError(err.Error()))
+			return
+		}
 		var parseErr *executor.ParseError
 		if errors.As(err, &parseErr) {
 			render.Status(r, http.StatusBadRequest)
@@ -590,6 +747,9 @@ func updateConfigs(w http.ResponseWriter, r *http.Request) {
 		render.Status(r, http.StatusInternalServerError)
 		render.JSON(w, r, newError(err.Error()))
 		return
+	}
+	if names := executor.PendingControllerChanges(); len(names) > 0 {
+		w.Header().Set(headerRestartRequired, strings.Join(names, ","))
 	}
 	render.NoContent(w, r)
 }

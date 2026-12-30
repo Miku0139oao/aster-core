@@ -1,6 +1,7 @@
 package wrapper
 
 import (
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -9,35 +10,65 @@ import (
 
 type RuleWrapper struct {
 	C.Rule
-	disabled  atomic.Bool
+
+	// stats and index are written once by BindStats, before the rule list is
+	// published. Rules outside a bound list keep the zero values.
+	stats *PassStats
+	index int
+
+	disabled atomic.Bool
+
+	// Match counts every evaluation here.
 	hitCount  atomic.Uint64
 	hitAt     atomicTime
 	missCount atomic.Uint64
 	missAt    atomicTime
+
+	// scanHits counts the hits of MatchScan, whose misses are derived from
+	// stats. It is separate from hitCount because only these hits are part of
+	// the evaluations recorded in stats.
+	scanHits atomic.Uint64
+
+	// pauseMu guards the correction for the scans that passed this rule while
+	// it was disabled. It is only taken to change the disabled state and to
+	// read the statistics, never to match.
+	pauseMu         sync.Mutex
+	skipped         uint64 // evaluations recorded while the rule was disabled
+	markedEvaluated uint64 // evaluations recorded at the latest state change
+	markedAt        int64  // latest pass recorded at the latest state change
+	frozenAt        int64  // latest pass before the rule was last disabled
 }
 
 func (r *RuleWrapper) IsDisabled() bool {
 	return r.disabled.Load()
 }
 
+// SetDisabled walks the shared statistics of the rule list. Callers that change
+// many rules take one Snapshot and use SetDisabledAt.
 func (r *RuleWrapper) SetDisabled(v bool) {
-	r.disabled.Store(v)
+	evaluated, lastAt := r.passTotals()
+	r.SetDisabledAt(v, evaluated, lastAt)
 }
 
 func (r *RuleWrapper) HitCount() uint64 {
-	return r.hitCount.Load()
+	return r.hitCount.Load() + r.scanHits.Load()
 }
 
 func (r *RuleWrapper) HitAt() time.Time {
 	return r.hitAt.Load()
 }
 
+// MissCount walks the shared statistics of the rule list. Callers that read many
+// rules take one Snapshot and use MissStats.
 func (r *RuleWrapper) MissCount() uint64 {
-	return r.missCount.Load()
+	count, _ := r.MissStats(r.passTotals())
+	return count
 }
 
+// MissAt has the same cost as MissCount.
 func (r *RuleWrapper) MissAt() time.Time {
-	return r.missAt.Load()
+	_, at := r.MissStats(r.passTotals())
+	return at
 }
 
 func (r *RuleWrapper) Unwrap() C.Rule {

@@ -386,8 +386,96 @@ func BenchmarkPacketSenderDeadlineRefresh(b *testing.B) {
 	}
 }
 
+// referenceSenderCapacity is the channel capacity the previous sender used.
+const referenceSenderCapacity = 32
+
+// referenceChannelSender is the previous sender, kept as the baseline of
+// BenchmarkUDPFlowSteadyState. It shares the destination mapping code with
+// packetSender but has its own, shorter queue, and it reads the clock once for
+// the mapping and once more for the read deadline.
+type referenceChannelSender struct {
+	packetSender
+	ch chan C.PacketAdapter
+}
+
+func referenceNewPacketSender() C.PacketSender {
+	s := &referenceChannelSender{ch: make(chan C.PacketAdapter, referenceSenderCapacity)}
+	s.ctx, s.cancel = context.WithCancel(context.Background())
+	return s
+}
+
+// processPacket only handles destinations that are already mapped, which is all
+// a steady flow uses.
+func (s *referenceChannelSender) processPacket(pc C.PacketConn, packet C.PacketAdapter) {
+	defer packet.Drop()
+	addr := s.targetAddress(packet.Metadata())
+	if handleUDPToRemote(packet, pc, addr) == nil {
+		s.RefreshReadDeadline(pc)
+	}
+}
+
+func (s *referenceChannelSender) Process(pc C.PacketConn, proxy C.WriteBackProxy) {
+	defer s.dropAll()
+	for {
+		select {
+		case <-s.ctx.Done():
+			return
+		case packet := <-s.ch:
+			if proxy != nil {
+				proxy.UpdateWriteBack(packet.WriteBackTarget())
+			}
+			s.processPacket(pc, packet)
+		}
+	}
+}
+
+func (s *referenceChannelSender) dropAll() {
+	for {
+		select {
+		case packet := <-s.ch:
+			packet.Drop()
+		default:
+			return
+		}
+	}
+}
+
+func (s *referenceChannelSender) Send(packet C.PacketAdapter) {
+	select {
+	case <-s.ctx.Done():
+		packet.Drop()
+		return
+	default:
+	}
+
+	select {
+	case s.ch <- packet:
+		select {
+		case <-s.ctx.Done():
+			s.dropAll()
+		default:
+		}
+	case <-s.ctx.Done():
+		packet.Drop()
+	default:
+		s.droppedFull.Add(1)
+		packet.Drop()
+	}
+}
+
+func (s *referenceChannelSender) Close() {
+	s.cancel()
+	s.dropAll()
+}
+
+// BenchmarkUDPFlowSteadyState sends one packet at a time through an established
+// flow, from Send until the packet is released.
 func BenchmarkUDPFlowSteadyState(b *testing.B) {
-	sender := newPacketSender().(*packetSender)
+	b.Run("old", func(b *testing.B) { benchmarkUDPFlowSteadyState(b, referenceNewPacketSender()) })
+	b.Run("new", func(b *testing.B) { benchmarkUDPFlowSteadyState(b, newPacketSender()) })
+}
+
+func benchmarkUDPFlowSteadyState(b *testing.B, sender C.PacketSender) {
 	conn := &deadlinePacketConn{}
 	origin := &C.Metadata{NetWork: C.UDP, Type: C.TUN, DstIP: netip.MustParseAddr("198.51.100.1"), DstPort: 443}
 	sender.AddMapping(origin, origin)

@@ -3,6 +3,7 @@ package openvpn
 import (
 	"strings"
 	"testing"
+	"time"
 )
 
 const testCert = `-----BEGIN CERTIFICATE-----
@@ -205,6 +206,31 @@ func TestClientConfigTLSAuth(t *testing.T) {
 	}
 	if len(cfg.TLSAuthKey) != 256 {
 		t.Fatalf("unexpected tls-auth key length: %d", len(cfg.TLSAuthKey))
+	}
+}
+
+func TestClientConfigTransitionWindow(t *testing.T) {
+	for _, window := range []time.Duration{0, time.Second, defaultTransitionWindow} {
+		cfg := yamlStyleConfig()
+		cfg.TransitionWindow = window
+		cfg.TransitionWindowSet = true
+		if err := cfg.Prepare(); err != nil {
+			t.Fatalf("transition window %s: %v", window, err)
+		}
+		if cfg.TransitionWindow != window || !cfg.TransitionWindowSet {
+			t.Fatalf("Prepare changed the transition window %s to %s, set=%t", window, cfg.TransitionWindow, cfg.TransitionWindowSet)
+		}
+	}
+
+	cfg := yamlStyleConfig()
+	cfg.TransitionWindow = -time.Second
+	cfg.TransitionWindowSet = true
+	err := cfg.Prepare()
+	if err == nil {
+		t.Fatal("expected negative transition window error")
+	}
+	if !strings.Contains(err.Error(), "transition window must be non-negative") {
+		t.Fatalf("unexpected error: %v", err)
 	}
 }
 

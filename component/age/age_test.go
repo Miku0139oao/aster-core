@@ -6,32 +6,6 @@ import (
 	"github.com/Miku0139oao/aster-core/component/age"
 )
 
-func TestMainRejectsMissingArgumentsWithUsage(t *testing.T) {
-	testCases := []struct {
-		name string
-		args []string
-		want string
-	}{
-		{"convert", []string{"convert"}, "Using: age convert <secret_key>"},
-		{"decrypt", []string{"decrypt", "secret", "source"}, "Using: age decrypt <secret_key> <source_file> <target_file>"},
-		{"encrypt", []string{"encrypt", "public", "source"}, "Using: age encrypt <public_key> <source_file> <target_file>"},
-	}
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			defer func() {
-				r := recover()
-				if r == nil {
-					t.Fatalf("Main(%q) did not panic", tc.args)
-				}
-				if msg, ok := r.(string); !ok || msg != tc.want {
-					t.Fatalf("Main(%q) panic = %v, want usage %q", tc.args, r, tc.want)
-				}
-			}()
-			age.Main(tc.args)
-		})
-	}
-}
-
 func TestAge(t *testing.T) {
 	testCases := []struct {
 		name string

@@ -6,15 +6,16 @@ import (
 	"fmt"
 	"os"
 	"runtime"
+	"sync"
 	"time"
 
 	"github.com/Miku0139oao/aster-core/common/atomic"
-	"github.com/Miku0139oao/aster-core/common/utils"
 	"github.com/Miku0139oao/aster-core/component/geodata"
-	_ "github.com/Miku0139oao/aster-core/component/geodata/standard"
+	_ "github.com/Miku0139oao/aster-core/component/geodata/memconservative"
 	"github.com/Miku0139oao/aster-core/component/mmdb"
 	"github.com/Miku0139oao/aster-core/component/resource"
 	C "github.com/Miku0139oao/aster-core/constant"
+	"github.com/Miku0139oao/aster-core/constant/features"
 	"github.com/Miku0139oao/aster-core/log"
 
 	"github.com/oschwald/maxminddb-golang"
@@ -45,16 +46,14 @@ func SetGeoUpdateInterval(newGeoUpdateInterval int) {
 }
 
 func UpdateMMDB() (err error) {
-	vehicle := resource.NewHTTPVehicle(geodata.MmdbUrl(), C.Path.MMDB(), "", nil, defaultHttpTimeout, 0)
-	var oldHash utils.HashType
-	if buf, err := os.ReadFile(vehicle.Path()); err == nil {
-		oldHash = utils.MakeHash(buf)
-	}
+	vehicle := resource.NewHTTPVehicle(geodata.MmdbUrl(), C.Path.MMDB(), "", nil, defaultHttpTimeout, geodata.MaxDownloadSize)
+	oldHash := geodata.FileHash(vehicle.Path())
 	data, hash, err := vehicle.Read(context.Background(), oldHash)
 	if err != nil {
 		return fmt.Errorf("can't download MMDB database file: %w", err)
 	}
-	if oldHash.Equal(hash) { // same hash, ignored
+	if oldHash.Equal(hash) { // same hash, only remember that it is current
+		geodata.MarkFileUpdated(vehicle.Path())
 		return nil
 	}
 	if len(data) == 0 {
@@ -74,16 +73,14 @@ func UpdateMMDB() (err error) {
 }
 
 func UpdateASN() (err error) {
-	vehicle := resource.NewHTTPVehicle(geodata.ASNUrl(), C.Path.ASN(), "", nil, defaultHttpTimeout, 0)
-	var oldHash utils.HashType
-	if buf, err := os.ReadFile(vehicle.Path()); err == nil {
-		oldHash = utils.MakeHash(buf)
-	}
+	vehicle := resource.NewHTTPVehicle(geodata.ASNUrl(), C.Path.ASN(), "", nil, defaultHttpTimeout, geodata.MaxDownloadSize)
+	oldHash := geodata.FileHash(vehicle.Path())
 	data, hash, err := vehicle.Read(context.Background(), oldHash)
 	if err != nil {
 		return fmt.Errorf("can't download ASN database file: %w", err)
 	}
-	if oldHash.Equal(hash) { // same hash, ignored
+	if oldHash.Equal(hash) { // same hash, only remember that it is current
+		geodata.MarkFileUpdated(vehicle.Path())
 		return nil
 	}
 	if len(data) == 0 {
@@ -102,166 +99,158 @@ func UpdateASN() (err error) {
 }
 
 func UpdateGeoIp() (err error) {
-	geoLoader, err := geodata.GetGeoDataLoader("standard")
+	changed, err := geodata.UpdateGeoIPFile()
 	if err != nil {
-		return fmt.Errorf("can't load GeoIP database loader: %w", err)
+		return fmt.Errorf("can't update GeoIP database file: %w", err)
 	}
-
-	vehicle := resource.NewHTTPVehicle(geodata.GeoIpUrl(), C.Path.GeoIP(), "", nil, defaultHttpTimeout, 0)
-	var oldHash utils.HashType
-	if buf, err := os.ReadFile(vehicle.Path()); err == nil {
-		oldHash = utils.MakeHash(buf)
+	if changed {
+		geodata.ClearGeoIPCache()
 	}
-	data, hash, err := vehicle.Read(context.Background(), oldHash)
-	if err != nil {
-		return fmt.Errorf("can't download GeoIP database file: %w", err)
-	}
-	if oldHash.Equal(hash) { // same hash, ignored
-		return nil
-	}
-	if len(data) == 0 {
-		return fmt.Errorf("can't download GeoIP database file: no data")
-	}
-
-	if _, err = geoLoader.LoadIPByBytes(data, "cn"); err != nil {
-		return fmt.Errorf("invalid GeoIP database file: %s", err)
-	}
-
-	if err = writeFileAtomic(vehicle.Path(), data); err != nil {
-		return fmt.Errorf("can't save GeoIP database file: %w", err)
-	}
-	geodata.ClearGeoIPCache()
 	return nil
 }
 
 func UpdateGeoSite() (err error) {
-	geoLoader, err := geodata.GetGeoDataLoader("standard")
+	changed, err := geodata.UpdateGeoSiteFile()
 	if err != nil {
-		return fmt.Errorf("can't load GeoSite database loader: %w", err)
+		return fmt.Errorf("can't update GeoSite database file: %w", err)
 	}
-
-	vehicle := resource.NewHTTPVehicle(geodata.GeoSiteUrl(), C.Path.GeoSite(), "", nil, defaultHttpTimeout, 0)
-	var oldHash utils.HashType
-	if buf, err := os.ReadFile(vehicle.Path()); err == nil {
-		oldHash = utils.MakeHash(buf)
+	if changed {
+		geodata.ClearGeoSiteCache()
 	}
-	data, hash, err := vehicle.Read(context.Background(), oldHash)
-	if err != nil {
-		return fmt.Errorf("can't download GeoSite database file: %w", err)
-	}
-	if oldHash.Equal(hash) { // same hash, ignored
-		return nil
-	}
-	if len(data) == 0 {
-		return fmt.Errorf("can't download GeoSite database file: no data")
-	}
-
-	if _, err = geoLoader.LoadSiteByBytes(data, "cn"); err != nil {
-		return fmt.Errorf("invalid GeoSite database file: %s", err)
-	}
-
-	if err = writeFileAtomic(vehicle.Path(), data); err != nil {
-		return fmt.Errorf("can't save GeoSite database file: %w", err)
-	}
-	geodata.ClearGeoSiteCache()
 	return nil
 }
 
-func updateGeoDatabases() error {
-	defer runtime.GC()
+// geoDatabase is one database file and the function that updates it.
+type geoDatabase struct {
+	path   string
+	update func() error
+}
 
-	b := errgroup.Group{}
+// geoUsage tells which databases the running configuration needs.
+type geoUsage struct {
+	geoIP       bool
+	geodataMode bool // GeoIP uses GeoIP.dat instead of the MMDB
+	asn         bool
+	geoSite     bool
+}
 
-	if geodata.GeoIpEnable() {
-		if geodata.GeodataMode() {
-			b.Go(UpdateGeoIp)
+func (u geoUsage) databases() []geoDatabase {
+	var databases []geoDatabase
+	if u.geoIP {
+		// Images ship both files, but only the one of the current mode is used.
+		if u.geodataMode {
+			databases = append(databases, geoDatabase{path: C.Path.GeoIP(), update: UpdateGeoIp})
 		} else {
-			b.Go(UpdateMMDB)
+			databases = append(databases, geoDatabase{path: C.Path.MMDB(), update: UpdateMMDB})
 		}
 	}
-
-	if geodata.ASNEnable() {
-		b.Go(UpdateASN)
+	if u.asn {
+		databases = append(databases, geoDatabase{path: C.Path.ASN(), update: UpdateASN})
 	}
-
-	if geodata.GeoSiteEnable() {
-		b.Go(UpdateGeoSite)
+	if u.geoSite {
+		databases = append(databases, geoDatabase{path: C.Path.GeoSite(), update: UpdateGeoSite})
 	}
+	return databases
+}
 
+func geoDatabasesInUse() []geoDatabase {
+	return geoUsage{
+		geoIP:       geodata.GeoIpEnable(),
+		geodataMode: geodata.GeodataMode(),
+		asn:         geodata.ASNEnable(),
+		geoSite:     geodata.GeoSiteEnable(),
+	}.databases()
+}
+
+// geoUpdateHistory remembers when databases were updated, so that a retry after
+// a partial failure downloads only the ones that are still missing.
+type geoUpdateHistory struct {
+	updatedAt sync.Map // path to time.Time
+}
+
+func (h *geoUpdateHistory) record(path string) {
+	h.updatedAt.Store(path, time.Now())
+}
+
+func (h *geoUpdateHistory) updatedWithin(path string, maxAge time.Duration) bool {
+	updatedAt, ok := h.updatedAt.Load(path)
+	return ok && time.Since(updatedAt.(time.Time)) < maxAge
+}
+
+// runGeoUpdates runs every update, even after one failed, and returns the first
+// error. With low memory they run one after another, so their peaks don't add
+// up.
+func runGeoUpdates(lowMemory bool, updates []func() error) error {
+	b := errgroup.Group{}
+	if lowMemory {
+		b.SetLimit(1)
+	}
+	for _, update := range updates {
+		b.Go(update)
+	}
 	return b.Wait()
 }
 
 var ErrGetDatabaseUpdateSkip = errors.New("GEO database is updating, skip")
 
-func UpdateGeoDatabases() error {
+// updateGeoDatabases updates the databases that history does not list as
+// updated within maxAge. Only one update runs at a time.
+func updateGeoDatabases(databases []geoDatabase, history *geoUpdateHistory, maxAge time.Duration) error {
 	log.Infoln("[GEO] Start updating GEO database")
 
 	if !updatingGeo.CompareAndSwap(false, true) {
 		return ErrGetDatabaseUpdateSkip
 	}
-
 	defer updatingGeo.Store(false)
 
 	log.Infoln("[GEO] Updating GEO database")
+	defer runtime.GC()
 
-	if err := updateGeoDatabases(); err != nil {
+	var updates []func() error
+	for _, database := range databases {
+		if history.updatedWithin(database.path, maxAge) {
+			continue
+		}
+		updates = append(updates, func() error {
+			if err := database.update(); err != nil {
+				return err
+			}
+			history.record(database.path)
+			return nil
+		})
+	}
+
+	if err := runGeoUpdates(features.WithLowMemory, updates); err != nil {
 		log.Errorln("[GEO] update GEO database error: %s", err.Error())
 		return err
 	}
-
 	return nil
 }
 
-func getUpdateTime() (time time.Time, err error) {
-	filesToCheck := []string{
-		C.Path.GeoIP(),
-		C.Path.MMDB(),
-		C.Path.ASN(),
-		C.Path.GeoSite(),
-	}
-
-	for _, file := range filesToCheck {
-		var fileInfo os.FileInfo
-		fileInfo, err = os.Stat(file)
-		if err == nil {
-			return fileInfo.ModTime(), nil
-		}
-	}
-
-	return
+// UpdateGeoDatabases updates every database in use now.
+func UpdateGeoDatabases() error {
+	return updateGeoDatabases(geoDatabasesInUse(), new(geoUpdateHistory), 0)
 }
 
-func RegisterGeoUpdater() {
-	if updateInterval <= 0 {
-		log.Errorln("[GEO] Invalid update interval: %d", updateInterval)
-		return
-	}
-
-	go func() {
-		ticker := time.NewTicker(time.Duration(updateInterval) * time.Hour)
-		defer ticker.Stop()
-
-		lastUpdate, err := getUpdateTime()
+// getUpdateTime returns when the database that was updated the longest ago was
+// written. It is the zero time when one of them is missing.
+func getUpdateTime(databases []geoDatabase) time.Time {
+	var oldest time.Time
+	for i, database := range databases {
+		fileInfo, err := os.Stat(database.path)
 		if err != nil {
-			// No geo database file exists yet; treat it as never updated and
-			// try an immediate update, then keep retrying on every tick.
-			log.Errorln("[GEO] Get GEO database update time error: %s", err.Error())
-		} else {
-			log.Infoln("[GEO] last update time %s", lastUpdate)
+			return time.Time{}
 		}
+		if modTime := fileInfo.ModTime(); i == 0 || modTime.Before(oldest) {
+			oldest = modTime
+		}
+	}
+	return oldest
+}
 
-		if lastUpdate.Add(time.Duration(updateInterval) * time.Hour).Before(time.Now()) {
-			log.Infoln("[GEO] Database has not been updated for %v, update now", time.Duration(updateInterval)*time.Hour)
-			if err := UpdateGeoDatabases(); err != nil {
-				log.Errorln("[GEO] Failed to update GEO database: %s", err.Error())
-			}
-		}
-
-		for range ticker.C {
-			log.Infoln("[GEO] updating database every %d hours", updateInterval)
-			if err := UpdateGeoDatabases(); err != nil {
-				log.Errorln("[GEO] Failed to update GEO database: %s", err.Error())
-			}
-		}
-	}()
+// RegisterGeoUpdater starts the periodic update with the interval that was set
+// by SetGeoUpdateInterval. It is kept for programs that embed this package; the
+// core itself uses ConfigureGeoUpdater.
+func RegisterGeoUpdater() {
+	ConfigureGeoUpdater(true, updateInterval)
 }

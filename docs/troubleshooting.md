@@ -21,6 +21,14 @@ ls -l /absolute/config.yaml
 
 若未指定 `-f`，才會讀 `<home>/config.yaml`。
 
+`-t` 不會建立檔案；路徑打錯時會提示同目錄中名稱相近的 YAML 檔。
+
+## 設定檢查通過，啟動卻失敗
+
+日誌出現 `Configuration is valid but could not be applied` 時，設定本身沒有錯，是套用時遇到問題，例如 TUN 權限不足或連接埠被占用。訊息後面會附上原因與處理建議。
+
+核心預設會結束。想讓它繼續執行，透過 Controller 查看與修正時，加上 `-keep-running`。`SIGHUP` 重新載入失敗時不會結束，只會記錄錯誤。
+
 ## `path is not subpath of home directory or SAFE_PATHS`
 
 設定引用的 certificate、provider 或 store 位於 home 外。
@@ -44,6 +52,8 @@ SKIP_SAFE_PATH_CHECK=true
 - Controller 是明文 TCP 且綁定非 loopback。
 - Route/host 指到錯誤 Controller。
 - Managed listener 初始化失敗。
+
+日誌出現 `Aster admin API is not available on external-controller` 時，表示 `external-controller` 是明文而且不是 loopback（例如 `0.0.0.0:9090`），這個位址上的 `/api/admin/*` 一律回 `404`。請改用 `external-controller-tls` 或 `external-controller-unix`，或把 `external-controller` 綁在 `127.0.0.1`。`/sub/aster/*` 不受影響。
 
 先確認：
 
@@ -86,7 +96,7 @@ Same-origin 失敗。檢查：
 
 ## Mutation 回傳 409
 
-Revision 已過期：
+Revision 已過期，回應的 `current_revision` 是目前的值：
 
 1. 重新 GET `/api/admin/inbounds`。
 2. 重新 GET user。
@@ -111,7 +121,7 @@ Revision 已過期：
 
 常見原因：
 
-- Parent directory 權限過寬。
+- Parent directory 可讓 group 或 other 寫入。
 - State file 不是 `0600`。
 - Owner 錯誤。
 - 檔案是 symlink。

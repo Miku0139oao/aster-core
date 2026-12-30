@@ -86,13 +86,8 @@ func isRetryableHTTPTransportError(ctx context.Context, err error) bool {
 		errors.Is(err, syscall.ECONNABORTED) {
 		return true
 	}
-	// HTTP/2 stream resets and GOAWAY arrive as unexported error values that only surface through
-	// exported aliases (metacubex/http), string sentinels, or Error() text.
-	var streamErr http.Http2StreamError
-	var goAwayErr http.Http2GoAwayError
-	if errors.As(err, &streamErr) || errors.As(err, &goAwayErr) {
-		return true
-	}
+	// HTTP/2 stream resets and GOAWAY arrive as error values of a package internal to
+	// metacubex/http, so only their Error() text can be recognized.
 	msg := strings.ToLower(err.Error())
 	if strings.Contains(msg, "server closed idle connection") ||
 		strings.Contains(msg, "http2: client conn is closed") ||

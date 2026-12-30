@@ -13,8 +13,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Miku0139oao/aster-core/actions/workflows/test.yml">
-    <img src="https://github.com/Miku0139oao/aster-core/actions/workflows/test.yml/badge.svg" alt="Test status">
+  <a href="https://github.com/Miku0139oao/aster-core/actions/workflows/build.yml">
+    <img src="https://github.com/Miku0139oao/aster-core/actions/workflows/build.yml/badge.svg?branch=main" alt="Build and test status">
   </a>
   <a href="https://goreportcard.com/report/github.com/Miku0139oao/aster-core">
     <img src="https://goreportcard.com/badge/github.com/Miku0139oao/aster-core?style=flat-square" alt="Go Report Card">
@@ -42,6 +42,7 @@ The current upstream baseline is Mihomo `v1.19.29` at commit `e26714a181ac0e2fa8
 - [Highlights](#highlights)
 - [How Aster differs from Mihomo](#how-aster-differs-from-mihomo)
 - [AnyTLS + REALITY](#anytls--reality)
+- [Tsubasa v2](#tsubasa-v2)
 - [Supported capabilities](#supported-capabilities)
 - [Documentation site](#documentation-site)
 - [Quick start](#quick-start)
@@ -190,7 +191,7 @@ mkdir -p bin
 CGO_ENABLED=0 go build -tags with_gvisor -trimpath -o bin/aster-core .
 ```
 
-Go 1.27.4 or newer is required. Release builds use the `with_gvisor` tag; use the same tag when TUN or Tailscale support is required.
+Go 1.27.5 or newer is required. Release builds use the `with_gvisor` tag; use the same tag when TUN or Tailscale support is required.
 
 ### 2. Create a minimal configuration
 
@@ -223,6 +224,8 @@ This configuration starts a local HTTP/SOCKS mixed proxy on `127.0.0.1:7890`, a 
 ./bin/aster-core -d ./config -f ./config/config.yaml -t
 ./bin/aster-core -d ./config -f ./config/config.yaml
 ```
+
+`-t` creates no files for a mistyped path; a missing configuration file is an error. If you already have share links, `aster-core convert-links -profile links.txt` prints a complete configuration.
 
 On Windows, use `.\bin\aster-core.exe`. Send `SIGHUP` on Unix to reload a file-backed configuration without stopping the process.
 
@@ -330,9 +333,9 @@ curl \
 | `DELETE /api/admin/users/{id}?revision=<revision>` | Delete a user |
 | `POST /api/admin/users/{id}/reset-traffic` | Reset the user's traffic counters |
 | `POST /api/admin/users/{id}/rotate-subscription` | Rotate the subscription token |
-| `GET /sub/aster/{token}` | Return a Base64-encoded single-user proxy link |
+| `GET /sub/aster/{token}` | Return a Base64-encoded single-user proxy link, or YAML with `?format=clash` |
 
-Every mutation uses optimistic concurrency. Read the current listener `revision` first, then include it in the JSON request body; deletion supplies it as a query parameter. A stale revision returns HTTP `409 Conflict`.
+Every mutation uses optimistic concurrency. Updating and deleting a user require the current listener `revision`: read it first, then include it in the JSON request body, or as a query parameter for deletion. Creating a user, resetting traffic, and rotating a subscription accept it but also work without it. A stale revision returns HTTP `409 Conflict` with `current_revision`.
 
 ### Security model and current limits
 
@@ -342,7 +345,7 @@ Every mutation uses optimistic concurrency. Read the current listener `revision`
 - A plaintext TCP Controller mounts Aster admin routes only when bound to a loopback address. HTTPS, Unix socket, and Windows named-pipe Controllers may mount them normally.
 - Subscription routes are token-authenticated and intentionally outside Controller and Aster Bearer authentication. Responses use `Cache-Control: no-store`.
 - The state file contains credentials and subscription tokens in plaintext JSON. Keep the configuration directory private and include both `aster-state.json` and `aster-state.json.bak` in backups.
-- Unix state directories must be owner-only and state files use mode `0600`; Windows applies equivalent ACL hardening.
+- Unix state directories must be owned by the user running Aster and must not be writable by group or other; state files use mode `0600`; Windows applies equivalent ACL hardening.
 - Generated subscription links support eligible VLESS and AnyTLS listeners. ShadowTLS, ResTLS, JLS, and advanced XHTTP options are not emitted as subscription links.
 - Quotas and expiration policies are not implemented in the current API version.
 
@@ -350,23 +353,26 @@ Every mutation uses optimistic concurrency. Read the current listener `revision`
 
 ### Docker
 
-No public Docker image is currently available: the workflow targets `docker.io/miku0139oao/aster-core:main`, but current CI skips the push because Docker Hub credentials are unset. After preparing `bin/version.txt` and the matching `bin/*.gz` release artifact, build a local image; on Linux, host networking is the simplest option for TUN, transparent proxying, and multi-protocol listeners:
+No public Docker image is currently available, so build one locally. You need Docker 23 or later and Compose v2, but not Go:
 
 ```sh
-docker buildx build --load --platform linux/amd64 -t aster-core:local .
-docker run -d \
-  --name aster-core \
-  --restart unless-stopped \
-  --network host \
-  --cap-add NET_ADMIN \
-  --device /dev/net/tun \
-  -v "$PWD/config:/root/.config/mihomo" \
-  aster-core:local
+git clone --depth 1 https://github.com/Miku0139oao/aster-core.git
+cd aster-core/docker
+mkdir -p config
 ```
 
-The mounted directory must contain `config.yaml`. Add only the privileges required by your configuration; ordinary HTTP/SOCKS use requires neither `NET_ADMIN` nor `/dev/net/tun`. Docker Desktop users should publish the configured TCP and UDP ports instead of relying on Linux host networking. When using `-p`, set `allow-lan: true` so the proxy listens beyond the container's loopback interface.
+Put your configuration at `config/config.yaml`, then run:
 
-The repository Dockerfile packages prebuilt `bin/*.gz` release artifacts; it is not a source-compilation Dockerfile.
+```sh
+docker compose up -d --build
+docker compose exec aster-core /aster-core -v
+```
+
+The build downloads the `Prerelease-main` binary and checks it against `checksums.txt`. On start, the image fills in geodata missing from the config directory from its bundled files and never overwrites existing ones.
+
+`compose.yaml` uses host networking. Ordinary HTTP/SOCKS use requires neither `NET_ADMIN` nor `/dev/net/tun`; for TUN or transparent proxying, enable the matching comments in the file. On Docker Desktop, publish the TCP and UDP ports instead and set `allow-lan: true` so the proxy listens beyond the container's loopback interface.
+
+To update, run `git pull` and then `docker compose up -d --build` again. For testing a new version, rolling back, build arguments, and packaging a binary you compiled, see the [Docker guide](docs/en/deployment/docker.md).
 
 ### Nix
 
@@ -407,16 +413,26 @@ The package recipe in [openwrt/aster-core](openwrt/aster-core) provides the virt
 | `--post-up <command>` | `CLASH_POST_UP` | Run a shell command after startup |
 | `--post-down <command>` | `CLASH_POST_DOWN` | Run a shell command during shutdown |
 | `-m` | — | Enable geodata mode |
-| `-t` | — | Validate configuration and exit |
+| `-t` | — | Validate configuration and exit; no configuration file is created or applied |
+| `-strict` | — | With `-t`, fail on warnings too |
+| `-test-format <format>` | — | With `-t`, output `text` (default) or `json` |
+| `-keep-running` | `CLASH_KEEP_RUNNING` | Stay up when a valid configuration cannot be applied, so it can be fixed through the Controller |
 | `-v` | — | Print version, platform, Go version, build time, and build tags |
-
-Built-in utility commands:
 
 `--post-up` and `--post-down` execute their values through the system shell. Do not populate them from untrusted input.
 
+The exit code is `0` on success, `1` when running or the configuration fails, and `2` on wrong usage, such as an unknown command or flag.
+
+Built-in utility commands:
+
 ```sh
+# All commands and flags, and the version (same as -v)
+aster-core help
+aster-core version
+
 # Credentials and protocol keys
 aster-core generate uuid
+aster-core generate ss-password <128|256|512>
 aster-core generate reality-keypair
 aster-core generate wg-keypair
 aster-core generate ech-keypair example.com
@@ -431,9 +447,14 @@ aster-core age convert <secret-key>
 aster-core age encrypt <public-key> <source> <target>
 aster-core age decrypt <secret-key> <source> <target>
 
-# Rule-set conversion
-aster-core convert-ruleset <behavior> <format> <source> <target>
+# Rule-set conversion: yaml or text to mrs, and mrs back to text
+aster-core convert-ruleset <domain|ipcidr> <yaml|text|mrs> <source> <target>
+
+# Share links or a Base64 subscription to YAML; -profile writes a complete configuration
+aster-core convert-links [-profile] <file or ->
 ```
+
+`convert-ruleset` does not support `classical` rule sets. The output of `convert-links` contains node credentials, so mind the file permissions. See the [CLI reference](docs/en/reference/cli.md) for details.
 
 ## Architecture
 
@@ -453,7 +474,7 @@ flowchart LR
     E --> K
 ```
 
-During configuration application, the runtime suspends the tunnel, updates proxies, rules, DNS, listeners, Aster state, TUN, providers, and caches, then returns the tunnel to the running state.
+During configuration application, the runtime suspends the tunnel, updates proxies, DNS, listeners, Aster state, providers, rules, and TUN, then returns the tunnel to the running state.
 
 | Path | Responsibility |
 | --- | --- |
@@ -512,7 +533,7 @@ CGO_ENABLED=1 SKIP_INTEROP_TEST=1 go test -race ./common/net ./component/aster .
 golangci-lint run --timeout=10m
 ```
 
-The CI matrix covers Go 1.27.4 on Linux, Windows, and macOS. It also runs gVisor builds, targeted race tests, `govet`, `staticcheck`, `gci`, and `gofumpt`. The pinned lint version is `golangci-lint v2.15.0`. Unset `SKIP_INTEROP_TEST` to run the VMess interoperability test, which downloads and builds an external V2Ray test binary.
+CI uses Go 1.27.5 on Linux and Windows for code changes, and on macOS in a separate portability workflow. It also runs gVisor builds, targeted race tests (the full package list is in [Build and test](docs/en/development/build-test.md)), `govet`, `staticcheck`, `gci`, and `gofumpt`. The pinned lint version is `golangci-lint v2.15.0`. Unset `SKIP_INTEROP_TEST` to run the VMess interoperability test, which downloads and builds an external V2Ray test binary.
 
 The root command does not include the separate Go module under `test/`. That interoperability suite uses Docker:
 
@@ -531,7 +552,7 @@ make test
 - Linux/OpenWrt `tun.kernel-direct` requires auto-route, auto-redirect, nftables, and DNS through Aster; it keeps safely classified DIRECT destinations (including live flows whose unwrapped group currently selects DIRECT) in the kernel forwarding path. Do not drop inbound REDIR/TUN SYNs to prevent self-hijack. The recommended backend is nftables with OpenWrt flow offload. Disable `auto-detect-interface` on dual-WAN. The optional TC eBPF DIRECT/PROXY classifier is experimental and disabled by default because its per-packet hook can reduce throughput; enable it only after a same-server A/B test.
 - `-v` intentionally retains the `Mihomo Meta` prefix because Nikki uses it for compatibility detection.
 - `SIGHUP` re-reads file-backed configuration. Configurations supplied through stdin or Base64 reapply the original in-memory bytes.
-- A configured Controller with an empty `secret` is unauthenticated. Bind it to loopback or set a strong secret.
+- A configured Controller with an empty `secret` is unauthenticated. Always set a strong secret, even when it is bound to loopback, because every local program can reach it.
 - Aster admin routes use their own mandatory token even when the standard Controller is unauthenticated.
 - Rule mode falls back to `DIRECT` when no rule matches, so production profiles should include an explicit final rule.
 - Before production use, test TCP, UDP, DNS hijacking, IPv4, IPv6, and transparent routing separately on the target platform.

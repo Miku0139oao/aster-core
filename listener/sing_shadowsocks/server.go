@@ -37,6 +37,10 @@ import (
 	"github.com/metacubex/sing/common/network"
 )
 
+// handshakeTimeout bounds how long a client may take to authenticate and to
+// send its target address.
+var handshakeTimeout = N.HandshakeTimeout
+
 type Listener struct {
 	closed       atomic.Bool
 	config       LC.ShadowsocksServer
@@ -337,6 +341,7 @@ func (l *Listener) AddrList() (addrList []net.Addr) {
 }
 
 func (l *Listener) HandleConn(conn net.Conn, tunnel C.Tunnel, additions ...inbound.Addition) {
+	finishHandshake := N.SetHandshakeDeadline(conn, handshakeTimeout)
 	user, loaded := shadowtls.UserFromConn(conn)
 	if jlsUser, jlsLoaded := jls.UserFromConn(conn); jlsLoaded {
 		user, loaded = jlsUser, true
@@ -345,6 +350,9 @@ func (l *Listener) HandleConn(conn net.Conn, tunnel C.Tunnel, additions ...inbou
 		conn = l.simpleObfs(conn)
 	}
 	ctx := sing.WithAdditions(context.TODO(), additions...)
+	// The service authenticates internally; the handler removes the deadline
+	// when it receives the authenticated connection.
+	ctx = sing.WithHandshakeFinish(ctx, finishHandshake)
 	if loaded {
 		ctx = auth.ContextWithUser(ctx, user)
 	}

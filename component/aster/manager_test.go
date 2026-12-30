@@ -2,6 +2,7 @@ package aster
 
 import (
 	"errors"
+	"fmt"
 	"path/filepath"
 	"strconv"
 	"sync"
@@ -307,6 +308,38 @@ func TestManagerRejectsNonPositiveMutationRevision(t *testing.T) {
 	_, revision, err := manager.GetUser(records[0].User.ID)
 	require.NoError(t, err)
 	require.Equal(t, records[0].Revision, revision)
+}
+
+func TestManagerReportsCurrentRevisionOnConflict(t *testing.T) {
+	managed := newManagedVLESSTestListener()
+	registerManagedTestListener(t, managed)
+	manager := NewManager()
+	require.NoError(t, manager.Configure(managerTestConfig(filepath.Join(t.TempDir(), "aster-state.json"), managed.name)))
+	t.Cleanup(func() {
+		manager.persistStore = saveStoreLocked
+		_ = manager.Configure(nil)
+	})
+
+	records, err := manager.ListUserRecords(managed.name)
+	require.NoError(t, err)
+	stale := records[0].Revision
+	_, current, err := manager.CreateUser(CreateUserInput{Inbound: managed.name, Name: "second"}, stale)
+	require.NoError(t, err)
+
+	_, _, err = manager.CreateUser(CreateUserInput{Inbound: managed.name, Name: "third"}, stale)
+	var conflict *RevisionConflictError
+	require.ErrorAs(t, err, &conflict)
+	require.Equal(t, RevisionConflictError{Expected: stale, Current: current}, *conflict)
+	require.ErrorIs(t, err, ErrConflict)
+	require.EqualError(t, err, fmt.Sprintf("aster revision conflict: expected %d, current %d", stale, current))
+
+	// A conflict of the state file cannot be resolved with a listener revision.
+	manager.persistStore = func(string, *Store) error {
+		return fmt.Errorf("%w: state file changed", ErrConflict)
+	}
+	_, _, err = manager.CreateUser(CreateUserInput{Inbound: managed.name, Name: "third"}, current)
+	require.ErrorIs(t, err, ErrConflict)
+	require.False(t, errors.As(err, &conflict))
 }
 
 func TestManagerSnapshotAndUserIndexTrackMutations(t *testing.T) {

@@ -6,6 +6,7 @@ import (
 
 	"github.com/Miku0139oao/aster-core/common/utils"
 	C "github.com/Miku0139oao/aster-core/constant"
+	"github.com/Miku0139oao/aster-core/constant/features"
 )
 
 // BenchmarkUDPMapHashWholeKey shows the cost the shard selection was paying:
@@ -71,4 +72,93 @@ func TestUDPQueueIndexSpreadsRawFlows(t *testing.T) {
 func initUDPQueuesForTest() []chan C.PacketAdapter {
 	udpInit.Do(initUDP)
 	return udpQueues
+}
+
+func TestUDPWorkerQueueCapacityMatchesBuild(t *testing.T) {
+	want := 256
+	if features.WithLowMemory {
+		want = 64
+	}
+	for i, queue := range initUDPQueuesForTest() {
+		if got := cap(queue); got != want {
+			t.Errorf("queue %d holds %d packets, want %d", i, got, want)
+		}
+	}
+}
+
+func TestUDPWorkerQueueFullIsCounted(t *testing.T) {
+	const extra = 5
+	restoreUDPDropCounter(t, &udpWorkerQueueDrops)
+	// The packets that did fit reach one flow at once, which may be too many.
+	restoreUDPDropCounter(t, &udpFlowQueueDrops)
+	adapter, mapper := newFlowTestAdapter(), newGateTestMapper()
+	setupFlowTest(t, adapter, mapper)
+	flows := flowsOnOneWorker(t, 2)
+	t.Cleanup(func() {
+		adapter.endFlow(t, flows[0])
+		adapter.endFlow(t, flows[1])
+	})
+	t.Cleanup(mapper.open)
+
+	capacity := udpWorkerQueueCapacity()
+	released := make(chan struct{}, 1+capacity+extra)
+	blocking := mapper.blockWorker(t, flows[0], released)
+	before := UDPDropStats().WorkerQueueFull
+	packets := make([]*flowTestPacket, capacity+extra)
+	for i := range packets {
+		packets[i] = newFlowTestPacket(flows[1], 1, released)
+		Tunnel.HandleUDPPacket(packets[i], flows[1].metadata(flowTestServer))
+	}
+	if got := UDPDropStats().WorkerQueueFull - before; got != extra {
+		t.Errorf("%d drops counted, want %d", got, extra)
+	}
+	for i, packet := range packets {
+		want := int32(0)
+		if i >= capacity {
+			want = 1
+		}
+		if got := packet.drops.Load(); got != want {
+			t.Fatalf("packet %d was released %d times while the worker was busy, want %d", i, got, want)
+		}
+	}
+
+	mapper.open()
+	waitFlowReleases(t, released, 1+len(packets))
+	for i, packet := range append(packets, blocking) {
+		if got := packet.drops.Load(); got != 1 {
+			t.Fatalf("packet %d was released %d times, want once", i, got)
+		}
+	}
+}
+
+// TestUDPQueuedPacketIsDroppedAfterSuspend suspends the tunnel while a packet
+// waits in the worker queue.
+func TestUDPQueuedPacketIsDroppedAfterSuspend(t *testing.T) {
+	adapter, mapper := newFlowTestAdapter(), newGateTestMapper()
+	setupFlowTest(t, adapter, mapper)
+	flows := flowsOnOneWorker(t, 2)
+	t.Cleanup(func() {
+		adapter.endFlow(t, flows[0])
+		adapter.endFlow(t, flows[1])
+	})
+	t.Cleanup(mapper.open)
+
+	released := make(chan struct{}, 2)
+	mapper.blockWorker(t, flows[0], released)
+	dials := adapter.dialCount(flows[1])
+	queued := newFlowTestPacket(flows[1], 1, released)
+	Tunnel.HandleUDPPacket(queued, flows[1].metadata(flowTestServer))
+	if got := queued.drops.Load(); got != 0 {
+		t.Fatal("the packet was not queued")
+	}
+
+	OnSuspend()
+	mapper.open()
+	waitFlowReleases(t, released, 2)
+	if flowExists(flows[1]) || adapter.dialCount(flows[1]) != dials {
+		t.Error("a packet created a flow after the tunnel was suspended")
+	}
+	if routes, _ := adapter.takeRecords(); routes[1] != "" {
+		t.Errorf("the packet was sent to %q after the tunnel was suspended", routes[1])
+	}
 }

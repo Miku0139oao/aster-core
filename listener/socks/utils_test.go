@@ -82,8 +82,8 @@ func TestApplySocksUDPDestinationShortTarget(t *testing.T) {
 	}
 }
 
-// TestHandleSocksUDPMaxDomainLength exercises the full packet path with a
-// 255-byte domain, which used to panic inside applySocksUDPDestination.
+// TestHandleSocksUDPMaxDomainLength exercises the full packet path with
+// domains up to the longest length the protocol can carry.
 func TestHandleSocksUDPMaxDomainLength(t *testing.T) {
 	for _, length := range []int{253, 254, 255} {
 		t.Run(fmt.Sprint(length), func(t *testing.T) {

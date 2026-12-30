@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"time"
 )
 
 type ControlCryptor interface {
@@ -94,6 +95,10 @@ type ControlPacket struct {
 
 	MessageID uint32
 	Payload   []byte
+
+	// receivedAt is when a server soft reset was accepted. It is local metadata
+	// and never sent.
+	receivedAt time.Time
 }
 
 func opcodeKeyID(opcode Opcode, keyID uint8) byte {

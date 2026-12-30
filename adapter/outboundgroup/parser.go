@@ -46,13 +46,60 @@ type GroupCommonOption struct {
 	Icon                string   `group:"icon,omitempty"`
 }
 
-func ParseProxyGroup(config map[string]any, proxyMap map[string]C.Proxy, providersMap map[string]P.ProxyProvider, AllProxies []string, AllProviders []string) (ProxyGroup, error) {
-	decoder := structure.NewDecoder(structure.Option{TagName: "group", WeaklyTypedInput: true})
+type parseOption struct {
+	onUnusedKey structure.UnusedKeyFunc
+}
+
+// ParseOption customizes ParseProxyGroup.
+type ParseOption func(opt *parseOption)
+
+// WithUnusedKeyReporter reports configuration keys the group type ignores.
+func WithUnusedKeyReporter(report structure.UnusedKeyFunc) ParseOption {
+	return func(opt *parseOption) {
+		opt.onUnusedKey = report
+	}
+}
+
+// unusedKeyReporters returns the callbacks for the two passes ParseProxyGroup
+// makes over one mapping. Only keys ignored by both are reported. Keys that
+// already have a dedicated message are left out.
+func (o parseOption) unusedKeyReporters() (common, specific structure.UnusedKeyFunc) {
+	if o.onUnusedKey == nil {
+		return nil, nil
+	}
+	ignoredByCommon := make(map[string][]string)
+	common = func(path, key string, known []string) {
+		if path == "" {
+			ignoredByCommon[key] = known
+		}
+	}
+	specific = func(path, key string, known []string) {
+		switch key {
+		case "routing-mark", "interface-name", "dialer-proxy":
+			return
+		}
+		commonKnown, ignored := ignoredByCommon[key]
+		if path != "" || !ignored {
+			return
+		}
+		o.onUnusedKey(path, key, append(append([]string(nil), commonKnown...), known...))
+	}
+	return common, specific
+}
+
+func ParseProxyGroup(config map[string]any, proxyMap map[string]C.Proxy, providersMap map[string]P.ProxyProvider, AllProxies []string, AllProviders []string, options ...ParseOption) (ProxyGroup, error) {
+	opt := parseOption{}
+	for _, o := range options {
+		o(&opt)
+	}
+	onUnusedCommon, onUnusedSpecific := opt.unusedKeyReporters()
+	commonDecoder := structure.NewDecoder(structure.Option{TagName: "group", WeaklyTypedInput: true, OnUnusedKey: onUnusedCommon})
+	decoder := structure.NewDecoder(structure.Option{TagName: "group", WeaklyTypedInput: true, OnUnusedKey: onUnusedSpecific})
 
 	groupOption := GroupCommonOption{
 		Lazy: true,
 	}
-	if err := decoder.Decode(config, &groupOption); err != nil {
+	if err := commonDecoder.Decode(config, &groupOption); err != nil {
 		return nil, errFormat
 	}
 

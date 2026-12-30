@@ -22,7 +22,7 @@ The repository’s current `.github/release/aster-core.service` has no `User=` o
 Collect:
 
 - The VPS Debian or Ubuntu version and CPU architecture.
-- The release tag to install, for example `v1.2.3`.
+- The release tag `Prerelease-main` and the asset build ID listed in the `version.txt` of that release.
 - The public AnyTLS port; the example uses TCP `443`.
 - A DNS A / AAAA record that points at the VPS.
 - REALITY `dest`, allowed SNI, server key pair, and short ID.
@@ -52,11 +52,15 @@ Common release flavors:
 | ARM64 | `arm64` | `uname -m` is usually `aarch64` |
 | 32-bit ARMv7 | `armv7` | `dpkg --print-architecture` is usually `armhf` |
 
-In the release workflow, an `amd64` asset with no version suffix is currently GOAMD64 v3, not generic x86-64. The older name `amd64-compatible` is expected to go away. New deployments should prefer an explicit `amd64-v1`.
+In the release workflow, an `amd64` asset with no version suffix is currently GOAMD64 v3, not generic x86-64. `amd64-compatible` and `amd64-v1` both currently mean GOAMD64 v1. New deployments should prefer the clearer `amd64-v1`.
+
+::: warning Only a rolling prerelease exists for now
+Aster has not published a numbered official release. Use [`Prerelease-main`](https://github.com/Miku0139oao/aster-core/releases/tag/Prerelease-main) from [Downloads](/en/downloads). Its assets are named like `aster-core-linux-amd64-v1-alpha-main-<sha>.gz`. For every build ID below, follow the `version.txt` of the same release.
+:::
 
 ## 2. Download and verify the release
 
-Replace all three values with a tag and asset that actually exist on the Release page. The filename format comes from the repository release workflow:
+There is no official Aster `v*` release yet; the public assets are in `Prerelease-main`, which moves with `main`. Read the `version.txt` of that release first and replace `SHA7` below with its seven-character commit suffix. The filename format comes from the repository release workflow:
 
 ```sh
 ASTER_RELEASE_TAG='Prerelease-main'
@@ -101,7 +105,7 @@ chmod 0755 "${ASTER_DOWNLOAD_DIR}/aster-core"
 "${ASTER_DOWNLOAD_DIR}/aster-core" -v
 ```
 
-The printed version should match the chosen release. If the tag, version, or architecture does not match, go back to the Release page and pick the asset again.
+The printed version should match `version.txt` and the `${ASTER_BUILD_ID}` in the asset name. It does not show the moving release tag `Prerelease-main`. If the build ID or architecture does not match, go back to the Release page and pick the asset again.
 
 ## 3. Install the binary into a versioned directory
 
@@ -111,12 +115,12 @@ Version directories let rollback switch one symlink instead of overwriting the o
 sudo install -d -o root -g root -m 0755 /opt/aster-core
 sudo install -d -o root -g root -m 0755 /opt/aster-core/releases
 sudo install -d -o root -g root -m 0755 \
-  "/opt/aster-core/releases/${ASTER_RELEASE_TAG}"
+  "/opt/aster-core/releases/${ASTER_BUILD_ID}"
 sudo install -o root -g root -m 0755 \
   "${ASTER_DOWNLOAD_DIR}/aster-core" \
-  "/opt/aster-core/releases/${ASTER_RELEASE_TAG}/aster-core"
+  "/opt/aster-core/releases/${ASTER_BUILD_ID}/aster-core"
 sudo ln -sfn \
-  "/opt/aster-core/releases/${ASTER_RELEASE_TAG}" \
+  "/opt/aster-core/releases/${ASTER_BUILD_ID}" \
   /opt/aster-core/current
 ```
 
@@ -296,6 +300,7 @@ Group=aster-core
 UMask=0077
 Environment=SAFE_PATHS=/etc/aster-core
 ExecStart=/opt/aster-core/current/aster-core -d /var/lib/aster-core -f /etc/aster-core/config.yaml
+ExecReload=/opt/aster-core/current/aster-core -d /var/lib/aster-core -f /etc/aster-core/config.yaml -t
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=5s
@@ -319,6 +324,8 @@ CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 [Install]
 WantedBy=multi-user.target
 ```
+
+A reload checks the configuration first. If the check fails, the core is not signalled and the service keeps running with its current configuration. If you change `-d` or `-f` in `ExecStart`, change the first `ExecReload` line to match.
 
 This unit is enough for an ordinary server listener, Controller, and outbound. TUN, TProxy, transparent routing, or automatic firewall management need extra privileges and device access. Read [Linux packages and systemd](/en/deployment/linux) and [Rules, DNS, TUN](/en/reference/routing-dns) first, and add only the capabilities you actually need. Do not grant unrelated privileges to save time.
 
@@ -418,12 +425,12 @@ Read the release notes first, download the new asset, and redo checksum verifica
 Install the new binary into a new version directory, but do not switch `current` yet:
 
 ```sh
-ASTER_NEW_RELEASE='alpha-main-SHA7'
+ASTER_NEW_BUILD_ID='alpha-main-NEW_SHA7'
 sudo install -d -o root -g root -m 0755 \
-  "/opt/aster-core/releases/${ASTER_NEW_RELEASE}"
+  "/opt/aster-core/releases/${ASTER_NEW_BUILD_ID}"
 sudo install -o root -g root -m 0755 \
   "${ASTER_DOWNLOAD_DIR}/aster-core" \
-  "/opt/aster-core/releases/${ASTER_NEW_RELEASE}/aster-core"
+  "/opt/aster-core/releases/${ASTER_NEW_BUILD_ID}/aster-core"
 ```
 
 Run static validation with the new binary, the production service account, and the production configuration:
@@ -431,7 +438,7 @@ Run static validation with the new binary, the production service account, and t
 ```sh
 sudo -u aster-core \
   env SAFE_PATHS=/etc/aster-core \
-  "/opt/aster-core/releases/${ASTER_NEW_RELEASE}/aster-core" \
+  "/opt/aster-core/releases/${ASTER_NEW_BUILD_ID}/aster-core" \
   -d /var/lib/aster-core \
   -f /etc/aster-core/config.yaml \
   -t
@@ -455,7 +462,7 @@ Switch and start:
 
 ```sh
 sudo ln -sfn \
-  "/opt/aster-core/releases/${ASTER_NEW_RELEASE}" \
+  "/opt/aster-core/releases/${ASTER_NEW_BUILD_ID}" \
   /opt/aster-core/current
 sudo systemctl start aster-core.service
 sudo systemctl status aster-core.service --no-pager
@@ -494,7 +501,7 @@ If you use the Debian package from Releases, download and verify the same way. O
 
 ```sh
 ASTER_DEB_NAME="aster-core-linux-amd64-v1-${ASTER_BUILD_ID}.deb"
-sudo apt install "./${ASTER_DEB_NAME}"
+sudo apt install "${ASTER_DOWNLOAD_DIR}/${ASTER_DEB_NAME}"
 ```
 
 The current package installs:

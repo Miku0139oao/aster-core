@@ -58,7 +58,7 @@ func TestReadBufferAllowsMaxEmptyPaddingFrames(t *testing.T) {
 
 func TestReadBufferDrainsPaddingFramesWithoutRecursion(t *testing.T) {
 	var raw bytes.Buffer
-	for i := 0; i < 2000; i++ {
+	for i := 0; i < maxEmptyContinueFrames; i++ {
 		raw.Write([]byte{commandPaddingContinue, 0, 0, 0, 1})
 		raw.WriteByte(0)
 	}
@@ -150,15 +150,22 @@ func TestReadBufferSplitReadKeepsOuterErrorWithData(t *testing.T) {
 		ExtendedReader:       N.NewExtendedReader(&splitReadErrorReader{data: []byte("0123456789"), readErr: readErr}),
 		readRemainingContent: 10,
 	}
-	buffer := buf.NewSize(4)
-	defer buffer.Release()
 
-	err := vc.ReadBuffer(buffer)
-	if !errors.Is(err, readErr) {
-		t.Fatalf("expected outer read error to be preserved, got %v", err)
-	}
-	if got := string(buffer.Bytes()); got != "0123" {
-		t.Fatalf("unexpected buffered payload %q", got)
+	// The error waits until the caller has received everything that came with it.
+	for _, want := range []struct {
+		data string
+		err  error
+	}{{data: "0123"}, {data: "4567"}, {data: "89", err: readErr}} {
+		buffer := buf.NewSize(4)
+		err := vc.ReadBuffer(buffer)
+		got := string(buffer.Bytes())
+		buffer.Release()
+		if !errors.Is(err, want.err) {
+			t.Fatalf("read of %q returned error %v, want %v", want.data, err, want.err)
+		}
+		if got != want.data {
+			t.Fatalf("payload %q, want %q", got, want.data)
+		}
 	}
 }
 

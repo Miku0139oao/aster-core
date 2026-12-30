@@ -302,7 +302,7 @@ acurl "${ASTER_API}/api/admin/inbounds" |
 }
 ```
 
-Revision 是 **每個 listener 各自獨立** 的正整數，而且不保證只加一。每次 mutation 前都應讀取當下 revision；`edge-anytls` 的 mutation 不會改變 `edge-vless` revision。
+Revision 是 **每個 listener 各自獨立** 的正整數，而且不保證只加一。更新與刪除使用者必須帶當下 revision；建立使用者、重設流量與輪替訂閱可以省略，核心會使用目前的 revision。本篇一律帶上，方便示範衝突處理。`edge-anytls` 的 mutation 不會改變 `edge-vless` revision。
 
 把目前值存入 shell：
 
@@ -614,7 +614,7 @@ VLESS_SUB=$(
 )
 ```
 
-Subscription endpoint 不使用 Bearer token。Body 是 Base64 編碼的一條 proxy URI：
+Subscription endpoint 不使用 Bearer token。網址加上 `?format=clash` 會回傳含 `proxies` 的 YAML，可以直接當作 proxy provider 的網址；不加時，body 是 Base64 編碼的一條 proxy URI：
 
 ```sh
 curl --fail --silent --show-error "${ANYTLS_SUB}" | base64 -d
@@ -733,7 +733,7 @@ rm -f "${CONFLICT_BODY}"
 HTTP 409
 ```
 
-錯誤訊息會包含 expected/current revision。正確恢復流程：
+錯誤訊息會包含 expected/current revision，回應的 `current_revision` 也是目前的 revision。正確恢復流程：
 
 1. 重新 GET listener 或單一 user。
 2. 比對 server 現況與自己尚未送出的修改。
@@ -894,7 +894,7 @@ CLI 不需要自行添加 `Origin`。面板應透過同-origin backend/BFF，不
 
 ### Mutation 回 400
 
-- `revision` 缺少、不是正整數。
+- 更新或刪除缺少 `revision`，或 `revision` 不是正整數。
 - User name 空白、前後有空白、超過 256 字元或與同 listener 名稱重複（不分大小寫）。
 - 同 listener credential 重複。
 - AnyTLS 缺 password，或夾帶 UUID/flow。
@@ -906,6 +906,8 @@ CLI 不需要自行添加 `Origin`。面板應透過同-origin backend/BFF，不
 不要繼續批次 mutation。先查看 Aster log、listener socket 與目前 user snapshot。Aster 啟動/套用受管 credential 失敗時以 fail-closed 為優先，應先修復 runtime/store 問題。
 
 ### Subscription 回 404
+
+`GET /api/admin/users/{id}` 沒有 `subscription_url` 時，`subscription_url_unavailable` 會說明原因。常見情況：
 
 - User disabled、deleted 或 token 已 rotate。
 - `public-base-url` 未設定。

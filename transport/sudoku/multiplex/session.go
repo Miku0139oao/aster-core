@@ -40,11 +40,20 @@ const (
 	coalesceMaxPending = 64 * 1024
 )
 
-var errMuxReceiveQueueFull = errors.New("mux receive queue full")
+var (
+	errMuxReceiveQueueFull        = errors.New("mux receive queue full")
+	errMuxSessionReceiveQueueFull = errors.New("mux session receive queue full")
+	errMuxResetQueueFull          = errors.New("mux reset queue full")
+)
 
 type acceptEvent struct {
 	stream  *stream
 	payload []byte
+}
+
+type resetRequest struct {
+	streamID uint32
+	msg      string
 }
 
 type Session struct {
@@ -59,8 +68,19 @@ type Session struct {
 	streamsMu sync.Mutex
 	streams   map[uint32]*stream
 	nextID    uint32
+	// peerStreams counts the streams opened by the peer that are registered or still
+	// waiting for AcceptStream. Guarded by streamsMu.
+	peerStreams int
 
 	acceptCh chan acceptEvent
+
+	// resetCh feeds resetLoop. Both are created by the first reset, and only readLoop
+	// touches the field.
+	resetCh chan resetRequest
+
+	// queuedBytes is the unread payload retained by all streams together.
+	queuedBytes atomic.Int64
+	limits      sessionLimits
 
 	closed    chan struct{}
 	closeOnce sync.Once
@@ -69,7 +89,9 @@ type Session struct {
 	// wroteSinceTick is set by sendFrame and consumed by the idle keepalive tick.
 	wroteSinceTick atomic.Bool
 	keepaliveOnce  sync.Once
-	pongPending    atomic.Bool
+	// pongRequests counts the pings the running pong goroutine has not answered yet. Zero
+	// means that no such goroutine exists.
+	pongRequests atomic.Uint64
 }
 
 func NewClientSession(conn net.Conn) (*Session, error) {
@@ -192,10 +214,68 @@ func (s *Session) getStream(id uint32) *stream {
 	return st
 }
 
-func (s *Session) removeStream(id uint32) {
+func (s *Session) removeStream(st *stream) {
 	s.streamsMu.Lock()
-	delete(s.streams, id)
+	if s.streams[st.id] == st {
+		delete(s.streams, st.id)
+		s.releasePeerStreamLocked(st)
+	}
 	s.streamsMu.Unlock()
+}
+
+// registerPeerStream creates the stream for an open frame. When the open has to be rejected
+// it returns the reason instead. The stream counts towards the limit until it is both
+// unregistered and out of the accept queue, so streams that are reset before anyone accepts
+// them cannot pile up.
+func (s *Session) registerPeerStream(id uint32) (st *stream, reject string) {
+	s.streamsMu.Lock()
+	defer s.streamsMu.Unlock()
+	switch {
+	case s.closeErr != nil:
+		return nil, "session closed"
+	case s.streams[id] != nil:
+		return nil, "stream already exists"
+	case s.peerStreams >= s.limits.streamLimit():
+		return nil, "too many streams"
+	}
+	st = newStream(s, id)
+	st.peerRefs = 2
+	s.peerStreams++
+	s.streams[id] = st
+	return st, ""
+}
+
+// leaveAcceptQueue records that AcceptStream has taken the stream.
+func (s *Session) leaveAcceptQueue(st *stream) {
+	s.streamsMu.Lock()
+	s.releasePeerStreamLocked(st)
+	s.streamsMu.Unlock()
+}
+
+// releasePeerStreamLocked drops one reference to a stream opened by the peer. Streams opened
+// locally hold none and are not counted.
+func (s *Session) releasePeerStreamLocked(st *stream) {
+	if st.peerRefs == 0 {
+		return
+	}
+	st.peerRefs--
+	if st.peerRefs == 0 {
+		s.peerStreams--
+	}
+}
+
+// reserveQueuedBytes takes n bytes from the session's receive budget and reports whether they
+// were available. releaseQueuedBytes returns them.
+func (s *Session) reserveQueuedBytes(n int) bool {
+	if s.queuedBytes.Add(int64(n)) > s.limits.queuedBytesLimit() {
+		s.queuedBytes.Add(-int64(n))
+		return false
+	}
+	return true
+}
+
+func (s *Session) releaseQueuedBytes(n int) {
+	s.queuedBytes.Add(-int64(n))
 }
 
 func (s *Session) nextStreamID() uint32 {
@@ -332,18 +412,25 @@ func (s *Session) sendDirect(frameType byte, streamID uint32, payload []byte) er
 	return nil
 }
 
-// requestPong answers a ping off the read loop, which must not block on a write. Pings that
-// arrive while a pong is still waiting to be sent share it.
+// requestPong answers a ping off the read loop, which must not block on a write. At most one
+// goroutine sends pongs. Pings that arrive while it is sending share the pong it sends next.
 func (s *Session) requestPong() {
-	if s.pongPending.Swap(true) {
+	if s.pongRequests.Add(1) != 1 {
 		return
 	}
 	go func() {
-		// Clear the flag only once the pong is handed to the writer, so pings that
-		// arrive while the write side is congested are coalesced instead of spawning
-		// one goroutine each.
-		defer s.pongPending.Store(false)
-		_ = s.sendFrame(framePong, 0, nil)
+		for {
+			requests := s.pongRequests.Load()
+			if s.sendFrame(framePong, 0, nil) != nil {
+				// The session is closed. Leaving the count alone keeps later pings from
+				// starting another goroutine.
+				return
+			}
+			// The swap fails when another ping arrived since the load.
+			if s.pongRequests.CompareAndSwap(requests, 0) {
+				return
+			}
+		}
 	}()
 }
 
@@ -384,6 +471,49 @@ func (s *Session) sendReset(streamID uint32, msg string) {
 	_ = s.sendFrame(frameClose, streamID, nil)
 }
 
+// queueReset hands a reset to resetLoop, because the read loop must not block on a write. It
+// closes the session and returns false when too many resets are waiting. Only readLoop may
+// call it.
+func (s *Session) queueReset(streamID uint32, msg string) bool {
+	select {
+	case s.resetQueue() <- resetRequest{streamID: streamID, msg: msg}:
+		return true
+	default:
+		s.closeWithError(errMuxResetQueueFull)
+		return false
+	}
+}
+
+// queueUnknownStreamReset tells the peer that a stream it still writes to is gone. A stream
+// closed here may have any number of its frames in flight, so unlike in queueReset a queue
+// that is filling up is no reason to close the session: the reset is skipped and the next
+// frame of the stream asks for another one. Only readLoop may call it.
+func (s *Session) queueUnknownStreamReset(streamID uint32) {
+	if queue := s.resetQueue(); len(queue) < maxQueuedResets/2 {
+		queue <- resetRequest{streamID: streamID, msg: "unknown stream"}
+	}
+}
+
+// resetQueue returns resetCh and starts resetLoop on first use. Only readLoop may call it.
+func (s *Session) resetQueue() chan<- resetRequest {
+	if s.resetCh == nil {
+		s.resetCh = make(chan resetRequest, maxQueuedResets)
+		go s.resetLoop(s.resetCh)
+	}
+	return s.resetCh
+}
+
+func (s *Session) resetLoop(requests <-chan resetRequest) {
+	for {
+		select {
+		case r := <-requests:
+			s.sendReset(r.streamID, r.msg)
+		case <-s.closed:
+			return
+		}
+	}
+}
+
 func (s *Session) OpenStream(openPayload []byte) (net.Conn, error) {
 	return s.OpenStreamContext(context.Background(), openPayload)
 }
@@ -413,12 +543,12 @@ func (s *Session) OpenStreamContext(ctx context.Context, openPayload []byte) (ne
 	}
 	fail := func(err error) (net.Conn, error) {
 		st.closeNoSend(err)
-		s.removeStream(streamID)
+		s.removeStream(st)
 		return nil, fmt.Errorf("mux open failed: %w", err)
 	}
 	abortCanceled := func(ctxErr error) (net.Conn, error) {
 		st.closeNoSend(ctxErr)
-		s.removeStream(streamID)
+		s.removeStream(st)
 		go s.sendReset(streamID, "open canceled")
 		return nil, fmt.Errorf("mux open failed: %w", ctxErr)
 	}
@@ -470,6 +600,7 @@ func (s *Session) AcceptStream() (net.Conn, []byte, error) {
 	}
 	select {
 	case ev := <-s.acceptCh:
+		s.leaveAcceptQueue(ev.stream)
 		if s.IsClosed() {
 			err := s.closedErr()
 			ev.stream.closeNoSend(err)
@@ -519,21 +650,22 @@ func (s *Session) readLoop() {
 			}
 
 		case frameOpen:
-			if s.acceptCh == nil {
-				s.sendReset(streamID, "unexpected open")
-				continue
+			var st *stream
+			var reject string
+			switch {
+			case s.acceptCh == nil:
+				reject = "unexpected open"
+			case streamID == 0:
+				reject = "invalid stream id"
+			case len(payload) > s.limits.openPayloadLimit():
+				reject = "open payload too large"
+			default:
+				st, reject = s.registerPeerStream(streamID)
 			}
-			if streamID == 0 {
-				s.sendReset(streamID, "invalid stream id")
-				continue
-			}
-			if existing := s.getStream(streamID); existing != nil {
-				s.sendReset(streamID, "stream already exists")
-				continue
-			}
-			st := newStream(s, streamID)
-			if !s.registerStream(st) {
-				st.closeNoSend(s.closedErr())
+			if st == nil {
+				if !s.queueReset(streamID, reject) {
+					return
+				}
 				continue
 			}
 			go func() {
@@ -541,7 +673,7 @@ func (s *Session) readLoop() {
 				case s.acceptCh <- acceptEvent{stream: st, payload: payload}:
 				case <-s.closed:
 					st.closeNoSend(io.ErrClosedPipe)
-					s.removeStream(streamID)
+					s.removeStream(st)
 				}
 			}()
 
@@ -550,11 +682,9 @@ func (s *Session) readLoop() {
 			if st == nil {
 				// The sender may still be writing to a stream that was closed or reset
 				// locally. Reset non-zero streams so it learns the stream is gone;
-				// stream 0 is the v0.4.7 keepalive probe and stays ignored. Send the
-				// reset asynchronously so a saturated conn cannot block the demux loop
-				// and stall every other stream.
+				// stream 0 is the v0.4.7 keepalive probe and stays ignored.
 				if streamID != 0 {
-					go s.sendReset(streamID, "unknown stream")
+					s.queueUnknownStreamReset(streamID)
 				}
 				continue
 			}
@@ -563,8 +693,10 @@ func (s *Session) readLoop() {
 			}
 			if err := st.enqueue(payload); err != nil {
 				st.closeNoSend(err)
-				s.removeStream(streamID)
-				go s.sendReset(streamID, err.Error())
+				s.removeStream(st)
+				if !s.queueReset(streamID, err.Error()) {
+					return
+				}
 			}
 
 		case frameClose:
@@ -573,7 +705,7 @@ func (s *Session) readLoop() {
 				continue
 			}
 			if st.closeRemoteWrite() {
-				s.removeStream(streamID)
+				s.removeStream(st)
 			}
 
 		case frameReset:
@@ -586,7 +718,7 @@ func (s *Session) readLoop() {
 				msg = "reset"
 			}
 			st.closeNoSend(errors.New(msg))
-			s.removeStream(streamID)
+			s.removeStream(st)
 
 		default:
 			s.closeWithError(fmt.Errorf("unknown mux frame type: %d", frameType))
@@ -624,6 +756,10 @@ type stream struct {
 	session *Session
 	id      uint32
 
+	// peerRefs is the number of places, out of the stream table and the accept queue, that
+	// hold a stream opened by the peer. Guarded by session.streamsMu.
+	peerRefs int
+
 	writeMu sync.Mutex
 
 	mu                sync.Mutex
@@ -635,7 +771,8 @@ type stream struct {
 	closeErr          error
 	readBuf           []byte
 	queue             [][]byte
-	// queuedBytes includes unread bytes in readBuf and queue.
+	// queuedBytes includes unread bytes in readBuf and queue. The same bytes are part of
+	// session.queuedBytes.
 	queuedBytes int
 }
 
@@ -677,6 +814,21 @@ func (c *stream) closeRemoteWrite() bool {
 	c.cond.Broadcast()
 	c.mu.Unlock()
 	return remove
+}
+
+// releaseQueuedLocked gives n unread bytes back to the receive budgets.
+func (c *stream) releaseQueuedLocked(n int) {
+	c.queuedBytes -= n
+	if c.session != nil {
+		c.session.releaseQueuedBytes(n)
+	}
+}
+
+// dropQueuedLocked discards the unread payload.
+func (c *stream) dropQueuedLocked() {
+	c.readBuf = nil
+	c.queue = nil
+	c.releaseQueuedLocked(c.queuedBytes)
 }
 
 func (c *stream) closedErr() error {
@@ -727,10 +879,7 @@ func (c *stream) Read(p []byte) (int, error) {
 	if len(c.readBuf) == 0 {
 		c.readBuf = nil
 	}
-	c.queuedBytes -= n
-	if c.queuedBytes < 0 {
-		c.queuedBytes = 0
-	}
+	c.releaseQueuedLocked(n)
 	c.cond.Broadcast()
 	return n, nil
 }
@@ -780,6 +929,9 @@ func (c *stream) Close() error {
 	defer c.writeMu.Unlock()
 
 	c.mu.Lock()
+	// A stream closed by the peer or the session keeps its unread payload for the reader,
+	// who gives it up here.
+	c.dropQueuedLocked()
 	if c.closed {
 		c.mu.Unlock()
 		return nil
@@ -792,9 +944,6 @@ func (c *stream) Close() error {
 	if c.closeErr == nil {
 		c.closeErr = io.ErrClosedPipe
 	}
-	c.readBuf = nil
-	c.queue = nil
-	c.queuedBytes = 0
 	c.cond.Broadcast()
 	c.mu.Unlock()
 
@@ -807,7 +956,7 @@ func (c *stream) Close() error {
 		case sendClose:
 			_ = c.session.sendFrame(frameClose, c.id, nil)
 		}
-		c.session.removeStream(c.id)
+		c.session.removeStream(c)
 	}
 	return nil
 }
@@ -830,27 +979,25 @@ func (c *stream) CloseWrite() error {
 	}
 	err := c.session.sendFrame(frameClose, c.id, nil)
 	if remove {
-		c.session.removeStream(c.id)
+		c.session.removeStream(c)
 	}
 	return err
 }
 
 func (c *stream) CloseRead() error {
 	c.mu.Lock()
+	c.dropQueuedLocked()
 	if c.closed || c.localReadClosed {
 		c.mu.Unlock()
 		return nil
 	}
 	c.localReadClosed = true
-	c.readBuf = nil
-	c.queue = nil
-	c.queuedBytes = 0
 	remove := c.localWriteClosed
 	c.cond.Broadcast()
 	c.mu.Unlock()
 
 	if remove && c.session != nil {
-		c.session.removeStream(c.id)
+		c.session.removeStream(c)
 	}
 	return nil
 }
@@ -875,6 +1022,9 @@ func (c *stream) enqueue(payload []byte) error {
 	}
 	if c.queuedBytes+len(payload) > maxQueuedBytesPerStream {
 		return errMuxReceiveQueueFull
+	}
+	if c.session != nil && !c.session.reserveQueuedBytes(len(payload)) {
+		return errMuxSessionReceiveQueueFull
 	}
 	c.queuedBytes += len(payload)
 	if len(c.readBuf) == 0 && len(c.queue) == 0 {

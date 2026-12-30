@@ -2,8 +2,11 @@ package sniffer
 
 import (
 	"bufio"
+	"context"
 	"errors"
+	"io"
 	"net/netip"
+	"syscall"
 	"time"
 
 	"github.com/Miku0139oao/aster-core/common/lru"
@@ -12,6 +15,7 @@ import (
 	"github.com/Miku0139oao/aster-core/constant/sniffer"
 	"github.com/Miku0139oao/aster-core/log"
 
+	E "github.com/metacubex/sing/common/exceptions"
 	"github.com/metacubex/sing/common/metadata"
 )
 
@@ -33,6 +37,12 @@ const maxSniffBufferSize = 64 * 1024
 // When the budget is spent sniffing is abandoned and the connection is relayed
 // unchanged.
 const maxSniffRounds = 64
+
+// wsaeConnReset is WSAECONNRESET, the code Windows sockets report for a reset
+// connection. syscall.ECONNRESET is a value invented by Go on that platform and
+// never equals it. Other platforms do not use this number, so matching it needs
+// no platform check.
+const wsaeConnReset = syscall.Errno(10054)
 
 type Dispatcher struct {
 	enable          bool
@@ -154,7 +164,7 @@ func (sd *Dispatcher) TCPSniff(conn *N.BufferedConn, metadata *C.Metadata) bool 
 
 		host, config, err := sd.sniffDomain(conn, metadata)
 		if err != nil {
-			if !forceSniffer {
+			if !forceSniffer && shouldCacheSniffFailure(conn, err) {
 				sd.cacheSniffFailed(metadata)
 			}
 			log.Debugln("[Sniffer] All sniffing sniff failed with from [%s:%d] to [%s:%d]", metadata.SrcIP, metadata.SrcPort, metadata.String(), metadata.DstPort)
@@ -307,6 +317,18 @@ func (sd *Dispatcher) sniffDomain(conn *N.BufferedConn, metadata *C.Metadata) (s
 	}
 
 	return "", SnifferConfig{}, ErrorSniffFailed
+}
+
+// shouldCacheSniffFailure reports whether a sniffing failure says something
+// about the destination, such as a server-first timeout, an unrecognized
+// payload, or a truncated one. A connection that ends before sending any data
+// carries no protocol evidence, so it must not count against a destination
+// address that other domains may share.
+func shouldCacheSniffFailure(conn *N.BufferedConn, err error) bool {
+	if conn.Buffered() > 0 {
+		return true
+	}
+	return !E.IsClosed(err) && !E.IsMulti(err, wsaeConnReset, io.ErrUnexpectedEOF, context.Canceled)
 }
 
 func (sd *Dispatcher) cacheSniffFailed(metadata *C.Metadata) {

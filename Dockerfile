@@ -1,38 +1,41 @@
-FROM --platform=$BUILDPLATFORM alpine:3.22@sha256:14358309a308569c32bdc37e2e0e9694be33a9d99e68afb0f5ff33cc1f695dce AS geodata
+# Packages a prebuilt binary from bin/; it does not compile anything.
+# docker/Dockerfile.release builds the same image from a published release.
 
-# meta-rules-dat republishes the assets of its rolling `latest` release, so the
-# release-asset IDs and digests are not stable. Fetch the files by their release
-# paths and verify each one against the checksum asset from the same release.
+FROM --platform=$BUILDPLATFORM alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f AS geodata
+# All optional, see docker/fetch-geodata.sh.
+ARG GEODATA_BASE
+ARG GEODATA_SHA256_GEOIP_METADB
+ARG GEODATA_SHA256_GEOSITE_DAT
+ARG GEODATA_SHA256_GEOIP_DAT
+
+COPY docker/fetch-geodata.sh /aster/fetch-geodata.sh
 RUN set -eux; \
-    mkdir /aster-config; \
-    cd /aster-config; \
-    for file in geoip.metadb geosite.dat geoip.dat; do \
-      wget -qO "$file" "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/$file"; \
-      wget -qO "/tmp/$file.sha256sum" "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/$file.sha256sum"; \
-      sha256sum -c "/tmp/$file.sha256sum"; \
-    done
+    sed -i 's/\r$//' /aster/fetch-geodata.sh; \
+    sh /aster/fetch-geodata.sh /geodata
 
-FROM alpine:3.22@sha256:14358309a308569c32bdc37e2e0e9694be33a9d99e68afb0f5ff33cc1f695dce AS builder
+FROM alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f AS builder
 ARG TARGETPLATFORM
 
-COPY docker/file-name.sh /aster/file-name.sh
 WORKDIR /aster
+COPY docker/file-name.sh docker/entrypoint.sh ./
 COPY bin/ bin/
 RUN set -eux; \
-    sed -i 's/\r$//' file-name.sh bin/version.txt; \
+    sed -i 's/\r$//' file-name.sh entrypoint.sh bin/version.txt; \
     FILE_NAME="$(sh file-name.sh)"; \
     test -f "bin/${FILE_NAME}.gz"; \
     mv "bin/${FILE_NAME}.gz" aster-core.gz; \
     gzip -d aster-core.gz; \
-    chmod 0755 aster-core
+    chmod 0755 aster-core entrypoint.sh
 
-FROM alpine:3.22@sha256:14358309a308569c32bdc37e2e0e9694be33a9d99e68afb0f5ff33cc1f695dce
+FROM alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f
 LABEL org.opencontainers.image.source="https://github.com/Miku0139oao/aster-core"
 
 RUN apk add --no-cache ca-certificates tzdata iptables
 
 VOLUME ["/root/.config/mihomo"]
 
-COPY --from=geodata /aster-config/ /root/.config/mihomo/
+# The entrypoint copies these into the volume when they are missing there.
+COPY --from=geodata /geodata/ /usr/share/aster-core/geodata/
+COPY --from=builder /aster/entrypoint.sh /entrypoint.sh
 COPY --from=builder /aster/aster-core /aster-core
-ENTRYPOINT ["/aster-core"]
+ENTRYPOINT ["/entrypoint.sh"]

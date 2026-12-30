@@ -23,6 +23,10 @@ import (
 	"github.com/metacubex/tls"
 )
 
+// handshakeTimeout bounds how long a client may take to authenticate and to
+// send its target address.
+var handshakeTimeout = N.HandshakeTimeout
+
 type Listener struct {
 	listener net.Listener
 	addr     string
@@ -154,6 +158,8 @@ func NewWithConfig(config LC.AuthServer, lc C.InboundListenConfig, tunnel C.Tunn
 }
 
 func handleSocks(conn net.Conn, tunnel C.Tunnel, store auth.AuthStore, additions ...inbound.Addition) {
+	// One deadline covers everything from the version byte to authentication.
+	finishHandshake := N.SetHandshakeDeadline(conn, handshakeTimeout)
 	bufConn := N.NewBufferedConn(conn)
 	head, err := bufConn.Peek(1)
 	if err != nil {
@@ -163,33 +169,49 @@ func handleSocks(conn net.Conn, tunnel C.Tunnel, store auth.AuthStore, additions
 
 	switch head[0] {
 	case socks4.Version:
-		HandleSocks4(bufConn, tunnel, store, additions...)
+		handleSocks4(bufConn, finishHandshake, tunnel, store, additions...)
 	case socks5.Version:
-		HandleSocks5(bufConn, tunnel, store, additions...)
+		handleSocks5(bufConn, finishHandshake, tunnel, store, additions...)
 	default:
 		conn.Close()
 	}
 }
 
 func HandleSocks4(conn net.Conn, tunnel C.Tunnel, store auth.AuthStore, additions ...inbound.Addition) {
+	handleSocks4(conn, N.SetHandshakeDeadline(conn, handshakeTimeout), tunnel, store, additions...)
+}
+
+// handleSocks4 expects a handshake deadline to be armed on conn already and
+// calls finishHandshake to remove it before the connection is relayed.
+func handleSocks4(conn net.Conn, finishHandshake func(), tunnel C.Tunnel, store auth.AuthStore, additions ...inbound.Addition) {
 	authenticator := store.Authenticator()
 	addr, _, user, err := socks4.ServerHandshake(conn, authenticator)
 	if err != nil {
 		conn.Close()
 		return
 	}
+	finishHandshake()
 	c, metadata := inbound.NewSocket(socks5.ParseAddr(addr), conn, C.SOCKS4, additions...)
 	metadata.InUser = user
 	tunnel.HandleTCPConn(c, metadata)
 }
 
 func HandleSocks5(conn net.Conn, tunnel C.Tunnel, store auth.AuthStore, additions ...inbound.Addition) {
+	handleSocks5(conn, N.SetHandshakeDeadline(conn, handshakeTimeout), tunnel, store, additions...)
+}
+
+// handleSocks5 expects a handshake deadline to be armed on conn already and
+// calls finishHandshake to remove it before the connection is relayed.
+func handleSocks5(conn net.Conn, finishHandshake func(), tunnel C.Tunnel, store auth.AuthStore, additions ...inbound.Addition) {
 	authenticator := store.Authenticator()
 	target, command, user, err := socks5.ServerHandshake(conn, authenticator)
 	if err != nil {
 		conn.Close()
 		return
 	}
+	// A UDP association keeps this connection idle for its whole lifetime, so
+	// the deadline must be gone before waiting for the client to close it.
+	finishHandshake()
 	if command == socks5.CmdUDPAssociate {
 		defer conn.Close()
 		io.Copy(io.Discard, conn)

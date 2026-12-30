@@ -4,8 +4,11 @@ import (
 	"context"
 	"net"
 	"net/netip"
+	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Miku0139oao/aster-core/component/resolver"
@@ -93,25 +96,37 @@ func TestLookupIPWaitsForAAAAWhenAFails(t *testing.T) {
 }
 
 func TestLookupIPKeepsIPv6TimeoutAfterASucceeds(t *testing.T) {
-	client := &staticDNSClient{
-		a:         []net.IP{net.ParseIP("192.0.2.1").To4()},
-		aaaaDelay: 200 * time.Millisecond,
-		aaaa:      []net.IP{net.ParseIP("2001:db8::1")},
-	}
-	r := testResolver(client, 50*time.Millisecond)
+	// The fake clock keeps a stalled test machine from counting as waiting time.
+	synctest.Test(t, func(t *testing.T) {
+		const (
+			ipv6Timeout = 50 * time.Millisecond
+			aaaaDelay   = 200 * time.Millisecond
+		)
+		client := &staticDNSClient{
+			a:         []net.IP{net.ParseIP("192.0.2.1").To4()},
+			aaaaDelay: aaaaDelay,
+			aaaa:      []net.IP{net.ParseIP("2001:db8::1")},
+		}
+		r := testResolver(client, ipv6Timeout)
+		// The shared AAAA query outlives LookupIP; let it finish inside the bubble.
+		defer func() {
+			time.Sleep(aaaaDelay)
+			synctest.Wait()
+		}()
 
-	start := time.Now()
-	ips, err := r.LookupIP(context.Background(), "dual.example")
-	elapsed := time.Since(start)
-	if err != nil {
-		t.Fatalf("LookupIP returned error: %v", err)
-	}
-	if len(ips) != 1 || ips[0] != netip.MustParseAddr("192.0.2.1") {
-		t.Fatalf("LookupIP ips = %v, want only IPv4 when AAAA exceeds ipv6Timeout", ips)
-	}
-	if elapsed > 150*time.Millisecond {
-		t.Fatalf("LookupIP waited %v; ipv6Timeout should still apply after A succeeds", elapsed)
-	}
+		start := time.Now()
+		ips, err := r.LookupIP(context.Background(), "dual.example")
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("LookupIP returned error: %v", err)
+		}
+		if len(ips) != 1 || ips[0] != netip.MustParseAddr("192.0.2.1") {
+			t.Fatalf("LookupIP ips = %v, want only IPv4 when AAAA exceeds ipv6Timeout", ips)
+		}
+		if elapsed != ipv6Timeout {
+			t.Fatalf("LookupIP waited %v, want %v; ipv6Timeout should still apply after A succeeds", elapsed, ipv6Timeout)
+		}
+	})
 }
 
 func TestLookupIPBothFail(t *testing.T) {
@@ -635,6 +650,229 @@ func TestLookupIPConcurrentCacheReplaceAndClear(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+// switchableDNSClient holds the queries that arrive while stuck is set, like a
+// server that became unreachable, and answers all others at once.
+type switchableDNSClient struct {
+	countingDNSClient
+	stuck   atomic.Bool
+	entered chan struct{} // one value per held query
+	release chan struct{} // closed to fail the held queries
+	waiting sync.WaitGroup
+	onReset func()
+}
+
+func newSwitchableDNSClient(t *testing.T) *switchableDNSClient {
+	t.Helper()
+	c := &switchableDNSClient{
+		entered: make(chan struct{}, 8),
+		release: make(chan struct{}),
+	}
+	c.a = []net.IP{net.ParseIP("192.0.2.1").To4()}
+	t.Cleanup(func() {
+		close(c.release)
+		c.waiting.Wait()
+	})
+	return c
+}
+
+func (c *switchableDNSClient) ExchangeContext(ctx context.Context, m *D.Msg) (*D.Msg, error) {
+	if !c.stuck.Load() {
+		return c.countingDNSClient.ExchangeContext(ctx, m)
+	}
+	c.entered <- struct{}{}
+	select {
+	case <-c.release:
+		return nil, net.ErrClosed
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (c *switchableDNSClient) ResetConnection() {
+	if c.onReset != nil {
+		c.onReset()
+	}
+}
+
+// startStuckLookup returns once a lookup is held by the client. Lookups sent to
+// the client afterwards are answered again.
+func (c *switchableDNSClient) startStuckLookup(t *testing.T, r *Resolver) {
+	t.Helper()
+	c.stuck.Store(true)
+	defer c.stuck.Store(false)
+	c.waiting.Add(1)
+	go func() {
+		defer c.waiting.Done()
+		_, _ = r.LookupIPv4(context.Background(), "reset.example")
+	}()
+	select {
+	case <-c.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the lookup never reached the client")
+	}
+}
+
+// requireFreshLookup fails when the lookup joins the held one: its deadline is
+// well below the DefaultDNSTimeout the held lookup runs with.
+func requireFreshLookup(t *testing.T, r *Resolver) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), resolver.DefaultDNSTimeout/2)
+	defer cancel()
+	ips, err := r.LookupIPv4(ctx, "reset.example")
+	if err != nil || len(ips) != 1 || ips[0] != netip.MustParseAddr("192.0.2.1") {
+		t.Fatalf("lookup joined the held one: %v, %v", ips, err)
+	}
+}
+
+func TestResetConnectionReleasesInflightQuery(t *testing.T) {
+	t.Run("lookup started before the reset", func(t *testing.T) {
+		client := newSwitchableDNSClient(t)
+		r := testResolver(client, 50*time.Millisecond)
+		client.startStuckLookup(t, r)
+		r.ResetConnection()
+		requireFreshLookup(t, r)
+	})
+
+	t.Run("new lookup while a client reset is still running", func(t *testing.T) {
+		client := newSwitchableDNSClient(t)
+		r := testResolver(client, 50*time.Millisecond)
+		client.startStuckLookup(t, r)
+		called := false
+		client.onReset = func() {
+			called = true
+			requireFreshLookup(t, r)
+		}
+		r.ResetConnection()
+		if !called {
+			t.Fatal("the client was not reset")
+		}
+	})
+
+	t.Run("lookup started during the reset", func(t *testing.T) {
+		client := newSwitchableDNSClient(t)
+		r := testResolver(client, 50*time.Millisecond)
+		client.onReset = func() { client.startStuckLookup(t, r) }
+		r.ResetConnection()
+		requireFreshLookup(t, r)
+	})
+
+	t.Run("proxy, direct and default resolvers", func(t *testing.T) {
+		clients := make([]*switchableDNSClient, 4)
+		resolvers := make([]*Resolver, 4)
+		for i := range clients {
+			clients[i] = newSwitchableDNSClient(t)
+			resolvers[i] = testResolver(clients[i], 50*time.Millisecond)
+			clients[i].startStuckLookup(t, resolvers[i])
+		}
+		rs := Resolvers{Resolver: resolvers[0], ProxyResolver: resolvers[1], DirectResolver: resolvers[2]}
+		rs.Resolver.defaultResolver = resolvers[3]
+		rs.ResetConnection()
+		for _, r := range resolvers {
+			requireFreshLookup(t, r)
+		}
+	})
+}
+
+type resetCountingClient struct {
+	countingDNSClient
+	resets atomic.Int32
+}
+
+func (c *resetCountingClient) ResetConnection() { c.resets.Add(1) }
+
+func TestResetConnectionCoversPolicy(t *testing.T) {
+	t.Run("every client is reset exactly once", func(t *testing.T) {
+		clients := map[string]*resetCountingClient{}
+		for _, name := range []string{"shared", "main", "fallback", "policy", "default", "proxy", "proxy policy", "direct"} {
+			clients[name] = &resetCountingClient{}
+		}
+		withoutIPv6 := rewrapClient(clients["shared"], map[string]string{"disable-ipv6": "true"})
+		withSubnet := rewrapClient(clients["shared"], map[string]string{"ecs": "198.51.100.0/24"})
+
+		r := &Resolver{
+			main:            []dnsClient{clients["main"], withoutIPv6},
+			fallback:        []dnsClient{clients["fallback"], withSubnet},
+			policyClients:   []dnsClient{clients["policy"], clients["shared"]},
+			defaultResolver: &Resolver{main: []dnsClient{clients["default"]}},
+		}
+		rs := Resolvers{
+			Resolver: r,
+			ProxyResolver: &Resolver{
+				main:          []dnsClient{clients["proxy"], withSubnet},
+				policyClients: []dnsClient{clients["proxy policy"], clients["shared"]},
+			},
+			DirectResolver: &Resolver{
+				main:          []dnsClient{clients["direct"], withoutIPv6},
+				policyClients: r.policyClients,
+			},
+		}
+
+		rs.ResetConnection()
+		for name, client := range clients {
+			if got := client.resets.Load(); got != 1 {
+				t.Errorf("%s client reset %d times, want 1", name, got)
+			}
+		}
+
+		rs.DirectResolver.ResetConnection()
+		for name, want := range map[string]int32{"direct": 2, "policy": 2, "shared": 2, "main": 1} {
+			if got := clients[name].resets.Load(); got != want {
+				t.Errorf("after resetting the direct resolver: %s client reset %d times, want %d", name, got, want)
+			}
+		}
+	})
+
+	t.Run("resolvers without optional parts", func(t *testing.T) {
+		client := &resetCountingClient{}
+		Resolvers{Resolver: &Resolver{main: []dnsClient{client}}}.ResetConnection()
+		if got := client.resets.Load(); got != 1 {
+			t.Errorf("client reset %d times, want 1", got)
+		}
+		(*Resolver)(nil).ResetConnection()
+		Resolvers{}.ResetConnection()
+	})
+
+	t.Run("policy clients are collected", func(t *testing.T) {
+		server := func(addr string) NameServer { return NameServer{Net: "tls", Addr: addr} }
+		config := Config{
+			Main: []NameServer{server("192.0.2.1:853")},
+			Policy: []Policy{
+				{Domain: "a.example", NameServers: []NameServer{
+					withParam(server("192.0.2.1:853"), "ecs", "198.51.100.0/24"),
+					server("192.0.2.2:853"),
+				}},
+				{Matcher: fakeIPMappingMatcher("b.example"), NameServers: []NameServer{
+					withParam(server("192.0.2.2:853"), "disable-ipv6", "true"),
+					server("192.0.2.3:853"),
+				}},
+			},
+			ProxyServer: []NameServer{server("192.0.2.4:853")},
+			ProxyServerPolicy: []Policy{
+				{Domain: "c.example", NameServers: []NameServer{server("192.0.2.5:853")}},
+			},
+			DirectServer:       []NameServer{server("192.0.2.6:853")},
+			DirectFollowPolicy: true,
+		}
+
+		rs := NewResolver(config)
+		want := []string{"tls://192.0.2.1:853", "tls://192.0.2.2:853", "tls://192.0.2.3:853"}
+		if got := clientAddresses(rs.policyClients); !slices.Equal(got, want) {
+			t.Errorf("policy clients = %v, want %v", got, want)
+		}
+		if got := clientAddresses(rs.DirectResolver.policyClients); !slices.Equal(got, want) {
+			t.Errorf("direct policy clients = %v, want %v", got, want)
+		}
+		if got, want := clientAddresses(rs.ProxyResolver.policyClients), []string{"tls://192.0.2.5:853"}; !slices.Equal(got, want) {
+			t.Errorf("proxy policy clients = %v, want %v", got, want)
+		}
+
+		config.DirectFollowPolicy = false
+		if got := NewResolver(config).DirectResolver.policyClients; len(got) != 0 {
+			t.Errorf("direct policy clients = %v without direct-nameserver-follow-policy", clientAddresses(got))
+		}
+	})
 }
 
 func BenchmarkGetMsgFromCacheHit(b *testing.B) {

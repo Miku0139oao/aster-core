@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"io"
 	"net"
+
+	N "github.com/Miku0139oao/aster-core/common/net"
 )
 
 const (
@@ -186,8 +188,12 @@ func isServerHelloSupportTLS13(frame []byte) bool {
 	return false
 }
 
+// writeBuffers writes one record made of several parts. net.Buffers only turns
+// them into a single vectored write when it is given the TCP connection itself,
+// so wrappers that allow writes to bypass them are removed first. Otherwise the
+// record header could leave in a TCP segment of its own.
 func writeBuffers(writer io.Writer, buffers ...[]byte) error {
 	netBuffers := net.Buffers(buffers)
-	_, err := netBuffers.WriteTo(writer)
+	_, err := netBuffers.WriteTo(N.UnwrapWriter(writer))
 	return err
 }

@@ -17,6 +17,7 @@ import (
 
 	D "github.com/miekg/dns"
 	"golang.org/x/exp/maps"
+	"golang.org/x/exp/slices"
 )
 
 type dnsClient interface {
@@ -54,6 +55,7 @@ type Resolver struct {
 	group                 singleflight.Group[*D.Msg]
 	cache                 dnsCache
 	policy                []dnsPolicy
+	policyClients         []dnsClient // distinct transports behind policy, for ResetConnection
 	defaultResolver       *Resolver
 }
 
@@ -442,19 +444,46 @@ func (r *Resolver) ClearCache() {
 }
 
 func (r *Resolver) ResetConnection() {
-	if r != nil {
-		for _, c := range r.main {
-			c.ResetConnection()
+	resetConnections(r)
+}
+
+// resetConnections drops the connections of every client the given resolvers and
+// their default resolvers can query. One transport may serve several name server
+// lists and resolvers, so each is reset only once.
+func resetConnections(roots ...*Resolver) {
+	var resolvers []*Resolver
+	for _, r := range roots {
+		for ; r != nil && !slices.Contains(resolvers, r); r = r.defaultResolver {
+			resolvers = append(resolvers, r)
 		}
-		for _, c := range r.fallback {
-			c.ResetConnection()
-		}
-		for _, policy := range r.policy {
-			policy.ResetConnection()
-		}
-		if dr := r.defaultResolver; dr != nil {
-			dr.ResetConnection()
-		}
+	}
+
+	// A client reset can block, so policy clients go after the ones every
+	// query depends on.
+	var clients []dnsClient
+	for _, r := range resolvers {
+		clients = appendTransports(clients, r.main...)
+		clients = appendTransports(clients, r.fallback...)
+	}
+	for _, r := range resolvers {
+		clients = appendTransports(clients, r.policyClients...)
+	}
+
+	// The network changed: lookups still in flight went out on the old network
+	// and may never be answered. Forget them before resetting the clients, which
+	// can block (DoH waits for clientMu), so new requests start a fresh lookup
+	// right away instead of joining the old ones.
+	for _, r := range resolvers {
+		r.group.Reset()
+	}
+	for _, c := range clients {
+		c.ResetConnection()
+	}
+	// Forget them again: a lookup that started while the clients were being reset
+	// may use a connection from before the change, and requests made after
+	// ResetConnection must not join it.
+	for _, r := range resolvers {
+		r.group.Reset()
 	}
 }
 
@@ -481,6 +510,21 @@ func (ns NameServer) Equal(ns2 NameServer) bool {
 		return true
 	}
 	return false
+}
+
+// transportEqual reports whether two NameServers can share one transport client.
+// It compares everything Equal does except the wrapper-only params.
+func (ns NameServer) transportEqual(ns2 NameServer) bool {
+	defer func() {
+		// C.ProxyAdapter compare maybe panic, just ignore
+		recover()
+	}()
+	return ns.Net == ns2.Net &&
+		ns.Addr == ns2.Addr &&
+		ns.ProxyAdapter == ns2.ProxyAdapter &&
+		ns.ProxyName == ns2.ProxyName &&
+		ns.PreferH3 == ns2.PreferH3 &&
+		transportParamsEqual(ns.Params, ns2.Params)
 }
 
 type Policy struct {
@@ -534,9 +578,7 @@ func (rs Resolvers) ClearCache() {
 }
 
 func (rs Resolvers) ResetConnection() {
-	rs.Resolver.ResetConnection()
-	rs.ProxyResolver.ResetConnection()
-	rs.DirectResolver.ResetConnection()
+	resetConnections(rs.Resolver, rs.ProxyResolver, rs.DirectResolver)
 }
 
 func NewResolverFromClient(client dnsClient) *Resolver {
@@ -561,27 +603,35 @@ func NewResolver(config Config) (rs Resolvers) {
 	cacheTransform := func(nameserver []NameServer) (result []dnsClient) {
 	LOOP:
 		for _, ns := range nameserver {
+			var dc dnsClient
 			for _, nsc := range nameServerCache {
 				if nsc.NameServer.Equal(ns) {
 					result = append(result, nsc.dnsClient)
-					continue LOOP
+					continue LOOP // exact match: its wrappers fit as they are
+				}
+				if dc == nil && nsc.NameServer.transportEqual(ns) {
+					dc = nsc.dnsClient // keep looking for an exact match
 				}
 			}
-			// not in cache
-			dc := transform([]NameServer{ns}, defaultResolver)
-			if len(dc) > 0 {
-				dc := dc[0]
-				nameServerCache = append(nameServerCache, struct {
-					NameServer
-					dnsClient
-				}{NameServer: ns, dnsClient: dc})
-				result = append(result, dc)
+			if dc != nil {
+				dc = rewrapClient(dc, ns.Params)
+			} else { // not in cache
+				built := transform([]NameServer{ns}, defaultResolver)
+				if len(built) == 0 {
+					continue
+				}
+				dc = built[0]
 			}
+			nameServerCache = append(nameServerCache, struct {
+				NameServer
+				dnsClient
+			}{NameServer: ns, dnsClient: dc})
+			result = append(result, dc)
 		}
 		return
 	}
 
-	makePolicy := func(policies []Policy) (dnsPolicies []dnsPolicy) {
+	makePolicy := func(policies []Policy) (dnsPolicies []dnsPolicy, clients []dnsClient) {
 		var triePolicy *trie.DomainTrie[[]dnsClient]
 		insertPolicy := func(policy dnsPolicy) {
 			if triePolicy != nil {
@@ -596,13 +646,26 @@ func NewResolver(config Config) (rs Resolvers) {
 
 		for _, policy := range policies {
 			if policy.Matcher != nil {
-				insertPolicy(domainMatcherPolicy{matcher: policy.Matcher, dnsClients: cacheTransform(policy.NameServers)})
-			} else {
-				if triePolicy == nil {
-					triePolicy = trie.New[[]dnsClient]()
-				}
-				_ = triePolicy.Insert(policy.Domain, cacheTransform(policy.NameServers))
+				policyClients := cacheTransform(policy.NameServers)
+				insertPolicy(domainMatcherPolicy{matcher: policy.Matcher, dnsClients: policyClients})
+				clients = appendTransports(clients, policyClients...)
+				continue
 			}
+
+			// Validate before cacheTransform so a skipped entry leaves no client behind.
+			if err := trie.ValidateDomain(policy.Domain); err != nil {
+				log.Warnln("[DNS] skip invalid nameserver policy: %s", err)
+				continue
+			}
+			if triePolicy == nil {
+				triePolicy = trie.New[[]dnsClient]()
+			}
+			policyClients := cacheTransform(policy.NameServers)
+			if err := triePolicy.Insert(policy.Domain, policyClients); err != nil {
+				log.Warnln("[DNS] skip invalid nameserver policy %q: %s", policy.Domain, err)
+				continue
+			}
+			clients = appendTransports(clients, policyClients...)
 		}
 		insertPolicy(nil)
 		return
@@ -613,8 +676,8 @@ func NewResolver(config Config) (rs Resolvers) {
 		main:        cacheTransform(config.Main),
 		cache:       config.newCache(),
 		ipv6Timeout: time.Duration(config.IPv6Timeout) * time.Millisecond,
-		policy:      makePolicy(config.Policy),
 	}
+	r.policy, r.policyClients = makePolicy(config.Policy)
 	r.defaultResolver = defaultResolver
 	rs.Resolver = r
 
@@ -624,8 +687,8 @@ func NewResolver(config Config) (rs Resolvers) {
 			main:        cacheTransform(config.ProxyServer),
 			cache:       config.newCache(),
 			ipv6Timeout: time.Duration(config.IPv6Timeout) * time.Millisecond,
-			policy:      makePolicy(config.ProxyServerPolicy),
 		}
+		rs.ProxyResolver.policy, rs.ProxyResolver.policyClients = makePolicy(config.ProxyServerPolicy)
 	}
 
 	if len(config.DirectServer) != 0 {
@@ -637,6 +700,7 @@ func NewResolver(config Config) (rs Resolvers) {
 		}
 		if config.DirectFollowPolicy {
 			rs.DirectResolver.policy = r.policy
+			rs.DirectResolver.policyClients = r.policyClients
 		}
 	}
 

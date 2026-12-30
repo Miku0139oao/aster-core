@@ -52,13 +52,19 @@ func (gs *GEOSITE) MatchDomain(domain string) bool {
 // cachedDomainMatcher returns the resolved matcher, re-resolving only when the
 // GeoSite data has been replaced since it was cached.
 func (gs *GEOSITE) cachedDomainMatcher() (router.DomainMatcher, error) {
+	return gs.cachedDomainMatcherWith(geodata.CurrentSettings)
+}
+
+// cachedDomainMatcherWith calls settings only when it has to load the list, which
+// keeps reading them off the matching path.
+func (gs *GEOSITE) cachedDomainMatcherWith(settings func() geodata.Settings) (router.DomainMatcher, error) {
 	gen := geodata.GeoSiteGeneration()
 	gs.matcherMu.Lock()
 	defer gs.matcherMu.Unlock()
 	if gs.matcherResolved && gs.matcherGen == gen {
 		return gs.matcher, nil
 	}
-	matcher, err := gs.GetDomainMatcher()
+	matcher, err := gs.loadDomainMatcher(settings())
 	if err != nil {
 		return nil, err
 	}
@@ -77,7 +83,11 @@ func (gs *GEOSITE) Payload() string {
 }
 
 func (gs *GEOSITE) GetDomainMatcher() (router.DomainMatcher, error) {
-	matcher, err := geodata.LoadGeoSiteMatcher(gs.country)
+	return gs.loadDomainMatcher(geodata.CurrentSettings())
+}
+
+func (gs *GEOSITE) loadDomainMatcher(settings geodata.Settings) (router.DomainMatcher, error) {
+	matcher, err := settings.LoadGeoSiteMatcher(gs.country)
 	if err != nil {
 		return nil, fmt.Errorf("load GeoSite data error, %w", err)
 	}
@@ -85,7 +95,7 @@ func (gs *GEOSITE) GetDomainMatcher() (router.DomainMatcher, error) {
 }
 
 func (gs *GEOSITE) GetRecodeSize() int {
-	if matcher, err := gs.GetDomainMatcher(); err == nil {
+	if matcher, err := gs.cachedDomainMatcher(); err == nil {
 		return matcher.Count()
 	}
 	return 0
@@ -111,9 +121,11 @@ func NewGEOSITEWithSettings(settings geodata.Settings, country string, adapter s
 		adapter: adapter,
 	}
 
-	matcher, err := settings.LoadGeoSiteMatcher(country) // test load
+	// Test load. The rule keeps the matcher, so it does not have to decode the
+	// list on a connection when the shared cache has dropped it since.
+	matcher, err := geoSite.cachedDomainMatcherWith(func() geodata.Settings { return settings })
 	if err != nil {
-		return nil, fmt.Errorf("load GeoSite data error, %w", err)
+		return nil, err
 	}
 
 	log.Infoln("Finished initial GeoSite rule %s => %s, records: %d", country, adapter, matcher.Count())

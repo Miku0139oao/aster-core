@@ -494,7 +494,7 @@ func (m *Manager) mutateListenerLocked(inbound string, expectedRevision int64, m
 		return nil, ErrNotFound
 	}
 	if current.Revision != expectedRevision {
-		return nil, fmt.Errorf("%w: expected %d, current %d", ErrConflict, expectedRevision, current.Revision)
+		return nil, &RevisionConflictError{Expected: expectedRevision, Current: current.Revision}
 	}
 	m.trafficMu.Lock()
 	defer m.trafficMu.Unlock()

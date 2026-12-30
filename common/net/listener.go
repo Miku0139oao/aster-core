@@ -65,6 +65,9 @@ type handleContextListener struct {
 	closed    bool
 	nextID    uint64
 	inFlight  map[uint64]net.Conn
+
+	clientHelloTimeout time.Duration
+	clientHelloRule    ClientHelloRule
 }
 
 type handledConn struct {
@@ -124,12 +127,17 @@ func (l *handleContextListener) init() {
 						}
 					}
 				}()
+				// Bound the wait for the ClientHello with a read deadline. The
+				// context must stay without one: handlers relay to the
+				// camouflage website with it for as long as the peer stays.
+				hello := newClientHelloConn(c, l.clientHelloTimeout, l.clientHelloRule)
 				var err error
-				conn, err = l.handle(l.ctx, c)
+				conn, err = l.handle(l.ctx, hello)
 				if err != nil || conn == nil {
 					closeHandledConns(conn, c)
 					return
 				}
+				hello.finish()
 				select {
 				case l.conns <- handledConn{conn: conn, raw: c, rawID: id}:
 				case <-l.ctx.Done():
@@ -249,9 +257,26 @@ func (l *handleContextListener) Close() error {
 	return l.closeErr
 }
 
-func NewHandleContextListener(ctx context.Context, l net.Listener, handle func(context.Context, net.Conn) (net.Conn, error), panicLog func(any)) net.Listener {
+// HandleContextOption changes a listener created by NewHandleContextListener.
+type HandleContextOption func(*handleContextListener)
+
+// WithClientHelloRule tells the listener how its handler reads the ClientHello.
+// Without it the handler is expected to follow the zero ClientHelloRule.
+func WithClientHelloRule(rule ClientHelloRule) HandleContextOption {
+	return func(l *handleContextListener) {
+		l.clientHelloRule = rule
+	}
+}
+
+// NewHandleContextListener returns a listener that runs handle on every accepted
+// connection and yields the connections it returns. handle has to receive the
+// ClientHello of its peer within HandshakeTimeout, otherwise its reads fail; a
+// deadline set by handle itself takes precedence. WithClientHelloRule defines
+// when the ClientHello is complete. No deadline of this listener is left on a
+// connection that handle has returned.
+func NewHandleContextListener(ctx context.Context, l net.Listener, handle func(context.Context, net.Conn) (net.Conn, error), panicLog func(any), options ...HandleContextOption) net.Listener {
 	ctx, cancel := context.WithCancel(ctx)
-	return &handleContextListener{
+	listener := &handleContextListener{
 		Listener: l,
 		ctx:      ctx,
 		cancel:   cancel,
@@ -259,7 +284,13 @@ func NewHandleContextListener(ctx context.Context, l net.Listener, handle func(c
 		handle:   handle,
 		panicLog: panicLog,
 		inFlight: make(map[uint64]net.Conn),
+
+		clientHelloTimeout: clientHelloTimeout,
 	}
+	for _, option := range options {
+		option(listener)
+	}
+	return listener
 }
 
 func closeHandledConns(conn, raw net.Conn) {

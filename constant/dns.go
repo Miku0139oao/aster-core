@@ -1,7 +1,7 @@
 package constant
 
 import (
-	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 )
@@ -12,6 +12,10 @@ var DNSModeMapping = map[string]DNSMode{
 	DNSFakeIP.String():  DNSFakeIP,
 	DNSMapping.String(): DNSMapping,
 }
+
+// dnsModeNames lists the keys of DNSModeMapping in the order error messages show
+// them.
+var dnsModeNames = []string{DNSNormal.String(), DNSFakeIP.String(), DNSMapping.String()}
 
 const (
 	DNSNormal DNSMode = iota
@@ -26,7 +30,7 @@ type DNSMode int
 func (e *DNSMode) UnmarshalText(data []byte) error {
 	mode, exist := DNSModeMapping[strings.ToLower(string(data))]
 	if !exist {
-		return errors.New("invalid mode")
+		return fmt.Errorf("invalid enhanced-mode %q, expected %s", data, strings.Join(dnsModeNames, ", "))
 	}
 	*e = mode
 	return nil
@@ -115,6 +119,10 @@ var FilterModeMapping = map[string]FilterMode{
 	FilterRule.String():      FilterRule,
 }
 
+// filterModeNames lists the keys of FilterModeMapping in the order error
+// messages show them.
+var filterModeNames = []string{FilterBlackList.String(), FilterWhiteList.String(), FilterRule.String()}
+
 type FilterMode int
 
 const (
@@ -143,7 +151,7 @@ func (e FilterMode) MarshalText() ([]byte, error) {
 func (e *FilterMode) UnmarshalText(data []byte) error {
 	mode, exist := FilterModeMapping[strings.ToLower(string(data))]
 	if !exist {
-		return errors.New("invalid mode")
+		return fmt.Errorf("invalid fake-ip-filter-mode %q, expected %s", data, strings.Join(filterModeNames, ", "))
 	}
 	*e = mode
 	return nil

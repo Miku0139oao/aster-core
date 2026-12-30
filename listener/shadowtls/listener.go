@@ -61,13 +61,17 @@ func New(config LC.ShadowTLS, tunnel C.Tunnel) (*Builder, error) {
 	return &Builder{config: serverConfig}, nil
 }
 
+// clientHelloRule is the zero rule: every protocol version reads the first record
+// completely before it relays anything, even if the header is not TLS at all.
+var clientHelloRule = N.ClientHelloRule{}
+
 func (b Builder) NewListener(listener net.Listener) net.Listener {
 	return N.NewHandleContextListener(context.Background(), listener, func(ctx context.Context, conn net.Conn) (net.Conn, error) {
 		return shadowtls.Server(ctx, conn, b.config)
 	}, func(a any) {
 		stack := debug.Stack()
 		log.Errorln("shadowtls server panic: %s\n%s", a, stack)
-	})
+	}, N.WithClientHelloRule(clientHelloRule))
 }
 
 func UserFromConn(conn net.Conn) (string, bool) {

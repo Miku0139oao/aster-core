@@ -15,7 +15,7 @@ import (
 
 type domainStrategy struct {
 	count      int
-	domainTrie *trie.DomainTrie[struct{}]
+	domainTrie *trie.DomainSetBuilder
 	domainSet  *trie.DomainSet
 }
 
@@ -32,26 +32,26 @@ func (d *domainStrategy) Count() int {
 }
 
 func (d *domainStrategy) Reset() {
-	d.domainTrie = trie.New[struct{}]()
+	d.domainTrie = &trie.DomainSetBuilder{}
 	d.domainSet = nil
 	d.count = 0
 }
 
 func (d *domainStrategy) Insert(rule string) {
 	if strings.ContainsRune(rule, '/') {
-		log.Warnln("invalid domain:[%s]", rule)
+		log.Warnln("skip invalid domain from rule provider: %s %q: slash is not allowed", trie.ErrInvalidDomain, rule)
 		return
 	}
-	err := d.domainTrie.Insert(rule, struct{}{})
+	err := d.domainTrie.Insert(rule)
 	if err != nil {
-		log.Warnln("invalid domain:[%s]", rule)
+		log.Warnln("skip invalid domain from rule provider: %s", err)
 	} else {
 		d.count++
 	}
 }
 
 func (d *domainStrategy) FinishInsert() {
-	d.domainSet = d.domainTrie.NewDomainSet()
+	d.domainSet = d.domainTrie.Build()
 	d.domainTrie = nil
 }
 

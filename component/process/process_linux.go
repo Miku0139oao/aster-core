@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"net/netip"
 	"os"
@@ -94,7 +95,25 @@ var (
 	diagConn *netlink.Conn
 )
 
-func resolveSocketByNetlink(network string, ip netip.Addr, srcPort int) (uid uint32, inode uint32, err error) {
+func resolveSocketByNetlink(network string, ip netip.Addr, srcPort int) (uint32, uint32, error) {
+	uid, inode, err := resolveSocketByNetlinkFamily(network, ip, srcPort)
+	if !ip.Is4() || !errors.Is(err, ErrNotFound) {
+		return uid, inode, err
+	}
+
+	// A dual-stack AF_INET6 socket (IPV6_V6ONLY=0) also sends IPv4 packets, but
+	// INET_DIAG only dumps sockets of the requested family, so look the source
+	// up once more as an IPv4-mapped IPv6 address.
+	mappedUID, mappedInode, mappedErr := resolveSocketByNetlinkFamily(network, netip.AddrFrom16(ip.As16()), srcPort)
+	if mappedErr != nil {
+		return uid, inode, err
+	}
+	return mappedUID, mappedInode, nil
+}
+
+// resolveSocketByNetlinkFamily queries only the address family of ip. It takes
+// diagMu itself, so callers must not hold it.
+func resolveSocketByNetlinkFamily(network string, ip netip.Addr, srcPort int) (uid uint32, inode uint32, err error) {
 	var request inetDiagRequest
 	request.States = 0xffffffff
 	request.Cookie = [2]uint32{0xffffffff, 0xffffffff}
@@ -153,6 +172,14 @@ func resolveSocketByNetlink(network string, ip netip.Addr, srcPort int) (uid uin
 		}
 
 		response := (*inetDiagResponse)(unsafe.Pointer(&msg.Data[0]))
+
+		// An IPv4-mapped lookup wants a socket that can send IPv4 packets. One
+		// bound to a native IPv6 address cannot, so it is not a fallback either.
+		if ip.Is4In6() && response.Family == unix.AF_INET6 {
+			if bound := netip.AddrFrom16(response.Src); !bound.Is4In6() && !bound.IsUnspecified() {
+				continue
+			}
+		}
 
 		// always set to allow fallback when check fails
 		uid, inode, err = response.UID, response.INode, nil

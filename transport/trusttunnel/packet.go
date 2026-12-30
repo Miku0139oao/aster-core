@@ -13,6 +13,19 @@ import (
 	"github.com/metacubex/sing/common/rw"
 )
 
+// udpAddressesLen is the encoded size of the source and destination fields.
+const udpAddressesLen = 16 + 2 + 16 + 2
+
+// udpPayloadLen derives the payload size from the length field of a packet,
+// which also covers the headerLen bytes between that field and the payload. The
+// range is checked before the conversion to int, which may have only 32 bits.
+func udpPayloadLen(length uint32, headerLen uint32) (int, error) {
+	if length < headerLen || length-headerLen > math.MaxUint16 {
+		return 0, E.New("invalid udp length: ", length)
+	}
+	return int(length - headerLen), nil
+}
+
 type packetConn struct {
 	httpConn
 	readWaitOptions N.ReadWaitOptions
@@ -91,9 +104,9 @@ func (u *clientPacketConn) readPacketFromServer(buffer *buf.Buffer) (destination
 	destination.Addr = parse16BytesIP(sourceAddressBuffer)
 	common.Must(binary.Read(header, binary.BigEndian, &destination.Port))
 	common.Must(rw.SkipN(header, 16+2)) // To local address:port
-	payloadLen := int(length) - (16 + 2 + 16 + 2)
-	if payloadLen < 0 {
-		return M.Socksaddr{}, E.New("invalid udp length: ", length)
+	payloadLen, err := udpPayloadLen(length, udpAddressesLen)
+	if err != nil {
+		return M.Socksaddr{}, err
 	}
 	_, err = buffer.ReadFullFrom(u.body, payloadLen)
 	return
@@ -221,15 +234,15 @@ func (u *serverPacketConn) readPacketFromClient(buffer *buf.Buffer) (destination
 	common.Must(binary.Read(header, binary.BigEndian, &destination.Port))
 	var appNameLen uint8
 	common.Must(binary.Read(header, binary.BigEndian, &appNameLen))
+	payloadLen, err := udpPayloadLen(length, udpAddressesLen+1+uint32(appNameLen))
+	if err != nil {
+		return M.Socksaddr{}, err
+	}
 	if appNameLen > 0 {
 		err = rw.SkipN(u.body, int(appNameLen))
 		if err != nil {
 			return M.Socksaddr{}, err
 		}
-	}
-	payloadLen := int(length) - (16 + 2 + 16 + 2 + 1 + int(appNameLen))
-	if payloadLen < 0 {
-		return M.Socksaddr{}, E.New("invalid udp length: ", length)
 	}
 	_, err = buffer.ReadFullFrom(u.body, payloadLen)
 	return

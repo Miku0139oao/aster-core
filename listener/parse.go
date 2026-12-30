@@ -8,8 +8,40 @@ import (
 	IN "github.com/Miku0139oao/aster-core/listener/inbound"
 )
 
-func ParseListener(mapping map[string]any) (C.InboundListener, error) {
-	decoder := structure.NewDecoder(structure.Option{TagName: "inbound", WeaklyTypedInput: true, KeyReplacer: structure.DefaultKeyReplacer})
+type parseOption struct {
+	onUnusedKey structure.UnusedKeyFunc
+}
+
+// ParseOption customizes ParseListener.
+type ParseOption func(opt *parseOption)
+
+// WithUnusedKeyReporter reports configuration keys the listener type ignores.
+func WithUnusedKeyReporter(report structure.UnusedKeyFunc) ParseOption {
+	return func(opt *parseOption) {
+		opt.onUnusedKey = report
+	}
+}
+
+// reportUnusedKey leaves out "type", which ParseListener reads from the mapping
+// itself and no option struct declares.
+func (o parseOption) reportUnusedKey() structure.UnusedKeyFunc {
+	if o.onUnusedKey == nil {
+		return nil
+	}
+	return func(path, key string, known []string) {
+		if path == "" && key == "type" {
+			return
+		}
+		o.onUnusedKey(path, key, known)
+	}
+}
+
+func ParseListener(mapping map[string]any, options ...ParseOption) (C.InboundListener, error) {
+	opt := parseOption{}
+	for _, o := range options {
+		o(&opt)
+	}
+	decoder := structure.NewDecoder(structure.Option{TagName: "inbound", WeaklyTypedInput: true, KeyReplacer: structure.DefaultKeyReplacer, OnUnusedKey: opt.reportUnusedKey()})
 	proxyType, existType := mapping["type"].(string)
 	if !existType {
 		return nil, fmt.Errorf("missing type")

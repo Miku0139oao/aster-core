@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"reflect"
 	"strconv"
 	"strings"
 	"time"
@@ -438,12 +439,82 @@ func transform(servers []NameServer, resolver resolver.Resolver) []dnsClient {
 			c = newClient(s.Addr, resolver, s.Net, s.Params, s.ProxyAdapter, s.ProxyName)
 		}
 
-		c = warpClientWithEdns0Subnet(c, s.Params)
-		c = warpClientWithDisableTypes(c, s.Params)
-
-		ret = append(ret, c)
+		ret = append(ret, rewrapClient(c, s.Params))
 	}
 	return ret
+}
+
+// disableQTypePrefix starts the params that filter one query type, for example
+// disable-qtype-65=true.
+const disableQTypePrefix = "disable-qtype-"
+
+// isWrapperOnlyParam reports whether a name server param is consumed entirely by
+// the wrappers rewrapClient adds. Every other param is treated as part of the
+// transport, so a new transport param can never be shared by accident. The names
+// are listed one by one because disable-reuse belongs to the transport.
+func isWrapperOnlyParam(key string) bool {
+	switch key {
+	case "ecs", "ecs-override", "disable-ipv4", "disable-ipv6":
+		return true
+	}
+	return strings.HasPrefix(key, disableQTypePrefix)
+}
+
+// transportParamsEqual compares params while ignoring the wrapper-only ones.
+func transportParamsEqual(a, b map[string]string) bool {
+	return containsTransportParams(a, b) && containsTransportParams(b, a)
+}
+
+// containsTransportParams reports whether every transport param of want is in
+// params with the same value.
+func containsTransportParams(params, want map[string]string) bool {
+	for key, value := range want {
+		if isWrapperOnlyParam(key) {
+			continue
+		}
+		if got, ok := params[key]; !ok || got != value {
+			return false
+		}
+	}
+	return true
+}
+
+// unwrapClient returns the transport client below any per name server wrappers.
+func unwrapClient(c dnsClient) dnsClient {
+	for {
+		wrapper, ok := c.(interface{ Unwrap() dnsClient })
+		if !ok {
+			return c
+		}
+		c = wrapper.Unwrap()
+	}
+}
+
+// rewrapClient applies the wrapper params to the transport below c. Wrappers that
+// c already has are dropped first, so a transport taken from another name server
+// never keeps that server's filters.
+func rewrapClient(c dnsClient, params map[string]string) dnsClient {
+	c = unwrapClient(c)
+	c = warpClientWithEdns0Subnet(c, params)
+	c = warpClientWithDisableTypes(c, params)
+	return c
+}
+
+// appendTransports appends the transports of clients that dst does not hold yet.
+func appendTransports(dst []dnsClient, clients ...dnsClient) []dnsClient {
+	for _, c := range clients {
+		transport := unwrapClient(c)
+		if !slices.ContainsFunc(dst, func(other dnsClient) bool { return sameClient(transport, other) }) {
+			dst = append(dst, transport)
+		}
+	}
+	return dst
+}
+
+// sameClient reports whether a and b are the same client. Comparing interfaces
+// panics when both hold an uncomparable type; such clients count as different.
+func sameClient(a, b dnsClient) bool {
+	return reflect.ValueOf(a).Comparable() && a == b
 }
 
 type clientWithDisableTypes struct {
@@ -451,9 +522,7 @@ type clientWithDisableTypes struct {
 	disableTypes map[uint16]struct{}
 }
 
-// unwrap exposes the wrapped client so batchExchange can still recognize an
-// rcode:// nameserver behind the disabled-types middleware.
-func (c clientWithDisableTypes) unwrap() dnsClient { return c.dnsClient }
+func (c clientWithDisableTypes) Unwrap() dnsClient { return c.dnsClient }
 
 func (c clientWithDisableTypes) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.Msg, err error) {
 	// filter dns request
@@ -496,9 +565,8 @@ func warpClientWithDisableTypes(c dnsClient, params map[string]string) dnsClient
 		disableTypes[D.TypeAAAA] = struct{}{}
 	}
 	for key, value := range params {
-		const prefix = "disable-qtype-"
-		if strings.HasPrefix(key, prefix) && value == "true" { // eg: disable-qtype-65=true
-			qType, err := strconv.ParseUint(key[len(prefix):], 10, 16)
+		if strings.HasPrefix(key, disableQTypePrefix) && value == "true" { // eg: disable-qtype-65=true
+			qType, err := strconv.ParseUint(key[len(disableQTypePrefix):], 10, 16)
 			if err != nil {
 				continue
 			}
@@ -520,9 +588,7 @@ type clientWithEdns0Subnet struct {
 	ecsOverride bool
 }
 
-// unwrap exposes the wrapped client so batchExchange can still recognize an
-// rcode:// nameserver behind the ECS middleware.
-func (c clientWithEdns0Subnet) unwrap() dnsClient { return c.dnsClient }
+func (c clientWithEdns0Subnet) Unwrap() dnsClient { return c.dnsClient }
 
 func (c clientWithEdns0Subnet) ExchangeContext(ctx context.Context, m *D.Msg) (*D.Msg, error) {
 	m = m.Copy()
@@ -680,18 +746,10 @@ func msgToLogString(msg *D.Msg) string {
 }
 
 // isRCodeClient reports whether client is an rcodeClient, including when it is
-// wrapped by the ECS or disabled-types middleware added in transform.
+// wrapped by the ECS or disabled-types middleware added in rewrapClient.
 func isRCodeClient(client dnsClient) bool {
-	for {
-		switch c := client.(type) {
-		case rcodeClient:
-			return true
-		case interface{ unwrap() dnsClient }:
-			client = c.unwrap()
-		default:
-			return false
-		}
-	}
+	_, ok := unwrapClient(client).(rcodeClient)
+	return ok
 }
 
 func batchExchange(ctx context.Context, clients []dnsClient, m *D.Msg) (msg *D.Msg, cache bool, err error) {

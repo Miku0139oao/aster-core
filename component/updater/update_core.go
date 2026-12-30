@@ -9,9 +9,9 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -41,6 +41,16 @@ const (
 )
 
 const (
+	// updateDirName starts the name of the temporary directory of an update. A
+	// random number follows it; earlier versions used the name on its own.
+	updateDirName = "aster-update"
+
+	// interruptedUpdateAge is far longer than an update can take, so that a
+	// directory of that age does not belong to one that is still running.
+	interruptedUpdateAge = time.Hour
+)
+
+const (
 	ReleaseChannel = "release"
 	AlphaChannel   = "alpha"
 )
@@ -57,21 +67,45 @@ func (u *CoreUpdater) CoreBaseName() string {
 	if C.ReleaseAsset != "" {
 		return C.ReleaseAsset
 	}
-	switch runtime.GOARCH {
+	return coreBaseName(runtime.GOOS, runtime.GOARCH, features.GOARM, features.GOMIPS, features.GOAMD64)
+}
+
+// coreBaseName returns the release asset that matches a build for the given
+// target.
+func coreBaseName(goos, goarch, goarm, gomips, goamd64 string) string {
+	switch goarch {
 	case "arm":
-		return fmt.Sprintf("aster-core-%s-%sv%s", runtime.GOOS, runtime.GOARCH, features.GOARM)
+		return fmt.Sprintf("aster-core-%s-%sv%s", goos, goarch, goarm)
 	case "arm64":
-		if runtime.GOOS == "android" {
-			return fmt.Sprintf("aster-core-%s-%s-v8", runtime.GOOS, runtime.GOARCH)
-		} else {
-			return fmt.Sprintf("aster-core-%s-%s", runtime.GOOS, runtime.GOARCH)
+		if goos == "android" {
+			return fmt.Sprintf("aster-core-%s-%s-v8", goos, goarch)
 		}
+		return fmt.Sprintf("aster-core-%s-%s", goos, goarch)
 	case "mips", "mipsle":
-		return fmt.Sprintf("aster-core-%s-%s-%s", runtime.GOOS, runtime.GOARCH, features.GOMIPS)
+		return fmt.Sprintf("aster-core-%s-%s-%s", goos, goarch, gomips)
 	case "amd64":
-		return fmt.Sprintf("aster-core-%s-%s-%s", runtime.GOOS, runtime.GOARCH, features.GOAMD64)
+		if goos == "android" {
+			// Android has a single amd64 asset without a microarchitecture level.
+			return fmt.Sprintf("aster-core-%s-%s", goos, goarch)
+		}
+		return fmt.Sprintf("aster-core-%s-%s-%s", goos, goarch, goamd64)
 	default:
-		return fmt.Sprintf("aster-core-%s-%s", runtime.GOOS, runtime.GOARCH)
+		return fmt.Sprintf("aster-core-%s-%s", goos, goarch)
+	}
+}
+
+// useReleaseChannel reports whether an update comes from the latest stable
+// release instead of the rolling prerelease. Without an explicit channel, every
+// version starting with "alpha", such as alpha-main-<commit> or
+// alpha-openwrt-<date>, stays on the prerelease.
+func useReleaseChannel(channel, currentVersion string) bool {
+	switch strings.ToLower(channel) {
+	case ReleaseChannel:
+		return true
+	case AlphaChannel:
+		return false
+	default: // auto
+		return !strings.HasPrefix(currentVersion, "alpha")
 	}
 }
 
@@ -79,27 +113,22 @@ func (u *CoreUpdater) Update(currentExePath string, channel string, force bool) 
 	u.mu.Lock()
 	defer u.mu.Unlock()
 
+	if useReleaseChannel(channel, C.Version) {
+		return u.update(currentExePath, baseReleaseURL, versionReleaseURL, true, force)
+	}
+	return u.update(currentExePath, baseAlphaURL, versionAlphaURL, false, force)
+}
+
+func (u *CoreUpdater) update(currentExePath, baseURL, versionURL string, isRelease, force bool) (err error) {
 	info, err := os.Stat(currentExePath)
 	if err != nil {
 		return fmt.Errorf("check currentExePath %q: %w", currentExePath, err)
 	}
-
-	baseURL := baseAlphaURL
-	versionURL := versionAlphaURL
-	isRelease := false
-	switch strings.ToLower(channel) {
-	case ReleaseChannel:
-		baseURL = baseReleaseURL
-		versionURL = versionReleaseURL
-		isRelease = true
-	case AlphaChannel:
-		break
-	default: // auto
-		if !strings.HasPrefix(C.Version, "alpha") {
-			baseURL = baseReleaseURL
-			versionURL = versionReleaseURL
-			isRelease = true
-		}
+	// Work next to the real file: a rename cannot cross file systems, and a
+	// symbolic link may point to another one.
+	currentExePath, err = filepath.EvalSymlinks(currentExePath)
+	if err != nil {
+		return fmt.Errorf("resolve currentExePath: %w", err)
 	}
 
 	latestVersion, err := u.getLatestVersion(versionURL)
@@ -128,8 +157,7 @@ func (u *CoreUpdater) Update(currentExePath string, channel string, force bool) 
 	}()
 
 	// ---- prepare ----
-	coreBaseName := u.CoreBaseName()
-	packageName := coreBaseName + "-" + latestVersion
+	packageName := u.CoreBaseName() + "-" + latestVersion
 	if runtime.GOOS == "windows" {
 		packageName = packageName + ".zip"
 	} else {
@@ -144,22 +172,15 @@ func (u *CoreUpdater) Update(currentExePath string, channel string, force bool) 
 
 	workDir := filepath.Dir(currentExePath)
 	backupDir := filepath.Join(workDir, "aster-backup")
+	u.cleanInterrupted(workDir)
 	// Use a unique directory per run so a leftover directory from a crashed
 	// update can never block subsequent attempts.
-	updateDir, err := os.MkdirTemp(workDir, "aster-update-")
+	updateDir, err := os.MkdirTemp(workDir, updateDirName+"-")
 	if err != nil {
 		return fmt.Errorf("prepare update dir: %w", err)
 	}
 	defer u.clean(updateDir)
 	packagePath := filepath.Join(updateDir, packageName)
-	// log.Infoln(packagePath)
-
-	updateExeName := coreBaseName
-	if runtime.GOOS == "windows" {
-		updateExeName = updateExeName + ".exe"
-	}
-	log.Infoln("updateExeName: %s", updateExeName)
-	updateExePath := filepath.Join(updateDir, updateExeName)
 	backupExePath := filepath.Join(backupDir, filepath.Base(currentExePath))
 
 	err = u.download(packagePath, packageURL)
@@ -170,17 +191,16 @@ func (u *CoreUpdater) Update(currentExePath string, channel string, force bool) 
 		return fmt.Errorf("verify package checksum: %w", err)
 	}
 
-	err = u.unpack(updateDir, packagePath, info.Mode())
+	updateExePath, err := u.unpack(updateDir, packagePath, info.Mode())
 	if err != nil {
 		return fmt.Errorf("unpacking: %w", err)
 	}
-
-	err = u.backup(currentExePath, backupExePath, backupDir)
-	if err != nil {
-		return fmt.Errorf("backuping: %w", err)
+	// Free the space before the backup may need it.
+	if removeErr := os.Remove(packagePath); removeErr != nil {
+		log.Warnln("updater: remove package: %v", removeErr)
 	}
 
-	err = u.copyFile(updateExePath, currentExePath)
+	err = replaceExecutable(updateExePath, currentExePath, backupExePath, info.Mode())
 	if err != nil {
 		return fmt.Errorf("replacing: %w", err)
 	}
@@ -355,51 +375,54 @@ func (u *CoreUpdater) download(packagePath, packageURL string) (err error) {
 	return nil
 }
 
-// unpack extracts the files from the downloaded archive.
-func (u *CoreUpdater) unpack(updateDir, packagePath string, fileMode os.FileMode) error {
+// unpack extracts the executable from the downloaded archive and returns its path.
+func (u *CoreUpdater) unpack(updateDir, packagePath string, fileMode os.FileMode) (outputName string, err error) {
 	log.Infoln("updater: unpacking package")
 	if strings.HasSuffix(packagePath, ".zip") {
-		_, err := u.zipFileUnpack(packagePath, updateDir, fileMode)
+		outputName, err = u.zipFileUnpack(packagePath, updateDir, fileMode)
 		if err != nil {
-			return fmt.Errorf(".zip unpack failed: %w", err)
+			return "", fmt.Errorf(".zip unpack failed: %w", err)
 		}
 
 	} else if strings.HasSuffix(packagePath, ".gz") {
-		_, err := u.gzFileUnpack(packagePath, updateDir, fileMode)
+		outputName, err = u.gzFileUnpack(packagePath, updateDir, fileMode)
 		if err != nil {
-			return fmt.Errorf(".gz unpack failed: %w", err)
+			return "", fmt.Errorf(".gz unpack failed: %w", err)
 		}
 
 	} else {
-		return fmt.Errorf("unknown package extension")
+		return "", fmt.Errorf("unknown package extension")
 	}
 
-	return nil
-}
-
-// backup creates a backup of the current executable file.
-func (u *CoreUpdater) backup(currentExePath, backupExePath, backupDir string) (err error) {
-	log.Infoln("updater: backing up current ExecFile:%s to %s", currentExePath, backupExePath)
-	_ = os.Mkdir(backupDir, 0o755)
-
-	// On Windows, since the running executable cannot be overwritten or deleted, it uses os.Rename to move the file to the backup path.
-	// On other platforms, it copies the file to the backup path, preserving the original file and its permissions.
-	// The backup directory is created if it does not exist.
-	if runtime.GOOS == "windows" {
-		err = os.Rename(currentExePath, backupExePath)
-	} else {
-		err = u.copyFile(currentExePath, backupExePath)
-	}
-	if err != nil {
-		return err
-	}
-
-	return nil
+	return outputName, nil
 }
 
 // clean removes the temporary directory itself and all it's contents.
 func (u *CoreUpdater) clean(updateDir string) {
 	_ = os.RemoveAll(updateDir)
+}
+
+// cleanInterrupted removes what interrupted updates left in workDir, which is
+// often short of space. Another process using the same directory may be updating
+// as well, so recent directories stay.
+func (u *CoreUpdater) cleanInterrupted(workDir string) {
+	u.clean(filepath.Join(workDir, updateDirName))
+	entries, err := os.ReadDir(workDir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		number, found := strings.CutPrefix(entry.Name(), updateDirName+"-")
+		if !found || !entry.IsDir() {
+			continue
+		}
+		if _, err = strconv.ParseUint(number, 10, 64); err != nil {
+			continue // not a name os.MkdirTemp makes
+		}
+		if info, err := entry.Info(); err == nil && time.Since(info.ModTime()) > interruptedUpdateAge {
+			u.clean(filepath.Join(workDir, entry.Name()))
+		}
+	}
 }
 
 // archiveOutputPath resolves an archive member name to a path inside outDir.
@@ -544,63 +567,4 @@ func (u *CoreUpdater) zipFileUnpack(zipfile, outDir string, fileMode os.FileMode
 	}
 
 	return outputName, nil
-}
-
-// Copy file on disk
-func (u *CoreUpdater) copyFile(src, dst string) (err error) {
-	rc, err := os.Open(src)
-	if err != nil {
-		return fmt.Errorf("os.Open(%s): %w", src, err)
-	}
-
-	defer func() {
-		closeErr := rc.Close()
-		if closeErr != nil && err == nil {
-			err = closeErr
-		}
-	}()
-
-	info, err := rc.Stat()
-	if err != nil {
-		return fmt.Errorf("rc.Stat(): %w", err)
-	}
-
-	// Create the output file
-	// If the file does not exist, creates it with permissions perm (before umask);
-	// otherwise truncates it before writing, without changing permissions.
-	wc, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, info.Mode())
-	if err != nil {
-		// On some file system (such as Android's /data) maybe return error: "text file busy"
-		// Let's delete the target file and recreate it
-		err = os.Remove(dst)
-		if err != nil {
-			return fmt.Errorf("os.Remove(%s): %w", dst, err)
-		}
-		wc, err = os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, info.Mode())
-		if err != nil {
-			return fmt.Errorf("os.OpenFile(%s): %w", dst, err)
-		}
-	}
-
-	defer func() {
-		closeErr := wc.Close()
-		if closeErr != nil && err == nil {
-			err = closeErr
-		}
-	}()
-
-	_, err = io.Copy(wc, rc)
-	if err != nil {
-		return fmt.Errorf("io.Copy(): %w", err)
-	}
-
-	if runtime.GOOS == "darwin" {
-		err = exec.Command("/usr/bin/codesign", "--sign", "-", dst).Run()
-		if err != nil {
-			log.Warnln("codesign failed: %v", err)
-		}
-	}
-
-	log.Infoln("updater: copy: %s to %s", src, dst)
-	return nil
 }

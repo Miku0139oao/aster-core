@@ -55,9 +55,9 @@ func TestPacketSenderQueueCapacityMatchesBuild(t *testing.T) {
 	sender := newPacketSender().(*packetSender)
 	t.Cleanup(sender.Close)
 	if got := cap(sender.ch); got != want {
-		t.Fatalf("sender channel capacity = %d, want %d", got, want)
+		t.Fatalf("sender queue capacity = %d, want %d", got, want)
 	}
-	if senderCapacity != 32 || senderCapacityLowMemory != 16 {
+	if senderCapacity != 128 || senderCapacityLowMemory != 16 {
 		t.Fatalf("unexpected sender capacities: %d/%d", senderCapacity, senderCapacityLowMemory)
 	}
 }
@@ -84,14 +84,15 @@ func TestPacketSenderSendPreservesOrderAndCountsFullDrops(t *testing.T) {
 		t.Fatalf("queued packets = %d, want %d", got, wantCap)
 	}
 	for i := 0; i < wantCap; i++ {
-		packet, ok := <-sender.ch
-		if !ok {
-			t.Fatalf("queue closed at %d", i)
+		select {
+		case packet := <-sender.ch:
+			if packet != sent[i] {
+				t.Fatalf("FIFO order changed at index %d", i)
+			}
+			packet.Drop()
+		default:
+			t.Fatalf("queue empty at %d", i)
 		}
-		if packet != sent[i] {
-			t.Fatalf("FIFO order changed at index %d", i)
-		}
-		packet.Drop()
 	}
 	if got := drops.Load(); got != int64(wantCap+extra) {
 		t.Fatalf("total drops = %d, want %d", got, wantCap+extra)

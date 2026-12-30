@@ -107,6 +107,8 @@ After every change, run:
 aster-core -d /path/to/home -f /path/to/config.yaml -t
 ```
 
+`-t` lists every problem. It neither creates a configuration file nor applies the configuration. A misspelled option is a warning and fails the check only with `-strict`; for scripts, add `-test-format json`. See [Check a configuration](/en/reference/cli#check-a-configuration).
+
 A passing `-t` still does not prove every runtime condition, for example:
 
 - A port is already in use.

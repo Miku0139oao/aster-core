@@ -377,7 +377,7 @@ Notes:
 - `path` should be a dedicated file under home so providers do not overwrite each other.
 - `interval` is in seconds.
 - `proxy` controls which outbound / group downloads the provider. If you set `PROXY`, the proxy must already be usable at startup.
-- `size-limit` caps an untrusted or abnormal response.
+- `size-limit` caps an untrusted or abnormal response, in bytes. Without it the limit is 64 MiB, or 16 MiB in `with_low_memory` builds.
 - MRS only supports `domain` and `ipcidr`, not `classical`.
 
 A YAML provider needs a top-level `payload:` (or `rules:`). A text provider is one item per line. MRS is a binary format; convert with Aster:
@@ -686,7 +686,7 @@ Turning off Aster’s AAAA answers cannot stop an app that bypasses Aster entire
 
 ### Rules did not change after a provider update
 
-- Check `/providers/rules` for `updatedAt`, `ruleCount`, and format.
+- Check `/providers/rules` for `updatedAt`, `ruleCount`, and format. When the latest load failed, `lastError` states the reason; it disappears after a successful load.
 - The HTTP response may not be the expected YAML/text/MRS.
 - The YAML is missing `payload:` / `rules:`.
 - `behavior` does not match the data.

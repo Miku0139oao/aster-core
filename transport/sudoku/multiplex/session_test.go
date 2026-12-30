@@ -6,8 +6,10 @@ import (
 	"errors"
 	"io"
 	"net"
+	"runtime"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -381,7 +383,7 @@ func TestSessionAnswersPingWithPong(t *testing.T) {
 	}
 }
 
-func TestRequestPongCoalescesWhileWriteBlocked(t *testing.T) {
+func TestSessionPingsShareOneGoroutineWhileWriteIsStalled(t *testing.T) {
 	sessionConn, peerConn := net.Pipe()
 	session, err := NewServerSession(sessionConn)
 	if err != nil {
@@ -391,30 +393,119 @@ func TestRequestPongCoalescesWhileWriteBlocked(t *testing.T) {
 		_ = session.Close()
 		_ = peerConn.Close()
 	})
-	_ = peerConn.SetDeadline(time.Now().Add(5 * time.Second))
+	_ = peerConn.SetDeadline(time.Now().Add(30 * time.Second))
+	before := runtime.NumGoroutine()
 
-	var ping [headerSize]byte
+	var ping, pong [headerSize]byte
 	ping[0] = framePing
-	// Send several pings before reading anything, so the first pong write blocks on the pipe.
-	for i := 0; i < 16; i++ {
-		if _, err := peerConn.Write(ping[:]); err != nil {
-			t.Fatalf("write ping %d: %v", i, err)
-		}
+	if _, err := peerConn.Write(ping[:]); err != nil {
+		t.Fatalf("write ping: %v", err)
+	}
+	// Taking only the first byte leaves the session in the middle of writing the pong.
+	if _, err := io.ReadFull(peerConn, pong[:1]); err != nil {
+		t.Fatalf("read start of pong: %v", err)
 	}
 
-	var pong [headerSize]byte
+	// More pings than the pongs that fit in the pending batch.
+	const pings = 4 * coalesceMaxPending / headerSize
+	if _, err := peerConn.Write(bytes.Repeat(ping[:], pings)); err != nil {
+		t.Fatalf("write pings: %v", err)
+	}
+	if got := runtime.NumGoroutine(); got > before+1 {
+		t.Fatalf("%d pings raised the goroutine count from %d to %d, want at most one more", pings, before, got)
+	}
+
+	if _, err := io.ReadFull(peerConn, pong[1:]); err != nil {
+		t.Fatalf("read rest of pong: %v", err)
+	}
+	if pong != [headerSize]byte{framePong} {
+		t.Fatalf("reply = %v, want an empty PONG on stream 0", pong)
+	}
 	if _, err := io.ReadFull(peerConn, pong[:]); err != nil {
-		t.Fatalf("read pong: %v", err)
+		t.Fatalf("pings received during the write got no pong: %v", err)
 	}
-	if pong[0] != framePong {
-		t.Fatalf("frame type = %d, want PONG", pong[0])
+	if pong != [headerSize]byte{framePong} {
+		t.Fatalf("reply = %v, want an empty PONG on stream 0", pong)
 	}
 
-	_ = peerConn.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
-	var extra [headerSize]byte
-	if n, err := peerConn.Read(extra[:]); err == nil || n != 0 {
-		t.Fatalf("pings queued during a pending pong produced an extra frame: n=%d err=%v type=%d", n, err, extra[0])
+	if _, err := peerConn.Write(ping[:]); err != nil {
+		t.Fatalf("write ping after recovery: %v", err)
 	}
+	if _, err := io.ReadFull(peerConn, pong[:]); err != nil {
+		t.Fatalf("ping after recovery got no pong: %v", err)
+	}
+	if pong != [headerSize]byte{framePong} {
+		t.Fatalf("reply = %v, want an empty PONG on stream 0", pong)
+	}
+}
+
+func TestSessionCloseStopsItsGoroutines(t *testing.T) {
+	// The bubble fails the test when a goroutine started in it is still blocked at the end.
+	synctest.Test(t, func(t *testing.T) {
+		sessionConn, peerConn := net.Pipe()
+		session, err := NewServerSession(sessionConn)
+		if err != nil {
+			t.Fatalf("new server session: %v", err)
+		}
+
+		var frames [2 * headerSize]byte
+		putHeader(frames[:headerSize], frameOpen, 0, 0)
+		putHeader(frames[headerSize:], framePing, 0, 0)
+		if _, err := peerConn.Write(frames[:]); err != nil {
+			t.Fatalf("write frames: %v", err)
+		}
+		// The peer never reads, so the replies are stuck behind a blocked write.
+		synctest.Wait()
+
+		_ = session.Close()
+		_ = peerConn.Close()
+	})
+}
+
+func TestRequestPongCoalescesWhileWriteBlocked(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sessionConn, peerConn := net.Pipe()
+		session, err := NewServerSession(sessionConn)
+		if err != nil {
+			t.Fatalf("new server session: %v", err)
+		}
+		defer func() {
+			_ = session.Close()
+			_ = peerConn.Close()
+		}()
+
+		var ping [headerSize]byte
+		ping[0] = framePing
+		// Send several pings before reading anything, so the first pong write blocks on the pipe.
+		for i := 0; i < 16; i++ {
+			if _, err := peerConn.Write(ping[:]); err != nil {
+				t.Fatalf("write ping %d: %v", i, err)
+			}
+		}
+		synctest.Wait()
+
+		// The pings that arrived during the first pong may share one more, because the peer can
+		// have sent them after it started to receive the first.
+		_ = peerConn.SetReadDeadline(time.Now().Add(time.Second))
+		pongs := 0
+		for {
+			var pong [headerSize]byte
+			n, err := io.ReadFull(peerConn, pong[:])
+			if err != nil {
+				if n != 0 {
+					t.Fatalf("pong cut short after %d bytes: %v", n, err)
+				}
+				break
+			}
+			if pong != [headerSize]byte{framePong} {
+				t.Fatalf("reply = %v, want an empty PONG on stream 0", pong)
+			}
+			pongs++
+		}
+		if pongs < 1 || pongs > 2 {
+			t.Fatalf("16 pings during a pending pong produced %d pongs, want 1 or 2", pongs)
+		}
+	})
 }
 
 func TestStreamCloseResetsPeerWhilePeerMayWrite(t *testing.T) {
@@ -569,6 +660,35 @@ func TestReadLoopDoesNotBlockOnUnknownStreamReset(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("readLoop blocked on reset write for an unknown stream")
+	}
+}
+
+func TestUnknownStreamDataDoesNotCloseCongestedSession(t *testing.T) {
+	sessionConn, peerConn := net.Pipe()
+	session, err := NewServerSession(sessionConn)
+	if err != nil {
+		t.Fatalf("new server session: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = session.Close()
+		_ = peerConn.Close()
+	})
+	_ = peerConn.SetWriteDeadline(time.Now().Add(testTimeout))
+	before := runtime.NumGoroutine()
+
+	// The peer has a lot of data in flight for a stream that is gone and reads no reset yet.
+	data := make([]byte, headerSize+1)
+	putHeader(data, frameData, 7, 1)
+	for i := 0; i < 2*maxQueuedResets; i++ {
+		if _, err := peerConn.Write(data); err != nil {
+			t.Fatalf("data frame %d: %v", i, err)
+		}
+	}
+	if got := runtime.NumGoroutine(); got > before+1 {
+		t.Fatalf("resets raised the goroutine count from %d to %d, want at most one more", before, got)
+	}
+	if session.IsClosed() {
+		t.Fatalf("late data of a closed stream ended the session: %v", session.closedErr())
 	}
 }
 

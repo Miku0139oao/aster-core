@@ -15,6 +15,16 @@ import (
 	"github.com/Miku0139oao/aster-core/transport/sudoku/obfs/sudoku"
 )
 
+// maxProbeDecodeBytes bounds the probe bytes decoded for each candidate table of one connection.
+// Every read decodes the whole probe again, so the sum grows with the square of its length when
+// the bytes arrive in small pieces.
+//
+// A complete handshake stays far below it. The longest client hello is one record of 108 bytes:
+// length 2, record header 12, KIP header 6, payload 72 and AEAD tag 16. Fully padded that is
+// 108*9+1 = 973 bytes on the wire, and decoding them after every single byte adds up to
+// 973*974/2 = 473,851 bytes, less than 3% of the budget.
+const maxProbeDecodeBytes = 16 * 1024 * 1024
+
 type clientTableChoice struct {
 	Table   *sudoku.Table
 	Hint    uint32
@@ -89,6 +99,13 @@ func probeHandshakeBytes(probe []byte, cfg *ProtocolConfig, table *sudoku.Table)
 }
 
 func selectTableByProbe(r *bufio.Reader, cfg *ProtocolConfig, tables []*sudoku.Table) (*sudoku.Table, []byte, error) {
+	return selectTableByProbeWithBudget(r, cfg, tables, maxProbeDecodeBytes)
+}
+
+// selectTableByProbeWithBudget returns the table the client uses and the bytes it read to find
+// out. The bytes are also returned when no table is found, so the caller can fall back without
+// losing them. decodeBudget bounds the probe bytes decoded for each table.
+func selectTableByProbeWithBudget(r *bufio.Reader, cfg *ProtocolConfig, tables []*sudoku.Table, decodeBudget int) (*sudoku.Table, []byte, error) {
 	const (
 		maxProbeBytes = 64 * 1024
 		readChunk     = 4 * 1024
@@ -120,6 +137,9 @@ func selectTableByProbe(r *bufio.Reader, cfg *ProtocolConfig, tables []*sudoku.T
 	// only taken once another read is needed.
 	var chunk []byte
 	defer func() { _ = pool.Put(chunk) }()
+	// Each round decodes the whole probe once for every remaining table, so one sum covers
+	// them all.
+	decoded := 0
 	for {
 		if len(candidates) == 1 {
 			tail, err := drainBuffered(r)
@@ -129,6 +149,11 @@ func selectTableByProbe(r *bufio.Reader, cfg *ProtocolConfig, tables []*sudoku.T
 			probe = append(probe, tail...)
 			return candidates[0], probe, nil
 		}
+
+		if len(probe) > decodeBudget-decoded {
+			return nil, probe, fmt.Errorf("handshake probe exceeded %d decoded bytes", decodeBudget)
+		}
+		decoded += len(probe)
 
 		needMore := false
 		next := candidates[:0]

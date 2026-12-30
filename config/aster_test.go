@@ -69,7 +69,7 @@ func TestParseAster(t *testing.T) {
 		Secret:           "0123456789abcdef0123456789abcdef",
 		PublicBaseURL:    "https://admin.example.com/",
 		ManagedListeners: []string{"managed"},
-	}, listeners)
+	}, listeners, &issueCollector{})
 	require.NoError(t, err)
 	require.Equal(t, "https://admin.example.com", aster.PublicBaseURL)
 	require.Equal(t, filepath.Join(home, "aster-state.json"), aster.StorePath)
@@ -91,14 +91,14 @@ func TestParseAster(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			_, err := parseAster(&test.raw, listeners)
+			_, err := parseAster(&test.raw, listeners, &issueCollector{})
 			require.Error(t, err)
 		})
 	}
 }
 
 func TestParseAsterDisabled(t *testing.T) {
-	aster, err := parseAster(nil, nil)
+	aster, err := parseAster(nil, nil, &issueCollector{})
 	require.NoError(t, err)
 	require.Nil(t, aster)
 }

@@ -165,6 +165,61 @@ func BenchmarkClassicalStrategyMatchMiss(b *testing.B) {
 	}
 }
 
+func BenchmarkClassicalCIDR(b *testing.B) {
+	const count = 2000
+	rules := make([]string, 0, count+1)
+	for i := 0; i < count; i++ {
+		rules = append(rules, fmt.Sprintf("IP-CIDR,10.%d.%d.0/24,no-resolve", i/256, i%256))
+	}
+	rules = append(rules, "DOMAIN,example.com")
+	reference := referenceLoadClassicalStrategy(b, rules)
+	strategy := loadClassicalStrategy(rules)
+	helper := C.RuleMatchHelper{}
+
+	for _, bc := range []struct {
+		name string
+		md   *C.Metadata
+		want bool
+	}{
+		{"miss", &C.Metadata{DstIP: netip.MustParseAddr("11.0.0.1")}, false},
+		{"hit last", &C.Metadata{DstIP: netip.MustParseAddr("10.7.207.1")}, true},
+		{"domain hit", &C.Metadata{Host: "example.com", DstIP: netip.MustParseAddr("11.0.0.1")}, true},
+	} {
+		run := func(match func(*C.Metadata, C.RuleMatchHelper) bool) func(*testing.B) {
+			return func(b *testing.B) {
+				b.ReportAllocs()
+				for i := 0; i < b.N; i++ {
+					if match(bc.md, helper) != bc.want {
+						b.Fatalf("match is not %v", bc.want)
+					}
+				}
+			}
+		}
+		b.Run(bc.name, func(b *testing.B) {
+			b.Run("old", run(reference.Match))
+			b.Run("new", run(strategy.Match))
+		})
+	}
+}
+
+func BenchmarkYAMLRuleSet(b *testing.B) {
+	buf := benchYAMLDomainLines(20000)
+	run := func(parse func([]byte, ruleStrategy) (ruleStrategy, error)) func(*testing.B) {
+		return func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				strategy := NewDomainStrategy()
+				strategy.Reset()
+				if _, err := parse(buf, strategy); err != nil {
+					b.Fatal(err)
+				}
+			}
+		}
+	}
+	b.Run("old", run(referenceRulesParseYAML))
+	b.Run("new", run(rulesParseYAML))
+}
+
 func BenchmarkRulesParseText(b *testing.B) {
 	buf := benchDomainLines(2000)
 	b.ReportAllocs()

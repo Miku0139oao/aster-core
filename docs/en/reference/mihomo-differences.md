@@ -74,5 +74,9 @@ Watch for:
 - `type: relay` was removed. Use `dialer-proxy`.
 - AnyTLS + REALITY requires both ends to support the same parameters.
 - The Aster Admin secret is separate from the ordinary Controller secret.
+- Controllers on Unix sockets and named pipes verify the `secret` as well, so clients must send the Bearer token.
+- Without a `secret`, the Controller only accepts IP addresses, local network names, and hosts listed in `external-controller-cors.allow-origins`. See [Allowed hosts](/en/reference/configuration#allowed-hosts).
+- The provider `size-limit` has a default (64 MiB, or 16 MiB in `with_low_memory` builds), and `0` no longer means unlimited.
+- Inbound connections must authenticate within 15 seconds. See [Safety limits and timeouts](/en/reference/configuration#safety-limits-and-timeouts) for the other limits.
 
 Provenance and the upstream sync process are in the repository [NOTICE.md](https://github.com/Miku0139oao/aster-core/blob/main/NOTICE.md) and [UPSTREAM.md](https://github.com/Miku0139oao/aster-core/blob/main/UPSTREAM.md).

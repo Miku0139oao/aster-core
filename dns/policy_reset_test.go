@@ -41,6 +41,7 @@ func TestResetConnectionResetsPolicyClients(t *testing.T) {
 				dnsClients: []dnsClient{matcherClient},
 			},
 		},
+		policyClients: []dnsClient{trieClient, matcherClient},
 	}
 	r.ResetConnection()
 

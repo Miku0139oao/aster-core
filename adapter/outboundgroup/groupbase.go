@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -12,12 +13,33 @@ import (
 	"github.com/Miku0139oao/aster-core/common/atomic"
 	"github.com/Miku0139oao/aster-core/common/utils"
 	C "github.com/Miku0139oao/aster-core/constant"
+	"github.com/Miku0139oao/aster-core/constant/features"
 	P "github.com/Miku0139oao/aster-core/constant/provider"
 	"github.com/Miku0139oao/aster-core/log"
 
 	"github.com/dlclark/regexp2"
 	"golang.org/x/exp/slices"
 )
+
+const (
+	// constrainedDevice marks builds for devices where a burst of proxy and TLS
+	// handshakes keeps the CPU busy.
+	constrainedDevice = features.WithLowMemory || runtime.GOARCH == "mips" || runtime.GOARCH == "mipsle"
+
+	// maxGroupTestsConstrained bounds the tests one GroupBase.URLTest call runs
+	// at once on constrained devices. Other builds have no limit: one deadline
+	// covers the whole call, so proxies at the end of a long list could miss it
+	// while waiting for dead ones.
+	maxGroupTestsConstrained = 32
+)
+
+// defaultURLTestLimit returns 0 when there is no limit.
+func defaultURLTestLimit() int {
+	if constrainedDevice {
+		return maxGroupTestsConstrained
+	}
+	return 0
+}
 
 type GroupBase struct {
 	*outbound.Base
@@ -34,6 +56,7 @@ type GroupBase struct {
 	testTimeout       int
 	maxFailedTimes    int
 	emptyFallback     C.Proxy
+	urlTestLimit      int // concurrent tests of one URLTest call, 0 is unlimited
 
 	// for GetProxies
 	getProxiesMutex  sync.Mutex
@@ -89,6 +112,7 @@ func NewGroupBase(opt GroupBaseOption) *GroupBase {
 		testTimeout:       opt.TestTimeout,
 		maxFailedTimes:    opt.MaxFailedTimes,
 		emptyFallback:     opt.EmptyFallback,
+		urlTestLimit:      defaultURLTestLimit(),
 	}
 
 	if gb.testTimeout == 0 {
@@ -224,10 +248,11 @@ func (gb *GroupBase) GetProxies(touch bool) []C.Proxy {
 	}
 
 	if len(proxies) == 0 {
-		return []C.Proxy{gb.EmptyFallback()}
+		proxies = []C.Proxy{gb.EmptyFallback()}
 	}
 
-	// only cache when proxies not empty
+	// The versions were read before the proxies, so a concurrent provider update
+	// at worst makes the next call filter again.
 	gb.providerVersions = providerVersions
 	gb.providerProxies = proxies
 
@@ -239,18 +264,34 @@ func (gb *GroupBase) URLTest(ctx context.Context, url string, expectedStatus uti
 	var lock sync.Mutex
 	mp := map[string]uint16{}
 	proxies := gb.GetProxies(false)
-	for _, proxy := range proxies {
-		proxy := proxy
+	var slots chan struct{}
+	if gb.urlTestLimit > 0 {
+		slots = make(chan struct{}, gb.urlTestLimit)
+	}
+	for i, proxy := range proxies {
+		if slots != nil {
+			select {
+			case slots <- struct{}{}:
+			case <-ctx.Done():
+			}
+			// Testing with an expired context would mark the proxy as dead.
+			if ctx.Err() != nil {
+				log.Warnln("ProxyGroup: %s delay test ended before %d of %d proxies were tested", gb.Name(), len(proxies)-i, len(proxies))
+				break
+			}
+		}
 		wg.Add(1)
 		go func() {
+			defer wg.Done()
 			delay, err := proxy.URLTest(ctx, url, expectedStatus)
 			if err == nil {
 				lock.Lock()
 				mp[proxy.Name()] = delay
 				lock.Unlock()
 			}
-
-			wg.Done()
+			if slots != nil {
+				<-slots
+			}
 		}()
 	}
 	wg.Wait()

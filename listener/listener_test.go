@@ -2,11 +2,16 @@ package listener
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"net"
+	"os"
+	"runtime"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -855,4 +860,632 @@ func TestGetPortsAndTuicConfConcurrentWithRecreate(t *testing.T) {
 	}()
 	wg.Wait()
 	require.Equal(t, port, GetPorts().Port)
+}
+
+// portSetting describes one port based setting for the tests below.
+type portSetting struct {
+	name     string
+	key      string
+	recreate func(int, C.Tunnel) error
+	port     func(*Ports) int
+	// udpAddress is set for the settings whose UDP listener is tested along with
+	// the TCP one. It returns an empty string while the UDP listener is down.
+	udpAddress func() string
+}
+
+var (
+	httpSetting = portSetting{
+		name: "http", key: "port", recreate: ReCreateHTTP,
+		port: func(ports *Ports) int { return ports.Port },
+	}
+	socksSetting = portSetting{
+		name: "socks", key: "socks-port", recreate: ReCreateSocks,
+		port: func(ports *Ports) int { return ports.SocksPort },
+		udpAddress: func() string {
+			if socksUDPListener == nil {
+				return ""
+			}
+			return socksUDPListener.RawAddress()
+		},
+	}
+	redirSetting = portSetting{
+		name: "redir", key: "redir-port", recreate: ReCreateRedir,
+		port: func(ports *Ports) int { return ports.RedirPort },
+	}
+	tproxySetting = portSetting{
+		name: "tproxy", key: "tproxy-port", recreate: ReCreateTProxy,
+		port: func(ports *Ports) int { return ports.TProxyPort },
+	}
+	mixedSetting = portSetting{
+		name: "mixed", key: "mixed-port", recreate: ReCreateMixed,
+		port: func(ports *Ports) int { return ports.MixedPort },
+		udpAddress: func() string {
+			if mixedUDPLister == nil {
+				return ""
+			}
+			return mixedUDPLister.RawAddress()
+		},
+	}
+)
+
+// isolateListenerSettings makes the listeners of a test use the IPv4 loopback
+// address, and closes them and restores the previous settings afterwards.
+func isolateListenerSettings(t *testing.T) {
+	t.Helper()
+	prevAllow, prevBind := AllowLan(), BindAddress()
+	prevRequested, prevTuic := requestedPorts, LastTuicConf
+	SetAllowLan(false)
+	SetBindAddress("*")
+	t.Cleanup(func() {
+		for _, setting := range []portSetting{httpSetting, socksSetting, redirSetting, tproxySetting, mixedSetting} {
+			require.NoError(t, setting.recreate(0, recreateStubTunnel{}))
+		}
+		require.NoError(t, ReCreateShadowSocks("", recreateStubTunnel{}))
+		require.NoError(t, ReCreateVmess("", recreateStubTunnel{}))
+		require.NoError(t, ReCreateTuic(LC.TuicServer{}, recreateStubTunnel{}))
+		requestedPorts, LastTuicConf = prevRequested, prevTuic
+		SetAllowLan(prevAllow)
+		SetBindAddress(prevBind)
+	})
+}
+
+func loopbackAddress(port int) string {
+	return net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
+}
+
+// freeLoopbackPort returns a port that is free for both TCP and UDP. Windows
+// hands out TCP ports in sequence and can reserve a whole range for one
+// protocol, so the two protocols take turns choosing the port.
+func freeLoopbackPort(t *testing.T) int {
+	t.Helper()
+	const attempts = 128
+	var lastErr error
+	for i := 0; i < attempts; i++ {
+		var port int
+		var err error
+		if i%2 == 0 {
+			port, err = probePortFromTCP()
+		} else {
+			port, err = probePortFromUDP()
+		}
+		if err == nil {
+			return port
+		}
+		lastErr = err
+	}
+	t.Fatalf("no loopback port is free for both TCP and UDP after %d attempts, last error: %v", attempts, lastErr)
+	return 0
+}
+
+// probePortFromTCP lets TCP choose a port and checks that UDP can use it too.
+func probePortFromTCP() (int, error) {
+	tcp, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return 0, err
+	}
+	port := tcp.Addr().(*net.TCPAddr).Port
+	udp, err := net.ListenPacket("udp", loopbackAddress(port))
+	if err != nil {
+		return 0, errors.Join(err, tcp.Close())
+	}
+	return port, errors.Join(udp.Close(), tcp.Close())
+}
+
+// probePortFromUDP lets UDP choose a port and checks that TCP can use it too.
+func probePortFromUDP() (int, error) {
+	udp, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		return 0, err
+	}
+	port := udp.LocalAddr().(*net.UDPAddr).Port
+	tcp, err := net.Listen("tcp", loopbackAddress(port))
+	if err != nil {
+		return 0, errors.Join(err, udp.Close())
+	}
+	return port, errors.Join(tcp.Close(), udp.Close())
+}
+
+func occupyTCPPort(t *testing.T) (net.Listener, int) {
+	t.Helper()
+	port := freeLoopbackPort(t)
+	occupied, err := net.Listen("tcp", loopbackAddress(port))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = occupied.Close() })
+	return occupied, port
+}
+
+func occupyUDPPort(t *testing.T, port int) net.PacketConn {
+	t.Helper()
+	occupied, err := net.ListenPacket("udp", loopbackAddress(port))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = occupied.Close() })
+	return occupied
+}
+
+func requireServing(t *testing.T, port int) {
+	t.Helper()
+	conn, err := net.DialTimeout("tcp", loopbackAddress(port), 5*time.Second)
+	require.NoError(t, err)
+	require.NoError(t, conn.Close())
+}
+
+func requireTCPPortFree(t *testing.T, port int) {
+	t.Helper()
+	probe, err := net.Listen("tcp", loopbackAddress(port))
+	require.NoError(t, err)
+	require.NoError(t, probe.Close())
+}
+
+func requireKeyedError(t *testing.T, err error, key string) {
+	t.Helper()
+	require.Error(t, err)
+	require.True(t, strings.HasPrefix(err.Error(), key+": "), "error must start with the configuration key: %v", err)
+}
+
+// countLogged counts the retained warnings and errors that contain every part.
+func countLogged(parts ...string) (count int) {
+	for _, entry := range log.Recent() {
+		matches := true
+		for _, part := range parts {
+			matches = matches && strings.Contains(entry.Message, part)
+		}
+		if matches {
+			count++
+		}
+	}
+	return count
+}
+
+func TestPortChangeKeepsOldListener(t *testing.T) {
+	for _, setting := range []portSetting{httpSetting, socksSetting, redirSetting, mixedSetting} {
+		t.Run(setting.name, func(t *testing.T) {
+			isolateListenerSettings(t)
+			port := freeLoopbackPort(t)
+			require.NoError(t, setting.recreate(port, recreateStubTunnel{}))
+			occupied, occupiedPort := occupyTCPPort(t)
+
+			err := setting.recreate(occupiedPort, recreateStubTunnel{})
+			requireKeyedError(t, err, setting.key)
+			require.ErrorContains(t, err, loopbackAddress(occupiedPort))
+			require.ErrorContains(t, err, "choose another port")
+			var opErr *net.OpError
+			require.ErrorAs(t, err, &opErr)
+			require.Equal(t, 1, countLogged(setting.key+": ", loopbackAddress(occupiedPort)), "a failure must be logged once")
+
+			requireServing(t, port)
+			require.Equal(t, port, setting.port(GetPorts()))
+			require.Equal(t, port, setting.port(GetRequestedPorts()))
+			if setting.udpAddress != nil {
+				require.Equal(t, loopbackAddress(port), setting.udpAddress())
+			}
+
+			require.NoError(t, occupied.Close())
+			require.NoError(t, setting.recreate(occupiedPort, recreateStubTunnel{}))
+			requireServing(t, occupiedPort)
+			requireTCPPortFree(t, port)
+			require.Equal(t, occupiedPort, setting.port(GetPorts()))
+			if setting.udpAddress != nil {
+				require.Equal(t, loopbackAddress(occupiedPort), setting.udpAddress())
+			}
+		})
+	}
+}
+
+func TestBindAddressChangeRestoresOldListener(t *testing.T) {
+	for _, setting := range []portSetting{httpSetting, socksSetting, mixedSetting} {
+		t.Run(setting.name, func(t *testing.T) {
+			isolateListenerSettings(t)
+			port := freeLoopbackPort(t)
+			require.NoError(t, setting.recreate(port, recreateStubTunnel{}))
+
+			// Another name for the same address, so both cannot be bound at once.
+			SetAllowLan(true)
+			SetBindAddress("localhost")
+			require.NoError(t, setting.recreate(port, recreateStubTunnel{}))
+			requireServing(t, port)
+
+			SetBindAddress("not an address")
+			err := setting.recreate(port, recreateStubTunnel{})
+			requireKeyedError(t, err, setting.key)
+			require.ErrorContains(t, err, "not an address")
+			requireServing(t, port)
+			require.Equal(t, port, setting.port(GetPorts()))
+			require.Equal(t, port, setting.port(GetRequestedPorts()))
+			if setting.udpAddress != nil {
+				require.Equal(t, "localhost:"+strconv.Itoa(port), setting.udpAddress())
+			}
+
+			SetAllowLan(false)
+			require.NoError(t, setting.recreate(port, recreateStubTunnel{}))
+			requireServing(t, port)
+		})
+	}
+}
+
+// The mixed port keeps serving TCP without UDP instead, see
+// TestReCreateMixedKeepsTCPAndRetriesUDP.
+func TestUDPFailureReleasesPortAndCanBeRetried(t *testing.T) {
+	for _, setting := range []portSetting{socksSetting} {
+		t.Run(setting.name, func(t *testing.T) {
+			isolateListenerSettings(t)
+			port := freeLoopbackPort(t)
+			occupied := occupyUDPPort(t, port)
+
+			err := setting.recreate(port, recreateStubTunnel{})
+			requireKeyedError(t, err, setting.key)
+			require.Zero(t, setting.port(GetPorts()), "a closed port must not be reported")
+			require.Equal(t, port, setting.port(GetRequestedPorts()))
+			require.Empty(t, setting.udpAddress())
+			requireTCPPortFree(t, port)
+
+			require.NoError(t, occupied.Close())
+			require.NoError(t, setting.recreate(setting.port(GetRequestedPorts()), recreateStubTunnel{}))
+			requireServing(t, port)
+			require.Equal(t, port, setting.port(GetPorts()))
+			require.Equal(t, loopbackAddress(port), setting.udpAddress())
+		})
+	}
+}
+
+func TestReCreateSocksOnlyStartsMissingUDP(t *testing.T) {
+	isolateListenerSettings(t)
+	port := freeLoopbackPort(t)
+	require.NoError(t, ReCreateSocks(port, recreateStubTunnel{}))
+	tcp := socksListener
+	require.NoError(t, socksUDPListener.Close())
+	socksUDPListener = nil
+	occupied := occupyUDPPort(t, port)
+
+	requireKeyedError(t, ReCreateSocks(port, recreateStubTunnel{}), "socks-port")
+	require.Same(t, tcp, socksListener, "a TCP listener that was already running must stay")
+	require.Nil(t, socksUDPListener)
+	requireServing(t, port)
+
+	require.NoError(t, occupied.Close())
+	require.NoError(t, ReCreateSocks(port, recreateStubTunnel{}))
+	require.Same(t, tcp, socksListener)
+	require.NotNil(t, socksUDPListener)
+}
+
+func TestFailedStartKeepsRequestedPort(t *testing.T) {
+	for _, setting := range []portSetting{httpSetting, socksSetting, redirSetting, tproxySetting, mixedSetting} {
+		t.Run(setting.name, func(t *testing.T) {
+			isolateListenerSettings(t)
+			_, port := occupyTCPPort(t)
+
+			requireKeyedError(t, setting.recreate(port, recreateStubTunnel{}), setting.key)
+			require.Zero(t, setting.port(GetPorts()))
+			require.Equal(t, port, setting.port(GetRequestedPorts()))
+
+			require.NoError(t, setting.recreate(0, recreateStubTunnel{}))
+			require.Zero(t, setting.port(GetRequestedPorts()), "a listener that was turned off must stay off")
+		})
+	}
+}
+
+type fakePortListener struct {
+	address   string
+	closeCall int
+}
+
+func (l *fakePortListener) RawAddress() string { return l.address }
+func (l *fakePortListener) Address() string    { return l.address }
+func (l *fakePortListener) Close() error {
+	l.closeCall++
+	return nil
+}
+
+func TestRebindPortJoinsRestoreFailure(t *testing.T) {
+	startErr, restoreErr := errors.New("start failed"), errors.New("restore failed")
+	oldTCP := &fakePortListener{address: "127.0.0.1:7890"}
+	oldUDP := &fakePortListener{address: "127.0.0.1:7890"}
+	tcp, udp := oldTCP, oldUDP
+	listen := func(addr string) (*fakePortListener, error) {
+		if addr == ":7890" {
+			return nil, startErr
+		}
+		return nil, restoreErr
+	}
+
+	err := rebindPort(7890, ":7890",
+		&socketSlot[*fakePortListener]{current: &tcp, listen: listen},
+		&socketSlot[*fakePortListener]{current: &udp, listen: listen},
+	)
+
+	require.ErrorIs(t, err, startErr)
+	require.ErrorIs(t, err, restoreErr)
+	require.ErrorContains(t, err, "restore listener at 127.0.0.1:7890")
+	require.Equal(t, 1, oldTCP.closeCall)
+	require.Equal(t, 1, oldUDP.closeCall)
+	require.Nil(t, tcp)
+	require.Nil(t, udp)
+}
+
+func TestRebindPortClosesOldListenerLast(t *testing.T) {
+	previous := &fakePortListener{address: "127.0.0.1:7890"}
+	current := previous
+	slot := &socketSlot[*fakePortListener]{current: &current, listen: func(addr string) (*fakePortListener, error) {
+		require.Zero(t, previous.closeCall, "the previous port must stay open until the new one is")
+		return &fakePortListener{address: addr}, nil
+	}}
+
+	require.NoError(t, rebindPort(7891, "127.0.0.1:7891", slot))
+	require.Equal(t, 1, previous.closeCall)
+	require.Equal(t, "127.0.0.1:7891", current.address)
+}
+
+func TestReCreateShadowSocksKeepsRawConfig(t *testing.T) {
+	isolateListenerSettings(t)
+	raw := "ss://aes-256-gcm:pass%2Fword@" + loopbackAddress(freeLoopbackPort(t))
+	require.NoError(t, ReCreateShadowSocks(raw, recreateStubTunnel{}))
+	first := shadowSocksListener
+	require.NotNil(t, first)
+	require.Equal(t, raw, GetRequestedPorts().ShadowSocksConfig)
+	require.Equal(t, first.Config(), GetPorts().ShadowSocksConfig)
+
+	require.NoError(t, ReCreateShadowSocks(GetRequestedPorts().ShadowSocksConfig, recreateStubTunnel{}))
+	require.Same(t, first, shadowSocksListener)
+
+	require.NoError(t, ReCreateShadowSocks("", recreateStubTunnel{}))
+	require.True(t, shadowSocksListener == nil)
+	require.Empty(t, GetRequestedPorts().ShadowSocksConfig)
+}
+
+func TestReCreateVmessKeepsRawConfig(t *testing.T) {
+	isolateListenerSettings(t)
+	raw := "vmess://user:b831381d-6324-4d53-ad4f-8cda48b30811@" + loopbackAddress(freeLoopbackPort(t))
+	require.NoError(t, ReCreateVmess(raw, recreateStubTunnel{}))
+	first := vmessListener
+	require.NotNil(t, first)
+	require.Equal(t, raw, GetRequestedPorts().VmessConfig)
+	require.Equal(t, first.Config(), GetPorts().VmessConfig)
+
+	require.NoError(t, ReCreateVmess(GetRequestedPorts().VmessConfig, recreateStubTunnel{}))
+	require.Same(t, first, vmessListener)
+
+	require.NoError(t, ReCreateVmess("", recreateStubTunnel{}))
+	require.Nil(t, vmessListener)
+}
+
+func TestReCreateShadowSocksFailureKeepsOldListener(t *testing.T) {
+	isolateListenerSettings(t)
+	port := freeLoopbackPort(t)
+	raw := "ss://aes-256-gcm:password@" + loopbackAddress(port)
+	require.NoError(t, ReCreateShadowSocks(raw, recreateStubTunnel{}))
+	first := shadowSocksListener
+
+	_, occupiedPort := occupyTCPPort(t)
+	requested := "ss://aes-256-gcm:password@" + loopbackAddress(occupiedPort)
+	err := ReCreateShadowSocks(requested, recreateStubTunnel{})
+	requireKeyedError(t, err, "ss-config")
+	require.ErrorContains(t, err, "choose another port")
+	require.Same(t, first, shadowSocksListener)
+	require.Equal(t, requested, GetRequestedPorts().ShadowSocksConfig)
+	requireServing(t, port)
+
+	requireKeyedError(t, ReCreateShadowSocks("not a url", recreateStubTunnel{}), "ss-config")
+	require.Same(t, first, shadowSocksListener)
+	requireServing(t, port)
+
+	// The same port cannot be bound twice, so this one is closed and put back.
+	requireKeyedError(t, ReCreateShadowSocks("ss://unknown-method:password@"+loopbackAddress(port), recreateStubTunnel{}), "ss-config")
+	restored := shadowSocksListener
+	require.NotNil(t, restored)
+	require.NotSame(t, first, restored)
+	requireServing(t, port)
+
+	require.NoError(t, ReCreateShadowSocks(raw, recreateStubTunnel{}))
+	require.Same(t, restored, shadowSocksListener, "the running configuration must not be restarted")
+}
+
+func TestReCreateShadowSocksFailedStartLeavesNoListener(t *testing.T) {
+	isolateListenerSettings(t)
+	_, port := occupyTCPPort(t)
+	raw := "ss://aes-256-gcm:password@" + loopbackAddress(port)
+	requireKeyedError(t, ReCreateShadowSocks(raw, recreateStubTunnel{}), "ss-config")
+	require.True(t, shadowSocksListener == nil)
+	require.Empty(t, GetPorts().ShadowSocksConfig)
+	require.Equal(t, raw, GetRequestedPorts().ShadowSocksConfig)
+}
+
+func TestListenerConfigErrorsHideCredentials(t *testing.T) {
+	shareLink := base64.StdEncoding.EncodeToString([]byte(`{"v":"2","id":"b831381d-6324-4d53-ad4f-8cda48b30811"}`))
+	for _, test := range []struct {
+		name     string
+		key      string
+		recreate func(string, C.Tunnel) error
+		config   string
+		secret   string
+	}{
+		{name: "ss invalid escape", key: "ss-config", recreate: ReCreateShadowSocks, config: "ss://aes-256-gcm:hunter2%zz@127.0.0.1:1000", secret: "hunter2"},
+		{name: "ss slash in password", key: "ss-config", recreate: ReCreateShadowSocks, config: "ss://aes-256-gcm:hunter2/x@127.0.0.1:1000", secret: "hunter2"},
+		{name: "ss without address", key: "ss-config", recreate: ReCreateShadowSocks, config: "ss://hunter2", secret: "hunter2"},
+		{name: "ss json", key: "ss-config", recreate: ReCreateShadowSocks, config: `{"Enable":true,"Password":"hunter2"}`, secret: "hunter2"},
+		{name: "ss unsupported method", key: "ss-config", recreate: ReCreateShadowSocks, config: "ss://unknown:hunter2@127.0.0.1:0", secret: "hunter2"},
+		{name: "vmess invalid port", key: "vmess-config", recreate: ReCreateVmess, config: "vmess://user:hunter2@127.0.0.1:port", secret: "hunter2"},
+		{name: "vmess share link", key: "vmess-config", recreate: ReCreateVmess, config: "vmess://" + shareLink, secret: shareLink[:12]},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			isolateListenerSettings(t)
+			err := test.recreate(test.config, recreateStubTunnel{})
+			requireKeyedError(t, err, test.key)
+			require.NotContains(t, err.Error(), test.secret)
+			require.Zero(t, countLogged(test.secret))
+		})
+	}
+}
+
+func TestReCreateTuicErrorHidesInlineKey(t *testing.T) {
+	isolateListenerSettings(t)
+	err := ReCreateTuic(LC.TuicServer{
+		Enable:      true,
+		Listen:      "127.0.0.1:0",
+		Certificate: "-----BEGIN CERTIFICATE-----\nbroken\n-----END CERTIFICATE-----",
+		PrivateKey:  "-----BEGIN PRIVATE KEY-----\nhunter2\n-----END PRIVATE KEY-----",
+	}, recreateStubTunnel{})
+	requireKeyedError(t, err, "tuic-server")
+	require.NotContains(t, err.Error(), "-----BEGIN")
+	require.NotContains(t, err.Error(), "hunter2")
+}
+
+func TestReCreateTuicKeepsUnchangedListener(t *testing.T) {
+	isolateListenerSettings(t)
+	config := LC.TuicServer{Enable: true, Listen: loopbackAddress(freeLoopbackPort(t)), Token: []string{"hunter2"}}
+	require.NoError(t, ReCreateTuic(config, recreateStubTunnel{}))
+	first := tuicListener
+	require.NotNil(t, first)
+	require.NotEqual(t, config.String(), first.Config().String(), "the listener fills in defaults")
+
+	require.NoError(t, ReCreateTuic(config, recreateStubTunnel{}))
+	require.Same(t, first, tuicListener)
+	require.NoError(t, ReCreateTuic(GetLastTuicConf(), recreateStubTunnel{}))
+	require.Same(t, first, tuicListener)
+
+	// A real change at the same address replaces the listener.
+	changed := config
+	changed.Token = []string{"changed"}
+	require.NoError(t, ReCreateTuic(changed, recreateStubTunnel{}))
+	require.NotSame(t, first, tuicListener)
+	require.Equal(t, changed, GetLastTuicConf())
+}
+
+func TestReCreateTuicFailureKeepsOldConfig(t *testing.T) {
+	isolateListenerSettings(t)
+	port := freeLoopbackPort(t)
+	occupied := occupyUDPPort(t, port)
+	unavailable := LC.TuicServer{Enable: true, Listen: loopbackAddress(port), Token: []string{"hunter2"}}
+
+	// Without a running listener the request is remembered for the next attempt.
+	err := ReCreateTuic(unavailable, recreateStubTunnel{})
+	requireKeyedError(t, err, "tuic-server")
+	require.NotContains(t, err.Error(), "hunter2")
+	require.Nil(t, tuicListener)
+	require.Equal(t, unavailable, GetLastTuicConf())
+
+	running := LC.TuicServer{Enable: true, Listen: loopbackAddress(freeLoopbackPort(t)), Token: []string{"hunter2"}}
+	require.NoError(t, ReCreateTuic(running, recreateStubTunnel{}))
+	listener := tuicListener
+	requireKeyedError(t, ReCreateTuic(unavailable, recreateStubTunnel{}), "tuic-server")
+	require.Same(t, listener, tuicListener)
+	require.Equal(t, running, GetLastTuicConf())
+
+	require.NoError(t, occupied.Close())
+	require.NoError(t, ReCreateTuic(unavailable, recreateStubTunnel{}))
+	require.Equal(t, unavailable, GetLastTuicConf())
+}
+
+func TestBindHint(t *testing.T) {
+	const privileges, taken = "insufficient privileges", "the port is taken"
+	bindError := func(errno syscall.Errno) error {
+		return fmt.Errorf("port: %w", &net.OpError{Op: "listen", Net: "tcp", Err: os.NewSyscallError("bind", errno)})
+	}
+
+	require.Contains(t, bindHint(bindError(syscall.EACCES)), privileges)
+	require.Contains(t, bindHint(bindError(syscall.EPERM)), privileges)
+	require.Contains(t, bindHint(bindError(syscall.EADDRINUSE)), taken)
+	require.Empty(t, bindHint(bindError(syscall.ENOENT)))
+	require.Empty(t, bindHint(errors.New("address already in use")))
+
+	// The numbers of Winsock mean something else, or nothing, elsewhere.
+	if runtime.GOOS == "windows" {
+		require.Contains(t, bindHint(bindError(10013)), privileges)
+		require.Contains(t, bindHint(bindError(10048)), taken)
+	} else {
+		require.Empty(t, bindHint(bindError(10013)))
+		require.Empty(t, bindHint(bindError(10048)))
+	}
+}
+
+func TestPatchInboundListenersErrorNamesAddress(t *testing.T) {
+	replaceInboundListenersForTest(t, map[string]C.InboundListener{})
+	listenErr := &net.OpError{Op: "listen", Net: "tcp", Err: os.NewSyscallError("bind", syscall.EADDRINUSE)}
+	service := &patchTestListener{name: "service", config: "new", address: "127.0.0.1:7890,127.0.0.1:7891,127.0.0.1:7892", listenErr: listenErr}
+
+	err := PatchInboundListeners(map[string]C.InboundListener{"service": service}, nil, true)
+
+	require.ErrorIs(t, err, syscall.EADDRINUSE)
+	require.ErrorContains(t, err, `listen on listener "service": `+listenErr.Error())
+	require.ErrorContains(t, err, "address 127.0.0.1:7890 and 2 more; the port is taken")
+}
+
+// isolateTunnelListeners starts the test without tunnel listeners. It closes
+// those the test leaves behind and puts the previous ones back.
+func isolateTunnelListeners(t *testing.T) {
+	t.Helper()
+	tunnelMux.Lock()
+	previousTCP, previousUDP := tunnelTCPListeners, tunnelUDPListeners
+	tunnelTCPListeners = map[tunnelKey]*LT.Listener{}
+	tunnelUDPListeners = map[tunnelKey]*LT.PacketConn{}
+	tunnelMux.Unlock()
+	t.Cleanup(func() {
+		PatchTunnel(nil, recreateStubTunnel{})
+		tunnelMux.Lock()
+		tunnelTCPListeners, tunnelUDPListeners = previousTCP, previousUDP
+		tunnelMux.Unlock()
+	})
+}
+
+func TestPatchTunnelKeepsProxyNamesWithSlash(t *testing.T) {
+	type addressed interface{ Address() string }
+
+	// byProxy returns the running listeners of a network by their proxy.
+	byProxy := map[string]func() map[string]addressed{
+		"tcp": func() map[string]addressed {
+			running := map[string]addressed{}
+			for key, listener := range tunnelTCPListeners {
+				running[key.proxy] = listener
+			}
+			return running
+		},
+		"udp": func() map[string]addressed {
+			running := map[string]addressed{}
+			for key, listener := range tunnelUDPListeners {
+				running[key.proxy] = listener
+			}
+			return running
+		},
+	}
+
+	for _, network := range []string{"tcp", "udp"} {
+		t.Run(network, func(t *testing.T) {
+			isolateTunnelListeners(t)
+			listeners := byProxy[network]
+			viaProxy := func(proxy string) LC.Tunnel {
+				return LC.Tunnel{Network: []string{network}, Address: "127.0.0.1:0", Target: "127.0.0.1:1", Proxy: proxy}
+			}
+			first, second := viaProxy("HK/01"), viaProxy("HK/02")
+
+			PatchTunnel([]LC.Tunnel{first}, recreateStubTunnel{})
+			running := listeners()
+			require.Len(t, running, 1)
+			require.Contains(t, running, "HK/01")
+			firstListener := running["HK/01"]
+			firstAddress := firstListener.Address()
+
+			// Applying the same configuration again keeps the listener.
+			require.NotPanics(t, func() { PatchTunnel([]LC.Tunnel{first}, recreateStubTunnel{}) })
+			running = listeners()
+			require.Len(t, running, 1)
+			require.Same(t, firstListener, running["HK/01"])
+			require.Equal(t, firstAddress, running["HK/01"].Address())
+
+			// Names that only differ after the slash are separate tunnels.
+			PatchTunnel([]LC.Tunnel{first, second}, recreateStubTunnel{})
+			running = listeners()
+			require.Len(t, running, 2)
+			require.Same(t, firstListener, running["HK/01"])
+			require.Contains(t, running, "HK/02")
+			secondListener := running["HK/02"]
+			require.NotEqual(t, firstAddress, secondListener.Address())
+
+			PatchTunnel([]LC.Tunnel{second}, recreateStubTunnel{})
+			running = listeners()
+			require.Len(t, running, 1)
+			require.Same(t, secondListener, running["HK/02"])
+
+			PatchTunnel(nil, recreateStubTunnel{})
+			require.Empty(t, tunnelTCPListeners)
+			require.Empty(t, tunnelUDPListeners)
+		})
+	}
 }

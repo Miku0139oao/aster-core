@@ -1,0 +1,76 @@
+# Builds the image from a published release; needs neither Go nor files in bin/.
+# The build context is this directory:
+#   docker build -f Dockerfile.release -t aster-core:local .
+
+FROM --platform=$BUILDPLATFORM alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f AS geodata
+# All optional, see fetch-geodata.sh.
+ARG GEODATA_BASE
+ARG GEODATA_SHA256_GEOIP_METADB
+ARG GEODATA_SHA256_GEOSITE_DAT
+ARG GEODATA_SHA256_GEOIP_DAT
+
+COPY fetch-geodata.sh /aster/fetch-geodata.sh
+RUN set -eux; \
+    sed -i 's/\r$//' /aster/fetch-geodata.sh; \
+    sh /aster/fetch-geodata.sh /geodata
+
+FROM --platform=$BUILDPLATFORM alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f AS release
+ARG TARGETPLATFORM
+# Release tag to package. Prerelease-main is replaced on every push to main.
+ARG ASTER_TAG=Prerelease-main
+
+WORKDIR /aster
+COPY file-name.sh entrypoint.sh ./
+# ADD checks the remote file on every build, so publishing a new version
+# invalidates the cached download below.
+ADD https://github.com/Miku0139oao/aster-core/releases/download/${ASTER_TAG}/version.txt bin/version.txt
+RUN set -eu; \
+    sed -i 's/\r$//' file-name.sh entrypoint.sh bin/version.txt; \
+    version="$(cat bin/version.txt)"; \
+    case "$version" in \
+        ''|*[!0-9A-Za-z._-]*) \
+            echo "release $ASTER_TAG has an unexpected version.txt" >&2; \
+            exit 1 ;; \
+    esac; \
+    file="$(sh file-name.sh).gz"; \
+    base="https://github.com/Miku0139oao/aster-core/releases/download/$ASTER_TAG"; \
+    verified=; \
+    for attempt in 1 2 3; do \
+        if [ "$attempt" -gt 1 ]; then sleep 5; fi; \
+        echo "downloading $file from $ASTER_TAG (attempt $attempt of 3)"; \
+        if wget -q -T 60 -O checksums.txt "$base/checksums.txt" && \
+           wget -q -T 60 -O aster-core.gz "$base/$file"; then \
+            expected="$(awk -v name="./$file" '$2 == name { print $1; exit }' checksums.txt)"; \
+            actual="$(sha256sum aster-core.gz)"; \
+            actual="${actual%% *}"; \
+            if [ -z "$expected" ]; then \
+                echo "checksums.txt does not list ./$file" >&2; \
+            elif [ "$actual" != "$expected" ]; then \
+                echo "$file has SHA-256 $actual, expected $expected" >&2; \
+            else \
+                verified=1; \
+                break; \
+            fi; \
+        fi; \
+    done; \
+    if [ -z "$verified" ]; then \
+        echo "cannot download and verify $file from release $ASTER_TAG" >&2; \
+        echo "a new version may have been published during this build; run the build again" >&2; \
+        exit 1; \
+    fi; \
+    gzip -d aster-core.gz; \
+    chmod 0755 aster-core entrypoint.sh
+
+# Keep this stage the same as the last one in ../Dockerfile.
+FROM alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f
+LABEL org.opencontainers.image.source="https://github.com/Miku0139oao/aster-core"
+
+RUN apk add --no-cache ca-certificates tzdata iptables
+
+VOLUME ["/root/.config/mihomo"]
+
+# The entrypoint copies these into the volume when they are missing there.
+COPY --from=geodata /geodata/ /usr/share/aster-core/geodata/
+COPY --from=release /aster/entrypoint.sh /entrypoint.sh
+COPY --from=release /aster/aster-core /aster-core
+ENTRYPOINT ["/entrypoint.sh"]

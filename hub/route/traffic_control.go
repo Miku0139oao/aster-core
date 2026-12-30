@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/Miku0139oao/aster-core/component/kerneldirect"
@@ -20,6 +21,10 @@ import (
 )
 
 const trafficControlBodyLimit = 1 << 20
+
+// trafficControlPolicyNote tells API clients that a policy update is not written
+// to the configuration file.
+const trafficControlPolicyNote = "runtime only; replaced by the configuration file on reload or restart"
 
 var kernelDirectMetricsStartedAt = time.Now()
 
@@ -37,8 +42,10 @@ func trafficControlRouter() http.Handler {
 	router.Get("/traffic-control/rules", getTrafficControlRules)
 	router.Post("/traffic-control/policies/{id}/reset", resetTrafficControlPolicy)
 	router.Get("/traffic-control/reports", getTrafficControlReports)
+	router.Get("/traffic-control/reports/keys", getTrafficControlReportKeys)
 	router.Get("/traffic-control/reports/summary", getTrafficControlReportSummary)
 	router.Get("/traffic-control/reports/export.csv", exportTrafficControlReport)
+	addDiagnosticsRoutes(router)
 	return router
 }
 
@@ -47,12 +54,15 @@ func getTrafficControlCapabilities(writer http.ResponseWriter, request *http.Req
 		"traffic_control": render.M{
 			"version": 1, "enabled": trafficControl.Default.Enabled(), "dimensions": []string{"global", "device", "rule", "target"},
 			"reports": []string{"hour", "day", "month"}, "compression": "zstd", "persistence": true,
+			// Counters and reports persist, policies changed over the API do not.
+			"policy_persistence": false,
 		},
 		"kernel_direct": render.M{
 			"version": 4, "backends": []string{"nftables", "ebpf-tc", "ebpf-tc-lpm-lru", "ebpf-tc-lpm-lru-redirect"},
 			"features":          []string{"ipv4-lpm", "ipv6-lpm", "5-tuple-lru", "proxy-steering", "atomic-generation", "tc-tun-redirect", "local-address-bypass", "control-plane-traffic-estimate", "bounded-learned-set"},
 			"deprecated_fields": []string{"proxy_traffic"},
 		},
+		"diagnostics": render.M{"version": 1},
 	})
 }
 
@@ -88,7 +98,10 @@ func getKernelDirectStatus(writer http.ResponseWriter, request *http.Request) {
 
 func getTrafficControlPolicies(writer http.ResponseWriter, request *http.Request) {
 	config, revision := trafficControl.Default.Config()
-	render.JSON(writer, request, render.M{"revision": revision, "config": config.Raw()})
+	render.JSON(writer, request, render.M{
+		"revision": revision, "config": config.Raw(),
+		"persisted": false, "note": trafficControlPolicyNote,
+	})
 }
 
 type trafficControlUpdate struct {
@@ -183,23 +196,42 @@ func trafficControlReportQuery(request *http.Request) (string, string, time.Time
 	to := time.Now().UTC()
 	from := to.Add(-24 * time.Hour)
 	if value := query.Get("from"); value != "" {
-		unix, err := strconv.ParseInt(value, 10, 64)
+		parsed, err := parseReportTime("from", value)
 		if err != nil {
-			return "", "", time.Time{}, time.Time{}, errors.New("invalid report from")
+			return "", "", time.Time{}, time.Time{}, err
 		}
-		from = time.Unix(unix, 0)
+		from = parsed
 	}
 	if value := query.Get("to"); value != "" {
-		unix, err := strconv.ParseInt(value, 10, 64)
+		parsed, err := parseReportTime("to", value)
 		if err != nil {
-			return "", "", time.Time{}, time.Time{}, errors.New("invalid report to")
+			return "", "", time.Time{}, time.Time{}, err
 		}
-		to = time.Unix(unix, 0)
+		to = parsed
 	}
 	if !from.Before(to) || to.Sub(from) > 400*24*time.Hour {
 		return "", "", time.Time{}, time.Time{}, errors.New("report range must be positive and at most 400 days")
 	}
 	return key, granularity, from, to, nil
+}
+
+// parseReportTime parses the query parameter called name, which is a Unix time
+// in seconds or an RFC 3339 time.
+func parseReportTime(name, value string) (time.Time, error) {
+	if unix, err := strconv.ParseInt(value, 10, 64); err == nil {
+		return time.Unix(unix, 0), nil
+	}
+	// A + that is not percent-encoded arrives as a space. RFC 3339 has no spaces
+	// of its own, so it can only be the sign of the zone offset.
+	if parsed, err := time.Parse(time.RFC3339, strings.ReplaceAll(value, " ", "+")); err == nil {
+		return parsed, nil
+	}
+	return time.Time{}, fmt.Errorf("invalid report %s: use Unix seconds or an RFC 3339 time such as 2026-12-01T00:00:00Z", name)
+}
+
+func getTrafficControlReportKeys(writer http.ResponseWriter, request *http.Request) {
+	keys := trafficControl.Default.ReportKeys(request.URL.Query().Get("prefix"), 0)
+	render.JSON(writer, request, render.M{"keys": keys})
 }
 
 func getTrafficControlReports(writer http.ResponseWriter, request *http.Request) {
@@ -263,6 +295,9 @@ func exportTrafficControlReport(writer http.ResponseWriter, request *http.Reques
 }
 
 func writeTrafficControlError(writer http.ResponseWriter, request *http.Request, status int, err error) {
+	// error is the established field of this API, message the one every other
+	// controller route uses.
+	message := fmt.Sprint(err)
 	render.Status(request, status)
-	render.JSON(writer, request, render.M{"error": fmt.Sprint(err)})
+	render.JSON(writer, request, render.M{"error": message, "message": message})
 }

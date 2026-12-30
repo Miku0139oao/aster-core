@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -92,6 +93,102 @@ func TestConnectionHubSharesSnapshotAcrossClients(t *testing.T) {
 	require.NotNil(t, fastSecond)
 	require.NotSame(t, fastFirst, fastSecond)
 	require.Nil(t, slow.pending.Swap(nil))
+}
+
+const (
+	testHubTick  = 5 * time.Millisecond
+	testHubLimit = 10 * time.Second
+)
+
+func newTestConnectionHub() *connectionHub {
+	return &connectionHub{tick: testHubTick, clients: make(map[*connectionSubscriber]struct{})}
+}
+
+func (h *connectionHub) isStarted() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.started
+}
+
+// receiveSnapshot waits for the next snapshot the way getConnections does.
+func receiveSnapshot(sub *connectionSubscriber) bool {
+	timeout := time.NewTimer(testHubLimit)
+	defer timeout.Stop()
+	for {
+		select {
+		case <-sub.notify:
+			if snapshot := sub.pending.Swap(nil); snapshot != nil {
+				return len(snapshot.data) > 0
+			}
+		case <-timeout.C:
+			return false
+		}
+	}
+}
+
+func TestConnectionsTickerStops(t *testing.T) {
+	hub := newTestConnectionHub()
+	// Start the publisher here instead of in subscribe to observe its return.
+	hub.started = true
+	stopped := make(chan struct{})
+	first := hub.subscribe(testHubTick)
+	second := hub.subscribe(testHubTick)
+	go func() {
+		defer close(stopped)
+		hub.run()
+	}()
+	require.True(t, receiveSnapshot(first))
+	require.True(t, receiveSnapshot(second))
+
+	// One client leaving does not affect the other. The first snapshot may have
+	// been published before that, the ones after it were not.
+	hub.unsubscribe(first)
+	for range 3 {
+		require.True(t, receiveSnapshot(second))
+	}
+	require.True(t, hub.isStarted())
+
+	hub.unsubscribe(second)
+	select {
+	case <-stopped:
+	case <-time.After(testHubLimit):
+		t.Fatal("publisher kept running without subscribers")
+	}
+	require.False(t, hub.isStarted())
+
+	resumed := hub.subscribe(testHubTick)
+	require.True(t, hub.isStarted())
+	require.True(t, receiveSnapshot(resumed), "a new subscriber must get snapshots again")
+	hub.unsubscribe(resumed)
+	require.Eventually(t, func() bool { return !hub.isStarted() }, testHubLimit, testHubTick)
+}
+
+func TestConnectionHubServesReturningSubscribers(t *testing.T) {
+	hub := newTestConnectionHub()
+	const workers = 4
+	missed := make(chan int, workers)
+	var group sync.WaitGroup
+	for range workers {
+		group.Add(1)
+		go func() {
+			defer group.Done()
+			for round := range 30 {
+				sub := hub.subscribe(testHubTick)
+				received := receiveSnapshot(sub)
+				hub.unsubscribe(sub)
+				if !received {
+					missed <- round
+					return
+				}
+			}
+		}()
+	}
+	group.Wait()
+	close(missed)
+	for round := range missed {
+		t.Errorf("subscriber got no snapshot in round %d", round)
+	}
+	require.Eventually(t, func() bool { return !hub.isStarted() }, testHubLimit, testHubTick)
 }
 
 func TestConnectionSnapshotUsesEmptyArray(t *testing.T) {

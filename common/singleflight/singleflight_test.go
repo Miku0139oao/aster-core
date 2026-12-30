@@ -8,6 +8,87 @@ import (
 	"time"
 )
 
+// counted returns a function that stores value and counts how often it ran.
+func counted(runs *int, value int) func() (int, error) {
+	return func() (int, error) {
+		*runs++
+		return value, nil
+	}
+}
+
+func TestRetain(t *testing.T) {
+	t.Run("stored results", func(t *testing.T) {
+		g := Group[int]{StoreResult: true}
+		var keptRuns, droppedRuns int
+		_, _, _ = g.Do("kept", counted(&keptRuns, 1))
+		_, _, _ = g.Do("dropped", counted(&droppedRuns, 2))
+
+		asked := map[string]int{}
+		g.Retain(func(key string) bool {
+			asked[key]++
+			return key == "kept"
+		})
+		if len(asked) != 2 || asked["kept"] != 1 || asked["dropped"] != 1 {
+			t.Fatalf("Retain asked about %v, want each stored key once", asked)
+		}
+
+		if v, err, _ := g.Do("kept", counted(&keptRuns, 10)); v != 1 || err != nil || keptRuns != 1 {
+			t.Fatalf("kept result = (%d, %v) after %d runs, want the stored 1 after 1 run", v, err, keptRuns)
+		}
+		if v, err, _ := g.Do("dropped", counted(&droppedRuns, 20)); v != 20 || err != nil || droppedRuns != 2 {
+			t.Fatalf("dropped result = (%d, %v) after %d runs, want a new 20 after 2 runs", v, err, droppedRuns)
+		}
+	})
+
+	t.Run("failed calls", func(t *testing.T) {
+		g := Group[int]{StoreResult: true}
+		failure := errors.New("failure")
+		if _, err, _ := g.Do("key", func() (int, error) { return 0, failure }); !errors.Is(err, failure) {
+			t.Fatalf("Do error = %v, want %v", err, failure)
+		}
+		g.Retain(func(key string) bool {
+			t.Errorf("Retain asked about %q, which has no stored result", key)
+			return false
+		})
+	})
+
+	t.Run("calls in flight", func(t *testing.T) {
+		g := Group[int]{StoreResult: true}
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		result := g.DoChan("key", func() (int, error) {
+			close(entered)
+			<-release
+			return 1, nil
+		})
+		<-entered
+
+		g.Retain(func(key string) bool {
+			t.Errorf("Retain asked about %q while it is in flight", key)
+			return false
+		})
+		close(release)
+		if r := <-result; r.Val != 1 || r.Err != nil {
+			t.Fatalf("call in flight returned (%d, %v), want (1, nil)", r.Val, r.Err)
+		}
+
+		// Had Retain removed the call, its result would not have been stored.
+		var runs int
+		if v, _, _ := g.Do("key", counted(&runs, 2)); v != 1 || runs != 0 {
+			t.Fatalf("result = %d after %d more runs, want the stored 1", v, runs)
+		}
+		g.Retain(func(string) bool { return false })
+		if v, _, _ := g.Do("key", counted(&runs, 2)); v != 2 || runs != 1 {
+			t.Fatalf("result = %d after %d more runs, want a new 2", v, runs)
+		}
+	})
+
+	t.Run("unused group", func(t *testing.T) {
+		var g Group[int]
+		g.Retain(func(string) bool { return false })
+	})
+}
+
 func TestGroupStoreResultDoesNotRetainError(t *testing.T) {
 	var g Group[int]
 	g.StoreResult = true

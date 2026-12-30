@@ -1,9 +1,12 @@
 package vless
 
 import (
+	"bytes"
+	"encoding/binary"
 	"errors"
 	"io"
 	"net"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -97,9 +100,11 @@ func TestPacketConnReadFromDrainsShortBufferFrame(t *testing.T) {
 		writeDone <- err
 	}()
 
-	n, _, err := packetConn.ReadFrom(make([]byte, 2))
-	require.Zero(t, n)
-	require.ErrorIs(t, err, io.ErrShortBuffer)
+	short := make([]byte, 2)
+	n, _, err := packetConn.ReadFrom(short)
+	require.NoError(t, err)
+	require.Equal(t, 2, n)
+	require.Equal(t, []byte{'A', 'B'}, short)
 
 	buffer := make([]byte, 1)
 	n, _, err = packetConn.ReadFrom(buffer)
@@ -107,6 +112,64 @@ func TestPacketConnReadFromDrainsShortBufferFrame(t *testing.T) {
 	require.Equal(t, 1, n)
 	require.Equal(t, []byte{'Z'}, buffer)
 	require.NoError(t, <-writeDone)
+}
+
+// streamReadConn serves a fixed byte stream and records whether it was closed.
+type streamReadConn struct {
+	net.Conn
+	stream *bytes.Reader
+	closed bool
+}
+
+func (c *streamReadConn) Read(p []byte) (int, error) { return c.stream.Read(p) }
+
+func (c *streamReadConn) Close() error {
+	c.closed = true
+	return nil
+}
+
+func appendPacketFrame(dst, payload []byte) []byte {
+	dst = binary.BigEndian.AppendUint16(dst, uint16(len(payload)))
+	return append(dst, payload...)
+}
+
+func TestOversizedPacketIsTruncated(t *testing.T) {
+	large := bytes.Repeat([]byte("0123456789"), 2000)
+	rAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 53}
+	for _, size := range []int{0, 1, 1500, len(large) - 1, len(large)} {
+		t.Run(strconv.Itoa(size), func(t *testing.T) {
+			conn := &streamReadConn{stream: bytes.NewReader(appendPacketFrame(appendPacketFrame(nil, large), []byte("next")))}
+			packetConn := &PacketConn{Conn: conn, rAddr: rAddr}
+
+			buffer := make([]byte, size)
+			n, addr, err := packetConn.ReadFrom(buffer)
+			require.NoError(t, err)
+			require.Equal(t, size, n)
+			require.Equal(t, rAddr, addr)
+			require.True(t, bytes.Equal(large[:size], buffer))
+
+			next := make([]byte, 64)
+			n, addr, err = packetConn.ReadFrom(next)
+			require.NoError(t, err)
+			require.Equal(t, rAddr, addr)
+			require.Equal(t, "next", string(next[:n]))
+			require.False(t, conn.closed)
+		})
+	}
+}
+
+func TestPacketConnReadFromClosesOnIncompleteFrame(t *testing.T) {
+	frame := appendPacketFrame(nil, []byte("0123456789"))[:2+5]
+	for _, size := range []int{2, 8, 64} { // fails while discarding, while filling a short buffer, and while reading a whole packet
+		t.Run(strconv.Itoa(size), func(t *testing.T) {
+			conn := &streamReadConn{stream: bytes.NewReader(frame)}
+			packetConn := &PacketConn{Conn: conn}
+
+			_, _, err := packetConn.ReadFrom(make([]byte, size))
+			require.Error(t, err)
+			require.True(t, conn.closed)
+		})
+	}
 }
 
 func TestPacketConnWriteToRejectsOversizedPacket(t *testing.T) {

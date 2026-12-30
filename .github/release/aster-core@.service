@@ -1,13 +1,26 @@
 [Unit]
 Description=Aster Core daemon
-Documentation=https://wiki.metacubex.one
+Documentation=https://astercore.fubukishop.app/
+Wants=network-online.target
 After=network.target nss-lookup.target network-online.target
 
 [Service]
 Type=simple
 CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_SYS_TIME CAP_SYS_PTRACE CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE
 AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_SYS_TIME CAP_SYS_PTRACE CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE
+UMask=0077
+NoNewPrivileges=true
+ProtectHome=read-only
+ProtectControlGroups=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+LockPersonality=true
 ExecStart=/usr/bin/aster-core -d /etc/mihomo/%i
+# Check the configuration first. If the check fails, no signal is sent and the
+# service keeps running with its current configuration.
+ExecReload=/usr/bin/aster-core -d /etc/mihomo/%i -t
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=10

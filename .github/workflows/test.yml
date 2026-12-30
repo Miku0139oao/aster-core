@@ -1,40 +1,51 @@
 name: Test
 
 on:
-  push:
-    paths-ignore:
-      - "docs/**"
-      - "README.md"
-      - ".github/ISSUE_TEMPLATE/**"
-    branches:
-      - main
+  # Pushes to main reach this file through build.yml, so each commit is tested
+  # once and publishing can wait for the result.
+  # Never add a job here that can be skipped by an "if": a skipped job inside a
+  # called workflow makes GitHub skip the caller's publish job as well. Jobs
+  # that only run sometimes belong in portability.yml.
+  workflow_call:
   pull_request:
     branches:
       - main
+    paths-ignore:
+      - "docs/**"
+      - "README.md"
+      - "README.zh-TW.md"
+      - "UPSTREAM.md"
+      - "NOTICE.md"
+      - "openwrt/**"
+      - ".github/ISSUE_TEMPLATE/**"
 
 permissions:
   contents: read
 
-# Superseded pull request runs are worth cancelling; runs on main are not,
-# because each one is the only record for its commit.
+# Do not use github.workflow here: in a called workflow it is the caller's name,
+# which would share build.yml's group and cancel or deadlock the run.
 concurrency:
-  group: "${{ github.workflow }}-${{ github.ref }}"
+  group: "test-${{ github.event_name }}-${{ github.ref }}"
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  test:
-    timeout-minutes: 60
+  unit:
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
+        # listener/inbound takes about 135 s on its own, so its VMess/VLESS
+        # tests run in a second shard. The two shards use the same pattern with
+        # -skip and -run: no test can fall between them.
         include:
-          - { os: ubuntu-latest, go-version: "1.27.4", gvisor: true }
-          - { os: windows-latest, go-version: "1.27.4", gvisor: false }
-          # macos-latest (arm64) frequently sat queued until GitHub cancelled the
-          # job ("not acquired by Runner ... after multiple attempts") during
-          # arm64 capacity crunches, failing otherwise-green runs. The Intel
-          # image exercises the same darwin/amd64 paths without that queue.
-          - { os: macos-26-intel, go-version: "1.27.4", gvisor: false }
+          - { name: linux-gvisor, os: ubuntu-latest, tags: with_gvisor, packages: "./...", filter: "-skip=^TestInboundV", save-mod: false }
+          - { name: linux-gvisor-inbound-v, os: ubuntu-latest, tags: with_gvisor, packages: "./listener/inbound", filter: "-run=^TestInboundV", save-mod: false }
+          # Same tests without the tag. The concurrent stress part is skipped
+          # here: linux-gvisor and the Windows legs already run it.
+          - { name: linux-plain, os: ubuntu-latest, tags: "", packages: "./...", filter: "", skip-concurrent: "1", tsubasa-stub: true, low-memory: true, save-mod: false }
+          - { name: windows, os: windows-latest, tags: "", packages: "./...", filter: "-skip=^TestInboundV", save-mod: true }
+          - { name: windows-inbound-v, os: windows-latest, tags: "", packages: "./listener/inbound", filter: "-run=^TestInboundV", save-mod: false }
+    name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -44,31 +55,58 @@ jobs:
       GOTOOLCHAIN: local
       MSYS_NO_PATHCONV: true
       SKIP_INTEROP_TEST: 1
+      SKIP_CONCURRENT_TEST: ${{ matrix.skip-concurrent || '0' }}
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-
-      - name: Set up Go
-        uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
-          go-version: ${{ matrix.go-version }}
+          persist-credentials: false
 
-      - name: Verify Go installation
-        run: go version
-
-      - name: Remove inbound tests on macOS
-        if: ${{ runner.os == 'macOS' }}
-        run: rm -f listener/inbound/*_test.go
+      - id: go
+        uses: ./.github/actions/setup-go-cached
+        with:
+          scope: test-${{ matrix.name }}
 
       - name: Test
-        run: go test ./... -count=1
-
-      - name: Test with gVisor
-        if: ${{ matrix.gvisor }}
-        run: go test ./... -count=1 -tags "with_gvisor"
+        env:
+          TAGS: ${{ matrix.tags }}
+          PACKAGES: ${{ matrix.packages }}
+          FILTER: ${{ matrix.filter }}
+        run: |
+          args=(-count=1 -tags "$TAGS")
+          if [ -n "$FILTER" ]; then args+=("$FILTER"); fi
+          go test "${args[@]}" "$PACKAGES"
 
       - name: Test without Tsubasa
-        if: ${{ matrix.gvisor }}
+        if: ${{ matrix.tsubasa-stub }}
         run: go test ./adapter ./common/convert ./transport/tsubasa -run Tsubasa -count=1 -tags "with_gvisor,no_tsubasa"
+
+      # No release asset is built with with_low_memory, so nothing else in CI
+      # compiles the smaller limits.
+      - name: Test with low memory limits
+        if: ${{ matrix.low-memory }}
+        run: >-
+          go test -tags "with_gvisor,with_low_memory" -count=1
+          ./tunnel/...
+          ./component/nat/...
+          ./component/resource/...
+          ./component/wgbind/...
+          ./adapter/outbound/...
+          ./adapter/provider/...
+          ./dns/...
+
+      - name: Save build cache
+        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go.outputs.build-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.go.outputs.build-path }}
+          key: ${{ steps.go.outputs.build-key }}
+
+      - name: Save module cache
+        if: ${{ matrix.save-mod && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go.outputs.mod-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.go.outputs.mod-path }}
+          key: ${{ steps.go.outputs.mod-key }}
 
   lint:
     runs-on: ubuntu-latest
@@ -76,15 +114,27 @@ jobs:
     env:
       GOTOOLCHAIN: local
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-
-      - name: Set up Go
-        uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
-          go-version: "1.27.4"
-          cache-dependency-path: |
-            go.sum
-            test/go.sum
+          persist-credentials: false
+
+      # The updater, the docs and the publish check depend on these names. Change
+      # the number only together with an intended change to the asset list.
+      - name: Check the release asset list
+        run: |
+          assets="$(VERSION=x bash .github/scripts/expected-assets.sh)"
+          total="$(wc -l <<< "$assets")"
+          unique="$(sort -u <<< "$assets" | wc -l)"
+          if [ "$total" -ne 81 ] || [ "$unique" -ne 81 ]; then
+            echo "::error::expected 81 distinct release assets, got ${total} (${unique} distinct)"
+            exit 1
+          fi
+
+      - id: go
+        uses: ./.github/actions/setup-go-cached
+        with:
+          scope: lint
+          mod-scope: lint
 
       - name: Install pinned golangci-lint
         run: go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0
@@ -98,6 +148,20 @@ jobs:
         working-directory: test
         run: golangci-lint run --timeout=10m
 
+      - name: Save build cache
+        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go.outputs.build-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.go.outputs.build-path }}
+          key: ${{ steps.go.outputs.build-key }}
+
+      - name: Save module cache
+        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go.outputs.mod-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.go.outputs.mod-path }}
+          key: ${{ steps.go.outputs.mod-key }}
+
   race:
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -106,12 +170,14 @@ jobs:
       GOTOOLCHAIN: local
       SKIP_INTEROP_TEST: 1
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-
-      - name: Set up Go
-        uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
-          go-version: "1.27.4"
+          persist-credentials: false
+
+      - id: go
+        uses: ./.github/actions/setup-go-cached
+        with:
+          scope: race
 
       # -count=1 keeps a re-run from being served a cached pass. It matters more
       # here than elsewhere because races surface intermittently, so re-running
@@ -122,15 +188,22 @@ jobs:
           ./adapter
           ./adapter/inbound
           ./adapter/outbound
+          ./adapter/outboundgroup
+          ./adapter/provider
           ./common/net
           ./common/observable
+          ./common/singleflight
           ./component/aster
+          ./component/ca
           ./component/fakeip
+          ./component/geodata
           ./component/kerneldirect
+          ./component/mmdb
           ./component/nat
           ./component/profile/cachefile
           ./component/resource
           ./component/trafficcontrol
+          ./component/updater
           ./dns
           ./hub/executor
           ./hub/route
@@ -145,12 +218,30 @@ jobs:
           ./listener/trojan
           ./log
           ./rules/provider
+          ./rules/wrapper
           ./transport/anytls/session
+          ./transport/gun
           ./transport/masque
+          ./transport/mekya
+          ./transport/mkcp
           ./transport/openvpn
+          ./transport/shadowquic
           ./transport/snell
+          ./transport/sudoku/...
           ./transport/tsubasa
           ./transport/vless
           ./transport/xhttp
           ./tunnel
           ./tunnel/statistic
+
+      # A separate module, so the patterns above do not reach it.
+      - name: Patched smux race tests
+        working-directory: third_party/smux
+        run: go test -race -count=1 .
+
+      - name: Save build cache
+        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go.outputs.build-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.go.outputs.build-path }}
+          key: ${{ steps.go.outputs.build-key }}

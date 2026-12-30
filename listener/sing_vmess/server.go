@@ -36,6 +36,11 @@ import (
 	"golang.org/x/exp/slices"
 )
 
+// handshakeTimeout bounds how long a client may take to deliver the VMess
+// request header. HTTP based transports use it a second time, for the first
+// request of a connection.
+var handshakeTimeout = N.HandshakeTimeout
+
 type Listener struct {
 	closed     atomic.Bool
 	config     LC.VmessServer
@@ -68,7 +73,9 @@ func New(config LC.VmessServer, lc C.InboundListenConfig, tunnel C.Tunnel, addit
 			inbound.WithSpecialRules(""),
 		}
 		defer func() {
-			_listener = sl
+			if err == nil {
+				_listener = sl
+			}
 		}()
 	}
 	h, err := sing.NewListenerHandler(sing.ListenerConfig{
@@ -120,8 +127,11 @@ func New(config LC.VmessServer, lc C.InboundListenConfig, tunnel C.Tunnel, addit
 	}
 
 	httpServer := http.Server{
-		IdleTimeout: 30 * time.Second,
-		Protocols:   new(http.Protocols),
+		// No read or write timeout: a single request carries a whole session.
+		ReadHeaderTimeout: N.ReadHeaderTimeout,
+		IdleTimeout:       30 * time.Second,
+		ConnContext:       N.HandshakeConnContext(handshakeTimeout, nil),
+		Protocols:         new(http.Protocols),
 	}
 	tlsConfig := &tls.Config{Time: ntp.Now}
 	var shadowTLSBuilder *shadowtls.Builder
@@ -230,12 +240,16 @@ func New(config LC.VmessServer, lc C.InboundListenConfig, tunnel C.Tunnel, addit
 		httpMux.HandleFunc(config.WsPath, func(w http.ResponseWriter, r *http.Request) {
 			conn, err := mihomoVMess.StreamUpgradedWebsocketConn(w, r)
 			if err != nil {
-				http.Error(w, err.Error(), 500)
+				status := http.StatusInternalServerError
+				if errors.Is(err, mihomoVMess.ErrNotWebSocketUpgrade) {
+					status = http.StatusBadRequest
+				}
+				http.Error(w, err.Error(), status)
 				return
 			}
 			created.HandleConn(conn, tunnel, additions...)
 		})
-		httpServer.Handler = httpMux
+		httpServer.Handler = limitRequestBody(httpMux)
 		httpServer.Protocols.SetHTTP1(true)
 		tlsConfig.NextProtos = append(tlsConfig.NextProtos, "http/1.1")
 	}
@@ -266,7 +280,13 @@ func New(config LC.VmessServer, lc C.InboundListenConfig, tunnel C.Tunnel, addit
 			tlsConfig.NextProtos = append([]string{"h2"}, tlsConfig.NextProtos...)
 		}
 	}
-	if httpServer.Handler != nil {
+	if handler := httpServer.Handler; handler != nil {
+		httpServer.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			// The transport is up. HandleConn sets its own deadline for the
+			// VMess request inside of it.
+			N.FinishHandshake(r.Context())
+			handler.ServeHTTP(w, r)
+		})
 		sl.httpServer = &httpServer
 	}
 
@@ -338,6 +358,20 @@ func New(config LC.VmessServer, lc C.InboundListenConfig, tunnel C.Tunnel, addit
 	return sl, nil
 }
 
+// limitRequestBody bounds how long a request to handler may take to deliver its
+// body. The HTTP/1 server reads what handler leaves of the body, and at that
+// point neither the handshake timer nor the header timeout applies any more. The
+// server replaces the deadline before the next request and when a connection is
+// upgraded.
+func limitRequestBody(handler http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Body != http.NoBody {
+			_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(handshakeTimeout))
+		}
+		handler.ServeHTTP(w, r)
+	})
+}
+
 func (l *Listener) Close() error {
 	l.closeOnce.Do(func() {
 		l.closed.Store(true)
@@ -373,6 +407,10 @@ func (l *Listener) AddrList() (addrList []net.Addr) {
 
 func (l *Listener) HandleConn(conn net.Conn, tunnel C.Tunnel, additions ...inbound.Addition) {
 	ctx := sing.WithAdditions(context.TODO(), additions...)
+	// The deadline belongs on conn itself: mKCP and Mekya take its removal as the
+	// sign that the peer has authenticated. ListenerHandler removes it before
+	// anything is relayed.
+	ctx = sing.WithHandshakeFinish(ctx, N.SetHandshakeDeadline(conn, handshakeTimeout))
 	err := l.service.NewConnection(ctx, conn, metadata.Metadata{
 		Protocol: "vmess",
 		Source:   metadata.SocksaddrFromNet(conn.RemoteAddr()),

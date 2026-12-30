@@ -1,11 +1,19 @@
 package common
 
 import (
+	"net/netip"
+	"strings"
+
 	"github.com/Miku0139oao/aster-core/component/geodata"
 	"github.com/Miku0139oao/aster-core/component/mmdb"
 	C "github.com/Miku0139oao/aster-core/constant"
 	"github.com/Miku0139oao/aster-core/log"
 )
+
+// lookupASN queries the live ASN database. Tests replace it.
+var lookupASN = func(ip netip.Addr) (asn, organization string) {
+	return mmdb.ASNInstance().LookupASN(ip.AsSlice())
+}
 
 type ASN struct {
 	Base
@@ -20,21 +28,21 @@ func (a *ASN) Match(metadata *C.Metadata, helper C.RuleMatchHelper) (bool, strin
 		helper.ResolveIP()
 	}
 
-	ip := metadata.DstIP
+	ip, resolved := metadata.DstIP, &metadata.DstIPASN
 	if a.isSourceIP {
-		ip = metadata.SrcIP
+		ip, resolved = metadata.SrcIP, &metadata.SrcIPASN
 	}
 	if !ip.IsValid() {
 		return false, ""
 	}
 
-	asn, aso := mmdb.ASNInstance().LookupASN(ip.AsSlice())
-	if a.isSourceIP {
-		metadata.SrcIPASN = asn + " " + aso
-	} else {
-		metadata.DstIPASN = asn + " " + aso
+	// An earlier rule may have looked this address up already. The value is
+	// "<asn> <organization>" and is not empty even when the address is unknown.
+	if *resolved == "" {
+		asn, aso := lookupASN(ip)
+		*resolved = asn + " " + aso
 	}
-
+	asn, _, _ := strings.Cut(*resolved, " ")
 	return a.asn == asn, a.adapter
 }
 

@@ -321,7 +321,8 @@ func (m *mirrorConn) captureFirstHandshakeRecord(src net.Conn, dst *bufio.Writer
 		rec, needMore, processed, err := peekFirstHandshakeRecord(buffer)
 		if processed == 0 {
 			if needMore == 0 {
-				_, _ = dst.Write(buffer)
+				// Bytes before copied were already forwarded by earlier iterations.
+				_, _ = dst.Write(readBuffer[copied : copied+n])
 				_ = dst.Flush()
 				_ = copyFlush(dst, src)
 				m.cancel()

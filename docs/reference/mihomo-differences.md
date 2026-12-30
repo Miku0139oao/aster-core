@@ -74,5 +74,9 @@ aster-core -d <設定資料夾> -t
 - `type: relay` 已移除，請改用 `dialer-proxy`。
 - AnyTLS + REALITY 必須由兩端共同支援相同參數。
 - Aster Admin secret 與一般 Controller secret 分開。
+- Unix socket 與 named pipe 的 Controller 同樣會驗證 `secret`，用戶端必須送出 Bearer token。
+- 沒設 `secret` 時，Controller 只接受以 IP、區網名稱或 `external-controller-cors.allow-origins` 列出的主機連線，詳見[允許的 Host](/reference/configuration#允許的-host)。
+- Provider 的 `size-limit` 預設有上限（64 MiB，`with_low_memory` 版本 16 MiB），`0` 不再代表不限制。
+- 入站連線必須在 15 秒內通過驗證，其他上限請看[安全上限與逾時](/reference/configuration#安全上限與逾時)。
 
 來源和上游同步方式見 repository 內的 [NOTICE.md](https://github.com/Miku0139oao/aster-core/blob/main/NOTICE.md) 與 [UPSTREAM.md](https://github.com/Miku0139oao/aster-core/blob/main/UPSTREAM.md)。

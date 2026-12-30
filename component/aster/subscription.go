@@ -2,7 +2,6 @@ package aster
 
 import (
 	"crypto/ecdh"
-	"crypto/subtle"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -27,30 +26,39 @@ func (m *Manager) SubscriptionURL(userID string) (string, error) {
 		return "", nil
 	}
 	_, _, user := m.indexedUserLocked(userID)
-	if user == nil || !user.Enabled {
+	if user == nil {
 		return "", ErrNotFound
 	}
-	if _, managed := m.runtime.Load().managed[user.Inbound]; !managed {
-		return "", ErrNotFound
-	}
-	var eligible bool
-	err := listener.WithManagedInboundListener(user.Inbound, func(managed C.ManagedUserListener) error {
-		_, err := buildSubscriptionLink(m.config.PublicBaseURL, managed, user)
-		if err == nil {
-			eligible = true
+	address, err := m.subscriptionURLLocked(user)
+	var unavailable *subscriptionUnavailableError
+	if errors.As(err, &unavailable) {
+		switch unavailable.reason {
+		case SubscriptionUserDisabled, SubscriptionNotManaged:
+			return "", ErrNotFound
+		default:
+			return "", nil
 		}
-		return err
-	})
-	if errors.Is(err, ErrNotFound) {
-		return "", nil
 	}
+	return address, err
+}
+
+// SubscriptionLink returns the share link behind a subscription token.
+// Subscription also reports the name and the usage of the user.
+func (m *Manager) SubscriptionLink(token string) (string, error) {
+	subscription, err := m.resolveSubscription(token)
 	if err != nil {
 		return "", err
 	}
-	if !eligible {
-		return "", nil
+	return subscription.Link, nil
+}
+
+// subscriptionURLLocked returns the subscription address of user, provided that
+// a share link can be built for it. It fails like subscriptionLinkLocked.
+func (m *Manager) subscriptionURLLocked(user *User) (string, error) {
+	if _, err := m.subscriptionLinkLocked(user); err != nil {
+		return "", err
 	}
-	token := m.store.Subscriptions[userID]
+	token := m.store.Subscriptions[user.ID]
 	if token == "" {
 		return "", ErrNotFound
 	}
@@ -63,40 +71,34 @@ func (m *Manager) SubscriptionURL(userID string) (string, error) {
 	return baseURL.String(), nil
 }
 
-func (m *Manager) SubscriptionLink(token string) (string, error) {
-	runtime := m.runtime.Load()
-	userID, exists := runtime.subscriptions[token]
-	if !exists || token == "" {
-		return "", ErrNotFound
+// subscriptionLinkLocked builds the share link of user. A reason that rules out
+// a link is a *subscriptionUnavailableError, except that a listener which is not
+// running is reported with the error of the listener package. unavailableReason
+// understands both.
+func (m *Manager) subscriptionLinkLocked(user *User) (string, error) {
+	if m.config.PublicBaseURL == "" {
+		return "", &subscriptionUnavailableError{reason: SubscriptionNoPublicBaseURL}
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.config == nil || m.config.PublicBaseURL == "" || token == "" {
-		return "", ErrNotFound
-	}
-	if candidate := m.store.Subscriptions[userID]; subtle.ConstantTimeCompare([]byte(candidate), []byte(token)) != 1 {
-		return "", ErrNotFound
-	}
-	_, _, user := m.indexedUserLocked(userID)
-	if user == nil || !user.Enabled {
-		return "", ErrNotFound
+	if !user.Enabled {
+		return "", &subscriptionUnavailableError{reason: SubscriptionUserDisabled}
 	}
 	if _, managed := m.runtime.Load().managed[user.Inbound]; !managed {
-		return "", ErrNotFound
+		return "", &subscriptionUnavailableError{reason: SubscriptionNotManaged}
 	}
-
 	var link string
 	err := listener.WithManagedInboundListener(user.Inbound, func(managed C.ManagedUserListener) error {
 		var err error
 		link, err = buildSubscriptionLink(m.config.PublicBaseURL, managed, user)
 		return err
 	})
-	if err != nil || link == "" {
-		return "", errorsOrNotFound(err)
+	if err != nil {
+		return "", err
 	}
 	return link, nil
 }
 
+// buildSubscriptionLink returns a *subscriptionUnavailableError when a share
+// link cannot describe the listener.
 func buildSubscriptionLink(publicBaseURL string, managed C.ManagedUserListener, user *User) (string, error) {
 	publicURL, err := url.Parse(publicBaseURL)
 	if err != nil || publicURL.Hostname() == "" {
@@ -108,16 +110,20 @@ func buildSubscriptionLink(publicBaseURL string, managed C.ManagedUserListener, 
 	switch config := managed.Config().(type) {
 	case *LI.VlessOption:
 		if config.ShadowTLS.Enable || config.ResTLS.Enable || config.JLSConfig.Enable {
-			return "", ErrNotFound
+			return "", &subscriptionUnavailableError{reason: SubscriptionUnsupportedSecurity}
 		}
 		if config.Decryption != "" && config.Decryption != "none" {
-			return "", ErrNotFound
+			// The matching client encryption key cannot be derived here.
+			return "", &subscriptionUnavailableError{reason: SubscriptionUnsupportedSecurity}
 		}
 		if port == "" {
 			port = config.Port
 		}
-		if port == "" || user.UUID == "" {
-			return "", ErrNotFound
+		if port == "" {
+			return "", &subscriptionUnavailableError{reason: SubscriptionNoPort}
+		}
+		if user.UUID == "" {
+			return "", &subscriptionUnavailableError{reason: SubscriptionUnsupportedProtocol}
 		}
 		query := url.Values{"encryption": {"none"}}
 		if err := setVLESSNetwork(query, config); err != nil {
@@ -138,20 +144,23 @@ func buildSubscriptionLink(publicBaseURL string, managed C.ManagedUserListener, 
 		}).String(), nil
 	case *LI.AnyTLSOption:
 		if config.ShadowTLS.Enable || config.ResTLS.Enable || config.JLSConfig.Enable {
-			return "", ErrNotFound
+			return "", &subscriptionUnavailableError{reason: SubscriptionUnsupportedSecurity}
 		}
 		if port == "" {
 			port = config.Port
 		}
-		if port == "" || user.Password == "" {
-			return "", ErrNotFound
+		if port == "" {
+			return "", &subscriptionUnavailableError{reason: SubscriptionNoPort}
+		}
+		if user.Password == "" {
+			return "", &subscriptionUnavailableError{reason: SubscriptionUnsupportedProtocol}
 		}
 		query := url.Values{"type": {"tcp"}}
 		if err := setSecurityQuery(query, config.RealityConfig, config.Certificate != "" && config.PrivateKey != "", publicURL.Hostname()); err != nil {
 			return "", err
 		}
 		if query.Get("security") == "" {
-			return "", ErrNotFound
+			return "", &subscriptionUnavailableError{reason: SubscriptionUnsupportedSecurity}
 		}
 		return (&url.URL{
 			Scheme:   "anytls",
@@ -161,7 +170,7 @@ func buildSubscriptionLink(publicBaseURL string, managed C.ManagedUserListener, 
 			Fragment: label,
 		}).String(), nil
 	default:
-		return "", ErrNotFound
+		return "", &subscriptionUnavailableError{reason: SubscriptionUnsupportedProtocol}
 	}
 }
 
@@ -185,7 +194,7 @@ func setVLESSNetwork(query url.Values, config *LI.VlessOption) error {
 		query.Set("serviceName", config.GrpcServiceName)
 	case config.XHTTPConfig.Path != "" || config.XHTTPConfig.Host != "" || config.XHTTPConfig.Mode != "":
 		if hasAdvancedXHTTPConfig(config.XHTTPConfig) {
-			return ErrNotFound
+			return &subscriptionUnavailableError{reason: SubscriptionUnsupportedProtocol}
 		}
 		query.Set("type", "xhttp")
 		query.Set("path", config.XHTTPConfig.Path)
@@ -258,11 +267,4 @@ func setSecurityQuery(query url.Values, reality LI.RealityConfig, hasCertificate
 		query.Set("sni", defaultSNI)
 	}
 	return nil
-}
-
-func errorsOrNotFound(err error) error {
-	if err != nil {
-		return err
-	}
-	return ErrNotFound
 }

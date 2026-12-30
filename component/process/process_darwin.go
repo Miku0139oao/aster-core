@@ -1,6 +1,7 @@
 package process
 
 import (
+	"bytes"
 	"encoding/binary"
 	"net/netip"
 	"strconv"
@@ -137,11 +138,42 @@ func findProcessName(network string, ip netip.Addr, port int) (uint32, string, e
 	return 0, "", ErrNotFound
 }
 
+// Sources of an executable path, in the order getExecPathFromPID tries them.
+// They are variables so that tests can replace them.
+var (
+	execPathFromProcInfo = getExecPathFromProcInfo
+	execPathFromProcArgs = getExecPathFromProcArgs
+)
+
 func getExecPathFromPID(pid uint32) (string, error) {
 	start := processStartTime(pid)
 	if path, ok := lookupPidPath(pid, start); ok {
 		return path, nil
 	}
+
+	path, err := execPathFromProcInfo(pid)
+	if err != nil || path == "" {
+		// proc_pidpath resolves the path from the vnode of the process, which
+		// fails once the running binary has been replaced and unlinked (e.g. by
+		// a self-updater). KERN_PROCARGS2 still holds the path the process was
+		// started with.
+		if fallback, fallbackErr := execPathFromProcArgs(pid); fallbackErr == nil && fallback != "" {
+			path, err = fallback, nil
+		}
+	}
+	if err != nil {
+		return "", err
+	}
+	if path == "" {
+		// Never cache an empty path, the next lookup may succeed.
+		return "", ErrNotFound
+	}
+
+	storePidPath(pid, path, start)
+	return path, nil
+}
+
+func getExecPathFromProcInfo(pid uint32) (string, error) {
 	buf := make([]byte, procpidpathinfosize)
 	_, _, errno := syscall.Syscall6(
 		syscall.SYS_PROC_INFO,
@@ -155,9 +187,29 @@ func getExecPathFromPID(pid uint32) (string, error) {
 		return "", errno
 	}
 
-	path := unix.ByteSliceToString(buf)
-	storePidPath(pid, path, start)
-	return path, nil
+	return unix.ByteSliceToString(buf), nil
+}
+
+func getExecPathFromProcArgs(pid uint32) (string, error) {
+	buf, err := unix.SysctlRaw("kern.procargs2", int(pid))
+	if err != nil {
+		return "", err
+	}
+	return parseProcArgsExecPath(buf)
+}
+
+// parseProcArgsExecPath extracts exec_path from a KERN_PROCARGS2 buffer, which
+// starts with an int32 argc followed by the NUL-terminated exec_path.
+func parseProcArgsExecPath(buf []byte) (string, error) {
+	const argcSize = 4
+	if len(buf) <= argcSize {
+		return "", ErrNotFound
+	}
+	path, _, _ := bytes.Cut(buf[argcSize:], []byte{0})
+	if len(path) == 0 {
+		return "", ErrNotFound
+	}
+	return string(path), nil
 }
 
 // processStartTime returns the process start time as a unique per-instance

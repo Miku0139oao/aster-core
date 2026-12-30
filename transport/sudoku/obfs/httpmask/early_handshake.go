@@ -28,6 +28,15 @@ type earlyHandshakeMeta interface {
 type earlyHandshakeConn struct {
 	net.Conn
 	userHash string
+	abort    func() // removes the backing session; nil when there is none (WebSocket)
+}
+
+// AbortHandshake implements HandshakeAborter.
+func (c *earlyHandshakeConn) AbortHandshake() {
+	if c == nil || c.abort == nil {
+		return
+	}
+	c.abort()
 }
 
 func (c *earlyHandshakeConn) CloseWrite() error {

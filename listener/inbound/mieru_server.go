@@ -79,7 +79,6 @@ func (s *mieruServer) Start() error {
 	}
 	mux.SetTrafficPattern(trafficPattern).
 		SetServerUsers(appctlcommon.UserListToMap(pbConfig.GetUsers())).
-		SetServerUserHintIsMandatory(pbConfig.GetAdvancedSettings().GetUserHintIsMandatory()).
 		SetServerTCPIdleTimeout(tcpIdleTimeout).
 		SetEndpoints(endpoints)
 	if err := mux.Start(); err != nil {

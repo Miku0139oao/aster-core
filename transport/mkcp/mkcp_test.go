@@ -5,10 +5,13 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math"
+	"math/rand"
 	"net"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -152,6 +155,270 @@ func TestRoundTripHeaders(t *testing.T) {
 			require.Equal(t, payload, got)
 		})
 	}
+}
+
+func TestConfigClampsTTI(t *testing.T) {
+	for _, test := range []struct{ tti, want uint32 }{
+		{0, defaultTTI},
+		{1, minTTI},
+		{minTTI - 1, minTTI},
+		{minTTI, minTTI},
+		{50, 50},
+		{maxTTI, maxTTI},
+		{maxTTI + 1, maxTTI},
+		{math.MaxUint32, maxTTI},
+	} {
+		cfg := Config{TTI: test.tti}
+		require.Equal(t, test.want, cfg.tti(), "tti %d", test.tti)
+		require.GreaterOrEqual(t, cfg.sendingInFlightSize(), uint32(8))
+		require.GreaterOrEqual(t, cfg.receivingInFlightSize(), uint32(8))
+
+		// An out-of-range value must not keep a listener or proxy from starting.
+		ln, err := Listen(context.Background(), newTestPacketConn(&net.TCPAddr{}), cfg)
+		require.NoError(t, err, "listen with %d", test.tti)
+		require.NoError(t, ln.Close())
+	}
+}
+
+func lastAck(t *testing.T, segments []segment) *ackSegment {
+	t.Helper()
+	var last *ackSegment
+	for _, seg := range segments {
+		if ack, ok := seg.(*ackSegment); ok {
+			last = ack
+		}
+	}
+	require.NotNil(t, last)
+	return last
+}
+
+func TestReceiverStopsAtWindow(t *testing.T) {
+	const (
+		segmentSize = 1024
+		buffered    = 4
+	)
+	cfg := Config{TTI: 10, DownlinkCapacity: 1, ReadBuffer: buffered * segmentSize}
+	window := cfg.receivingInFlightSize()
+
+	// chunk returns the segments from up to but not including to, and their data.
+	chunk := func(from, to uint32) (segments []segment, payload []byte) {
+		for number := from; number < to; number++ {
+			data := bytes.Repeat([]byte{byte(number)}, segmentSize)
+			segments = append(segments, &dataSegment{conv: 1, number: number, payload: data})
+			payload = append(payload, data...)
+		}
+		return segments, payload
+	}
+	// fill returns a Conn that cannot take more, and the data it has accepted.
+	fill := func(t *testing.T) (*Conn, *segmentRecorder, []byte) {
+		conn, recorder := newIdleConn(t, cfg)
+		conn.verified.Store(true)
+		segments, _ := chunk(0, buffered+window+4)
+		conn.Input(segments)
+		require.Len(t, conn.readBuf, buffered*segmentSize)
+		require.Len(t, conn.recvCache, int(window))
+		require.Equal(t, uint32(buffered), conn.recvNext)
+		_, accepted := chunk(0, buffered+window)
+		return conn, recorder, accepted
+	}
+
+	t.Run("continues after reading", func(t *testing.T) {
+		conn, recorder, accepted := fill(t)
+		conn.flush()
+		require.Equal(t, buffered+window, lastAck(t, recorder.take()).receivingWindow)
+
+		// The peer confirms the acknowledgements, so that none is pending.
+		conn.Input([]segment{&cmdOnlySegment{conv: 1, cmd: commandPing, sendingNext: buffered + window}})
+		conn.flush()
+		recorder.take()
+		require.Empty(t, conn.ackList)
+
+		got := make([]byte, len(accepted))
+		_, err := io.ReadFull(conn, got)
+		require.NoError(t, err)
+		require.Equal(t, accepted, got)
+		require.Nil(t, conn.readBuf)
+
+		// Reading alone tells the peer about the new window, but only once.
+		conn.flush()
+		ack := lastAck(t, recorder.take())
+		require.Empty(t, ack.numberList)
+		require.Equal(t, buffered+window, ack.receivingNext)
+		require.Equal(t, buffered+2*window, ack.receivingWindow)
+		conn.flush()
+		require.Empty(t, recorder.take())
+
+		segments, next := chunk(buffered+window, buffered+2*window)
+		conn.Input(segments)
+		got = make([]byte, len(next))
+		_, err = io.ReadFull(conn, got)
+		require.NoError(t, err)
+		require.Equal(t, next, got)
+	})
+
+	t.Run("peer closes while full", func(t *testing.T) {
+		conn, _, accepted := fill(t)
+		conn.Input([]segment{&cmdOnlySegment{conv: 1, cmd: commandTerminate}})
+		age(conn, 5*time.Second)
+		conn.flush()
+		age(conn, 9*time.Second)
+		conn.flush()
+		require.True(t, isTerminated(conn))
+
+		got, err := io.ReadAll(conn)
+		require.NoError(t, err)
+		require.Equal(t, accepted, got)
+	})
+}
+
+// pipePacketConn turns one end of a net.Pipe into a net.PacketConn with a
+// single peer. The pipe keeps the boundaries of the packets.
+type pipePacketConn struct {
+	net.Conn
+}
+
+func (c pipePacketConn) ReadFrom(b []byte) (int, net.Addr, error) {
+	n, err := c.Conn.Read(b)
+	return n, testAddr(1), err
+}
+
+func (c pipePacketConn) WriteTo(b []byte, _ net.Addr) (int, error) {
+	return c.Conn.Write(b)
+}
+
+// newTestPair connects a client to a server inside a synctest bubble. Both
+// sides have exchanged data, so the server regards the client as verified.
+func newTestPair(t *testing.T, cfg Config) (client, server *Conn, closePair func()) {
+	t.Helper()
+	near, far := net.Pipe()
+	ln, err := Listen(context.Background(), pipePacketConn{Conn: far}, cfg)
+	require.NoError(t, err)
+	client, err = Dial(context.Background(), near, cfg)
+	require.NoError(t, err)
+
+	greeting := []byte("hello")
+	_, err = client.Write(greeting)
+	require.NoError(t, err)
+	accepted, err := ln.Accept()
+	require.NoError(t, err)
+	server = accepted.(*Conn)
+	got := make([]byte, len(greeting))
+	_, err = io.ReadFull(server, got)
+	require.NoError(t, err)
+	_, err = server.Write(got)
+	require.NoError(t, err)
+	_, err = io.ReadFull(client, got)
+	require.NoError(t, err)
+	return client, server, func() {
+		client.terminate()
+		_ = ln.Close()
+	}
+}
+
+func randomPayload(size int) []byte {
+	payload := make([]byte, size)
+	_, _ = rand.New(rand.NewSource(1)).Read(payload)
+	return payload
+}
+
+func requireBoundedReadBuffer(t *testing.T, c *Conn) {
+	t.Helper()
+	c.mu.Lock()
+	buffered := len(c.readBuf)
+	c.mu.Unlock()
+	require.LessOrEqual(t, buffered, int(c.cfg.readBuffer())+c.mss)
+}
+
+func TestLargeTransferCompletes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client, server, closePair := newTestPair(t, Config{ReadBuffer: 64 * 1024})
+		defer closePair()
+
+		payload := randomPayload(4 * 1024 * 1024)
+		writeErr := make(chan error, 1)
+		go func() {
+			_, err := client.Write(payload)
+			if err == nil {
+				err = client.Close()
+			}
+			writeErr <- err
+		}()
+
+		got := make([]byte, 0, len(payload))
+		buf := make([]byte, 32*1024)
+		for {
+			// Read only after the sender got as far as it can without a reader.
+			synctest.Wait()
+			requireBoundedReadBuffer(t, server)
+			n, err := server.Read(buf)
+			got = append(got, buf[:n]...)
+			if err == io.EOF {
+				break
+			}
+			require.NoError(t, err)
+		}
+		require.NoError(t, <-writeErr)
+		require.Len(t, got, len(payload))
+		require.True(t, bytes.Equal(payload, got), "the received data differs")
+	})
+}
+
+func TestStalledReaderKeepsConnection(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg := Config{DownlinkCapacity: 1, ReadBuffer: 64 * 1024, WriteBuffer: 256 * 1024}
+		client, server, closePair := newTestPair(t, cfg)
+		defer closePair()
+
+		payload := randomPayload(1024 * 1024)
+		writeErr := make(chan error, 1)
+		go func() {
+			_, err := client.Write(payload)
+			writeErr <- err
+		}()
+
+		// The clock of the bubble moves on; nothing really waits for a minute.
+		time.Sleep(time.Minute)
+		requireBoundedReadBuffer(t, server)
+		select {
+		case err := <-writeErr:
+			t.Fatalf("the writer was not held back: %v", err)
+		default:
+		}
+
+		got := make([]byte, len(payload))
+		_, err := io.ReadFull(server, got)
+		require.NoError(t, err)
+		require.True(t, bytes.Equal(payload, got), "the received data differs")
+		require.NoError(t, <-writeErr)
+	})
+}
+
+func TestCloseWaitsForSlowReader(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg := Config{DownlinkCapacity: 1, ReadBuffer: 64 * 1024}
+		client, server, closePair := newTestPair(t, cfg)
+		defer closePair()
+
+		payload := randomPayload(1024 * 1024)
+		_, err := client.Write(payload)
+		require.NoError(t, err)
+		require.NoError(t, client.Close())
+
+		// 32 KiB per second of the bubble's clock takes about half a minute.
+		got := make([]byte, 0, len(payload))
+		buf := make([]byte, 32*1024)
+		for {
+			time.Sleep(time.Second)
+			n, err := server.Read(buf)
+			got = append(got, buf[:n]...)
+			if err == io.EOF {
+				break
+			}
+			require.NoError(t, err)
+		}
+		require.Len(t, got, len(payload))
+		require.True(t, bytes.Equal(payload, got), "the received data differs")
+	})
 }
 
 func requirePayload(payload []byte, want byte) error {

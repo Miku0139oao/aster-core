@@ -31,6 +31,10 @@ const (
 	Http2NextProtoTLS = "h2"
 )
 
+// maxConsecutiveEmptyFrames bounds how many frames without a payload a single
+// read may skip before the stream is rejected.
+const maxConsecutiveEmptyFrames = 1024
+
 var (
 	ErrInvalidLength = errors.New("invalid length")
 	ErrSmallBuffer   = errors.New("buffer too small")
@@ -103,37 +107,50 @@ func (g *Conn) Read(b []byte) (n int, err error) {
 }
 
 func (g *Conn) read(b []byte) (n int, err error) {
-	for {
-		if g.remain > 0 {
-			size := g.remain
-			if len(b) < size {
-				size = len(b)
-			}
-
-			n, err = g.reader.Read(b[:size])
-			g.remain -= n
-			return
+	if g.remain == 0 {
+		if err = g.nextFrame(); err != nil {
+			return 0, err
 		}
+	}
 
-		// 0x00 grpclength(uint32) 0x0A uleb128 payload
-		var discard [6]byte
-		_, err = io.ReadFull(g.reader, discard[:])
-		if err != nil {
+	size := g.remain
+	if len(b) < size {
+		size = len(b)
+	}
+
+	n, err = g.reader.Read(b[:size])
+	g.remain -= n
+	return
+}
+
+// nextFrame reads frame headers until it finds a frame with a payload and
+// stores the payload length in g.remain.
+func (g *Conn) nextFrame() error {
+	// 0x00 grpclength(uint32) 0x0A uleb128 payload
+	var discard [6]byte
+	for range maxConsecutiveEmptyFrames {
+		if _, err := io.ReadFull(g.reader, discard[:]); err != nil {
 			if err == io.ErrUnexpectedEOF {
 				err = io.EOF
 			}
-			return 0, err
+			return err
 		}
 
 		protobufPayloadLen, err := ReadUVariant(g.reader)
 		if err != nil {
-			return 0, ErrInvalidLength
+			return ErrInvalidLength
 		}
-		if protobufPayloadLen > math.MaxInt {
-			return 0, ErrInvalidLength
+		// Compare before the conversion: larger values do not fit in an int on
+		// every platform.
+		if protobufPayloadLen > math.MaxInt32 {
+			return ErrInvalidLength
 		}
-		g.remain = int(protobufPayloadLen)
+		if protobufPayloadLen > 0 {
+			g.remain = int(protobufPayloadLen)
+			return nil
+		}
 	}
+	return ErrInvalidLength
 }
 
 func (g *Conn) Write(b []byte) (n int, err error) {
@@ -344,7 +361,7 @@ func (t *Transport) Dial() (net.Conn, error) {
 	}
 	path := ServiceNameToPath(serviceName)
 
-	reader, writer := io.Pipe()
+	reader, writer := httputils.NewUploadPipe()
 
 	header := defaultHeader.Clone()
 	if t.cfg.UserAgent != "" {

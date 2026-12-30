@@ -16,7 +16,7 @@ type ShadowQuicJLSUpstream struct {
 	SNI              string `yaml:"sni" json:"sni,omitempty"`
 	Proxy            string `yaml:"proxy" json:"proxy,omitempty"`
 	RateLimit        uint64 `yaml:"rate-limit" json:"rate-limit,omitempty"`
-	QUICVersionProbe bool   `yaml:"quic-version-probe" json:"quic-version-probe,omitempty"`
+	QUICVersionProbe bool   `yaml:"quic-version-probe" json:"quic-version-probe,omitempty"` // accepted for old configurations, has no effect
 }
 
 type ShadowQuicServer struct {

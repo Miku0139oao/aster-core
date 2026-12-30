@@ -116,6 +116,8 @@ type XHTTPOptions struct {
 	ScMinPostsIntervalMs string                 `proxy:"sc-min-posts-interval-ms,omitempty"`
 	ReuseSettings        *XHTTPReuseSettings    `proxy:"reuse-settings,omitempty"` // aka XMUX
 	DownloadSettings     *XHTTPDownloadSettings `proxy:"download-settings,omitempty"`
+	// MaxReceiveBufferPerStream is the HTTP/2 stream receive window in bytes, 0 uses the default of the HTTP/2 library.
+	MaxReceiveBufferPerStream int `proxy:"max-receive-buffer-per-stream,omitempty"`
 }
 
 type XHTTPReuseSettings struct {
@@ -133,6 +135,8 @@ type XHTTPDownloadSettings struct {
 	Host          *string             `proxy:"host,omitempty"`
 	Headers       *map[string]string  `proxy:"headers,omitempty"`
 	ReuseSettings *XHTTPReuseSettings `proxy:"reuse-settings,omitempty"` // aka XMUX
+	// MaxReceiveBufferPerStream inherits the upload value when it is nil, an explicit 0 uses the default of the HTTP/2 library.
+	MaxReceiveBufferPerStream *int `proxy:"max-receive-buffer-per-stream,omitempty"`
 	// proxy part
 	Server            *string           `proxy:"server,omitempty"`
 	Port              *int              `proxy:"port,omitempty"`
@@ -150,6 +154,16 @@ type XHTTPDownloadSettings struct {
 	PrivateKey        *string           `proxy:"private-key,omitempty"`
 	ServerName        *string           `proxy:"servername,omitempty"`
 	ClientFingerprint *string           `proxy:"client-fingerprint,omitempty"`
+}
+
+// maxXHTTPReceiveBuffer is the largest flow control window allowed by HTTP/2.
+const maxXHTTPReceiveBuffer = 1<<31 - 1
+
+func checkXHTTPReceiveBuffer(field string, size int) error {
+	if size < 0 || int64(size) > maxXHTTPReceiveBuffer {
+		return fmt.Errorf("xhttp %s must be between 0 and %d, got %d", field, maxXHTTPReceiveBuffer, size)
+	}
+	return nil
 }
 
 func (v *Vless) StreamConnContext(ctx context.Context, c net.Conn, metadata *C.Metadata) (_ net.Conn, err error) {
@@ -632,6 +646,11 @@ func NewVless(option VlessOption) (*Vless, error) {
 		}
 		requestHost = normalizeXHTTPHost(requestHost)
 
+		h2ReceiveWindow := v.option.XHTTPOpts.MaxReceiveBufferPerStream
+		if err = checkXHTTPReceiveBuffer("max-receive-buffer-per-stream", h2ReceiveWindow); err != nil {
+			return nil, err
+		}
+
 		var hKeepAlivePeriod time.Duration
 
 		var reuseCfg *xhttp.ReuseConfig
@@ -721,6 +740,7 @@ func NewVless(option VlessOption) (*Vless, error) {
 				},
 				v.option.ALPN,
 				hKeepAlivePeriod,
+				h2ReceiveWindow,
 			)
 		}
 		var makeDownloadTransport func() http.RoundTripper
@@ -813,6 +833,11 @@ func NewVless(option VlessOption) (*Vless, error) {
 			downloadHost = normalizeXHTTPHost(downloadHost)
 
 			downloadHKeepAlivePeriod := hKeepAlivePeriod
+
+			downloadH2ReceiveWindow := lo.FromPtrOr(ds.MaxReceiveBufferPerStream, h2ReceiveWindow)
+			if err = checkXHTTPReceiveBuffer("download-settings.max-receive-buffer-per-stream", downloadH2ReceiveWindow); err != nil {
+				return nil, err
+			}
 
 			downloadCfg := *cfg // make a copy
 			downloadCfg.Host = downloadHost
@@ -910,6 +935,7 @@ func NewVless(option VlessOption) (*Vless, error) {
 					},
 					downloadALPN,
 					downloadHKeepAlivePeriod,
+					downloadH2ReceiveWindow,
 				)
 			}
 		}

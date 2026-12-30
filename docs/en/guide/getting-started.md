@@ -6,23 +6,27 @@ This page is a short launch reference. To go from a release, the first remote no
 
 ## Requirements
 
-- Go 1.27.4 or newer when building from source.
+- Go 1.27.5 or newer when building from source.
 - Ordinary HTTP/SOCKS use does not need root.
 - TUN, TProxy, Redir, iptables, or low ports may need root, capabilities, or platform privileges.
 - `with_gvisor` is the standard tag for official releases.
 
 ## Get Aster Core
 
-### GitHub Releases
+Pick the file for your operating system and CPU architecture on [Downloads](/en/downloads). Only the rolling prerelease [`Prerelease-main`](https://github.com/Miku0139oao/aster-core/releases/tag/Prerelease-main) exists so far; no official numbered `v*` release has been published. On older x86-64 CPUs, prefer `amd64-v1`.
 
-From [Releases](https://github.com/Miku0139oao/aster-core/releases), pick the operating system and CPU architecture. On older x86-64 CPUs, prefer `amd64-v1` or `amd64-compatible`.
-
-Check the checksum published with the release, then make the binary executable:
+Unix-like binaries are `.gz` files named `aster-core-<os>-<arch>-alpha-main-<sha7>.gz`. Put the binary asset and [`checksums.txt`](https://github.com/Miku0139oao/aster-core/releases/download/Prerelease-main/checksums.txt) from the same release in one directory. Check the compressed file first, then decompress it and make it executable:
 
 ```sh
+sha256sum --check --ignore-missing checksums.txt
+gzip -dc ./aster-core-OS-ARCH-alpha-main-SHA7.gz > ./aster-core
 chmod +x aster-core
 ./aster-core -v
 ```
+
+`checksums.txt` lists the whole release. When you download a single asset, `--ignore-missing` skips the files you do not have but still verifies the one in the current directory.
+
+Windows assets are `.zip` files. The extracted file is `aster-core-windows-<arch>.exe`; rename it to `aster-core.exe`, then run `.\aster-core.exe -v`. The asset suffix follows `version.txt` in the release. Do not change it to a tag that does not exist on that release page.
 
 ### Build from source
 
@@ -86,7 +90,7 @@ On success you will see:
 configuration file ... test is successful
 ```
 
-`-t` only parses and validates. It does not keep listeners running.
+`-t` only parses and validates. It does not start listeners or create a configuration file; a missing file exits with code 1. See [Check a configuration](/en/reference/cli#check-a-configuration) for more options.
 
 ## Start
 

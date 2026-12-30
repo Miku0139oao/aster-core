@@ -602,6 +602,8 @@ sudo journalctl -u aster-core.service --since '-5 minutes' --no-pager
 
 Package 模式把第一段換成 `/usr/bin/aster-core -d /etc/mihomo -t`。
 
+套件與部署教學的 unit 在 `systemctl reload` 時會先跑一次 `-t`，沒通過就不會通知核心，服務繼續用原本的設定執行，原因寫在 journal。檢查期間的 `can't open cache file` 警告是因為執行中的核心正在使用 `cache.db`，可以忽略。Journal 出現 `Configuration is valid but could not be applied` 時，表示設定沒有錯，但有部分內容套用失敗，請依訊息附上的原因處理。
+
 若啟動來源是 `--config '<base64>'` 或 `-f -`，SIGHUP 只能重新套用原始 bytes，不能從磁碟取得新內容。生產部署要支援檔案 reload，應使用正常 `-f /absolute/config.yaml`。
 
 只有 AnyTLS password 等 managed credential 可由 Aster API 即時更新。REALITY private key、SNI、short ID、listener port 等 transport 設定仍由 YAML reload 管理。

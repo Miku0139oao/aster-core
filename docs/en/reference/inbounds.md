@@ -75,6 +75,38 @@ port: 401-429,501-503
 | `sudoku` | Sudoku server | TCP |
 | `trusttunnel` | TrustTunnel server | QUIC |
 
+## Handshake deadlines and limits
+
+These values are fixed and have no configuration keys. A connection is no longer subject to the handshake deadline once it has authenticated. See [Safety limits and timeouts](/en/reference/configuration#safety-limits-and-timeouts) for the complete table.
+
+| Inbound | What has to happen within 15 seconds |
+| --- | --- |
+| HTTP, mixed | The first accepted request arrives; retrying after a rejection does not restart the clock |
+| SOCKS, Snell, Shadowsocks | The client authenticates and sends the target address; progress does not restart the clock |
+| Trojan, VMess, VLESS | The handshake completes (including `decryption` for VLESS) and the request header of the protocol arrives |
+| TrustTunnel (TCP) | The handshake completes and the client authenticates; does not apply to QUIC (HTTP/3) |
+| ShadowTLS, RESTLS, JLS, REALITY, TLSMirror | The complete ClientHello arrives |
+
+- **WebSocket, gRPC, XHTTP:** the 15 seconds are counted twice: from the connection to the first request, and from the established transport to the end of the protocol's request header. The headers of each HTTP/1.1 request must arrive within 10 seconds, and the body of a rejected request within 15 seconds.
+- **mixed:** waiting for the first byte and the protocol handshake that follows each get their own 15 seconds.
+- **VMess over mKCP or Mekya:** mKCP's own 10-second authentication deadline comes first.
+- **Snell connection reuse:** only the first request is subject to the deadline; waiting between requests is not limited.
+- **TrustTunnel:** a 30-second idle timeout still applies when no request is in progress.
+- **Camouflage sites:** with RESTLS, JLS, REALITY, or TLSMirror, connections that are not TLS are forwarded to the camouflage site and are not subject to the deadline. ShadowTLS has to receive a complete record before it forwards. The deadline ends with the ClientHello; later handshake steps and forwarded connections have no time limit.
+
+Size limits:
+
+- HTTP and mixed inbounds accept up to 1 MiB of headers per request (request line plus all headers). Larger requests get 431 and the connection is closed. Bodies and data after CONNECT do not count.
+- simple-obfs `http`: the first request may have up to 64 KiB of headers and 64 KiB of body; the connection is closed beyond that.
+- TLSMirror connection enrolment: 4 KiB each for the request and the response (a larger request gets 413, other read errors get 400), with limits of 10 seconds for headers, 30 seconds for a whole request, and 30 seconds idle.
+- gRPC transport (inbound and outbound): at most 1,024 consecutive empty frames, and at most 2^31−1 bytes of data in a single frame. A connection that exceeds either limit ends.
+
+## ShadowQUIC listener
+
+`quic-versions` selects the accepted QUIC versions, `v1` and `v2`; the default is `[v1]`. Connections that use any other version are forwarded to the camouflage upstream.
+
+`jls-upstream.quic-version-probe` is deprecated: it is still accepted but ignored.
+
 ## VLESS listener
 
 ```yaml
@@ -108,6 +140,8 @@ Security options:
 - VLESS `decryption`
 
 If `allow-insecure` is not `true`, at least one valid security/decryption must be configured.
+
+When `uplink-data-placement` in `xhttp-config` is `header` or `cookie`, a request may contain up to 16,384 header values; otherwise the limit is 500. The headers of a request are limited to 1 MiB in total. With `cookie`, a request may contain at most 3,000 cookies, so do not choose a very small `uplink-chunk-size`. None of these limits can be configured.
 
 ### REALITY
 
@@ -189,5 +223,11 @@ At startup, YAML users are taken into Aster state. Later API changes are persist
 | TProxy TCP | Mainly Linux |
 | TProxy UDP | Linux |
 | Automatic iptables | Linux; cannot be enabled together with TUN |
+
+Automatic iptables (`iptables.enable: true`) only works on Linux and needs a `tproxy-port` other than 0:
+
+- `iptables.dns-redirect` is on by default and needs `dns.enable: true` and a `dns.listen` in the form `IP:port`, for example `0.0.0.0:1053`. Set it to `false` if you do not need it.
+- `iptables.inbound-interface` defaults to `lo`, and an empty value also means `lo`. A name has 1 to 15 bytes, contains no spaces, slashes, or control characters, does not start with `-`, and is not `.` or `..`.
+- If applying the rules fails during a reload, the core keeps running without automatic iptables rules until the next successful reload.
 
 Always test TCP, UDP, DNS hijack, IPv4, IPv6, and local traffic loops separately for transparent proxy.

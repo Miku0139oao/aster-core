@@ -286,6 +286,35 @@ func TestGetOrCreateDeleteRecreateKeepsSizeNonNegative(t *testing.T) {
 	}
 }
 
+func TestGetOrCreateExistingFlowDoesNotAllocate(t *testing.T) {
+	table := New()
+	cached := C.UDPNatKey{AddrPort: netip.MustParseAddrPort("192.0.2.8:34567"), IngressType: C.TPROXY, IngressName: "in"}
+	// The second flow shares the cache slot of the first one, so it is found
+	// through the mapping.
+	uncached := collidingNatKey(t, cached)
+	for _, flow := range []struct {
+		name string
+		key  C.UDPNatKey
+	}{{"cached", cached}, {"uncached", uncached}} {
+		sender := &benchmarkPacketSender{}
+		maker := func() C.PacketSender { return sender }
+		if _, loaded, admitted := table.GetOrCreate(flow.key, maker); loaded || !admitted {
+			t.Fatalf("failed to create the %s flow", flow.name)
+		}
+		if allocs := testing.AllocsPerRun(1000, func() {
+			if got, loaded, admitted := table.GetOrCreate(flow.key, maker); !loaded || !admitted || got != sender {
+				t.Fatalf("the %s flow was not found", flow.name)
+			}
+		}); allocs != 0 {
+			t.Errorf("finding the %s flow allocates %v times", flow.name, allocs)
+		}
+	}
+	if hit := table.hits[natCacheSlot(cached)].Load(); hit == nil || hit.key != cached {
+		t.Error("the first flow does not own the shared cache slot")
+	}
+	assertLiveHitsMatchMapping(t, table)
+}
+
 func assertLiveHitsMatchMapping(t *testing.T, table *Table) {
 	t.Helper()
 	for i := range table.hits {

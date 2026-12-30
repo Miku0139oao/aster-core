@@ -9,6 +9,7 @@ import (
 	asterManager "github.com/Miku0139oao/aster-core/component/aster"
 	C "github.com/Miku0139oao/aster-core/constant"
 	"github.com/Miku0139oao/aster-core/listener"
+	"github.com/Miku0139oao/aster-core/log"
 
 	"github.com/metacubex/http"
 	"github.com/metacubex/http/httptest"
@@ -228,17 +229,123 @@ func TestAsterUserCRUDAndCredentialRedaction(t *testing.T) {
 }
 
 func TestAsterMutationRejectsNonPositiveRevision(t *testing.T) {
-	setupAsterRouteTest(t)
+	managed := setupAsterRouteTest(t)
 	handler := router(false, "", "", Cors{}, asterRoutePolicy{adminAllowed: true})
+	records, err := asterManager.Default.ListUserRecords(managed.name)
+	require.NoError(t, err)
+	require.Len(t, records, 1)
+	userPath := "/api/admin/users/" + records[0].User.ID
 
-	request := httptest.NewRequest("POST", "http://controller.example/api/admin/users", bytes.NewBufferString(`{"inbound":"vless-in","name":"invalid"}`))
-	request.Header.Set("Authorization", "Bearer 0123456789abcdef0123456789abcdef")
-	request.Header.Set("Content-Type", "application/json")
-	response := httptest.NewRecorder()
-	handler.ServeHTTP(response, request)
+	for _, revision := range []string{"0", "-1"} {
+		for _, test := range []struct{ method, path, body string }{
+			{"POST", "/api/admin/users", `{"inbound":"vless-in","name":"invalid","revision":` + revision + `}`},
+			{"PUT", userPath, `{"name":"invalid","revision":` + revision + `}`},
+			{"DELETE", userPath + "?revision=" + revision, ""},
+			{"POST", userPath + "/reset-traffic", `{"revision":` + revision + `}`},
+			{"POST", userPath + "/rotate-subscription", `{"revision":` + revision + `}`},
+		} {
+			response := serveAsterAdmin(handler, test.method, test.path, test.body)
 
-	require.Equal(t, 400, response.Code)
-	require.Contains(t, response.Body.String(), "revision must be a positive integer")
+			require.Equal(t, 400, response.Code, "%s %s", test.method, test.path)
+			require.Contains(t, response.Body.String(), "revision must be a positive integer")
+		}
+	}
+	_, revision, err := asterManager.Default.GetUser(records[0].User.ID)
+	require.NoError(t, err)
+	require.Equal(t, records[0].Revision, revision)
+}
+
+func TestAsterUpdateAndDeleteRequireRevision(t *testing.T) {
+	managed := setupAsterRouteTest(t)
+	handler := router(false, "", "", Cors{}, asterRoutePolicy{adminAllowed: true})
+	records, err := asterManager.Default.ListUserRecords(managed.name)
+	require.NoError(t, err)
+	require.Len(t, records, 1)
+	userPath := "/api/admin/users/" + records[0].User.ID
+
+	for _, test := range []struct{ method, body string }{
+		{"PUT", `{"name":"renamed"}`},
+		{"PUT", `{"name":"renamed","revision":null}`},
+		{"DELETE", ""},
+	} {
+		response := serveAsterAdmin(handler, test.method, userPath, test.body)
+		require.Equal(t, 400, response.Code)
+		require.Contains(t, response.Body.String(), "read it from GET /api/admin/inbounds")
+	}
+	user, revision, err := asterManager.Default.GetUser(records[0].User.ID)
+	require.NoError(t, err)
+	require.Equal(t, records[0].Revision, revision)
+	require.Equal(t, "legacy", user.Name)
+}
+
+// captureAsterLog returns the warnings and errors logged while run executes.
+func captureAsterLog(t *testing.T, run func()) []string {
+	t.Helper()
+	level := log.Level()
+	log.SetLevel(log.WARNING)
+	defer log.SetLevel(level)
+	marker := "start of " + t.Name()
+	log.Warnln("%s", marker)
+	run()
+	entries := log.Recent()
+	for start := len(entries) - 1; start >= 0; start-- {
+		if entries[start].Message != marker {
+			continue
+		}
+		messages := make([]string, 0, len(entries)-start-1)
+		for _, entry := range entries[start+1:] {
+			messages = append(messages, entry.Message)
+		}
+		return messages
+	}
+	require.FailNow(t, "the start marker is missing from the log")
+	return nil
+}
+
+func TestAsterAdminUnavailableWarnsOnce(t *testing.T) {
+	requestAdmin := func(handler http.Handler) {
+		response := serveAsterAdmin(handler, "GET", "/api/admin/users", "")
+		require.Equal(t, 404, response.Code)
+		require.JSONEq(t, `{"message":"Resource not found"}`, response.Body.String())
+	}
+	countWarnings := func(run func()) int {
+		count := 0
+		for _, message := range captureAsterLog(t, run) {
+			if message == asterAdminUnavailableWarning {
+				count++
+			}
+		}
+		return count
+	}
+
+	var early http.Handler
+	require.Zero(t, countWarnings(func() {
+		early = router(false, "", "", Cors{}, asterRoutePolicy{})
+		requestAdmin(early)
+	}), "Aster is disabled")
+
+	setupAsterRouteTest(t)
+	require.Equal(t, 1, countWarnings(func() {
+		requestAdmin(early)
+		requestAdmin(early)
+	}), "Aster was enabled after the router was built")
+	require.Equal(t, 1, countWarnings(func() {
+		handler := router(false, "", "", Cors{}, asterRoutePolicy{})
+		requestAdmin(handler)
+		requestAdmin(handler)
+	}), "Aster was enabled before the router was built")
+	require.Zero(t, countWarnings(func() {
+		handler := router(false, "", "", Cors{}, asterRoutePolicy{adminAllowed: true})
+		require.Equal(t, 200, serveAsterAdmin(handler, "GET", "/api/admin/users", "").Code)
+	}), "the admin API is available")
+}
+
+func TestAsterAdminReportsDisabledAsJSON(t *testing.T) {
+	handler := router(false, "", "", Cors{}, asterRoutePolicy{adminAllowed: true})
+	response := serveAsterAdmin(handler, "GET", "/api/admin/overview", "")
+	require.Equal(t, 404, response.Code)
+	require.JSONEq(t, `{"message":"Resource not found"}`, response.Body.String())
+	require.Equal(t, "no-store", response.Header().Get("Cache-Control"))
 }
 
 func TestAsterMutationRejectsOversizedBodyWith413(t *testing.T) {

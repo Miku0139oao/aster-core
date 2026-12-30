@@ -1,0 +1,71 @@
+name: Security
+on:
+  schedule:
+    - cron: "23 3 * * 1"
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ["go.mod", "go.sum", ".github/workflows/security.yml"]
+  pull_request:
+    paths: ["go.mod", "go.sum", ".github/workflows/security.yml"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: "security-${{ github.ref }}"
+  cancel-in-progress: true
+
+jobs:
+  govulncheck:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        goos: [linux, windows, darwin] # platform files call different packages
+    env:
+      GOTOOLCHAIN: local
+      CGO_ENABLED: 0
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-go-cached
+        with:
+          scope: govulncheck-${{ matrix.goos }}
+
+      - name: Install govulncheck
+        run: go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
+
+      # Exit code 3 means a vulnerable symbol is reachable from this code.
+      - name: govulncheck
+        env:
+          GOOS: ${{ matrix.goos }}
+        run: govulncheck -tags with_gvisor ./...
+
+  # The Go vulnerability database does not know the metacubex forks (quic-go,
+  # utls, gvisor, tailscale ...), so govulncheck stays silent about them. List
+  # the ones where upstream has moved on; information only, never fails.
+  fork-drift:
+    if: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Compare metacubex modules with mihomo Alpha
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 -o upstream.mod https://raw.githubusercontent.com/MetaCubeX/mihomo/Alpha/go.mod
+          versions() { grep -oE 'github\.com/metacubex/[^ ]+ v[^ ]+' "$1" | LC_ALL=C sort -u; }
+          versions go.mod > ours.txt
+          versions upstream.mod > theirs.txt
+          {
+            echo '| module | aster-core | mihomo Alpha |'
+            echo '| --- | --- | --- |'
+            LC_ALL=C join ours.txt theirs.txt | awk '$2 != $3 { printf "| %s | %s | %s |\n", $1, $2, $3 }'
+          } >> "$GITHUB_STEP_SUMMARY"

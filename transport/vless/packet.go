@@ -60,14 +60,15 @@ func (c *PacketConn) ReadFrom(b []byte) (int, net.Addr, error) {
 	if err != nil {
 		return 0, nil, err
 	}
-	if len(b) < int(length) {
-		if _, err = io.CopyN(io.Discard, c.Conn, int64(length)); err != nil {
-			_ = c.Conn.Close()
-			return 0, nil, err
-		}
-		return 0, nil, io.ErrShortBuffer
+	if len(b) > int(length) {
+		b = b[:length]
 	}
-	n, err := io.ReadFull(c.Conn, b[:length])
+	n, err := io.ReadFull(c.Conn, b)
+	if err == nil && n < int(length) {
+		// Like a UDP socket, truncate a packet that does not fit and drop the
+		// rest, so that the next read starts at a packet boundary.
+		_, err = io.CopyN(io.Discard, c.Conn, int64(length)-int64(n))
+	}
 	if err != nil {
 		_ = c.Conn.Close()
 	}

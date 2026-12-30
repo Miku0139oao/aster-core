@@ -76,7 +76,7 @@ func TestWritePingUsesCompLzoFraming(t *testing.T) {
 	clientIO, serverIO := newMemoryPacketPair()
 	client := &Client{
 		config:   &ClientConfig{CompLZO: CompLzoYes},
-		mux:      NewPacketMux(clientIO),
+		mux:      NewPacketMux(memoryTransport{clientIO}),
 		data:     sender,
 		writeSem: semaphore.NewWeighted(1),
 	}

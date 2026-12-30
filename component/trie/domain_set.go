@@ -5,7 +5,7 @@ package trie
 
 import (
 	"math/bits"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"unicode/utf8"
@@ -45,52 +45,67 @@ var asciiLower = func() (table [256]byte) {
 	return table
 }()
 
-type qElt struct{ s, e, col int }
+// qElt is a node waiting to be written: the keys in [s, e) share its prefix.
+type qElt struct{ s, e int }
 
 // NewDomainSet creates a new *DomainSet struct, from a DomainTrie.
 func (t *DomainTrie[T]) NewDomainSet() *DomainSet {
-	reserveDomains := make([]string, 0)
-	t.Foreach(func(domain string, data T) bool {
+	keys := make([]string, 0)
+	t.Foreach(func(domain string, _ T) bool {
 		if domain[0] == domainStepByte {
 			// Suffix-only patterns need an explicit '+' wildcard marker in
 			// the internal key; a leading dot alone is only a label separator.
 			domain = complexWildcard + domain
 		}
-		reserveDomains = append(reserveDomains, utils.Reverse(domain))
+		keys = append(keys, utils.Reverse(domain))
 		return true
 	})
-	// ensure that the same prefix is continuous
-	// and according to the ascending sequence of length
-	sort.Strings(reserveDomains)
-	keys := reserveDomains
+	return buildDomainSet(keys)
+}
+
+// buildDomainSet indexes reversed patterns, or returns nil when there are none.
+// The order of keys does not matter and they may repeat. It takes ownership of
+// keys and reorders them.
+func buildDomainSet(keys []string) *DomainSet {
 	if len(keys) == 0 {
 		return nil
 	}
+	// ensure that the same prefix is continuous
+	// and according to the ascending sequence of length
+	slices.Sort(keys)
+	// A node consumes a single terminal key, so every key has to be unique.
+	keys = slices.Compact(keys)
+
 	ss := &DomainSet{}
-	lIdx := 0
+	nodeID, lIdx := 0, 0
 
-	queue := []qElt{{0, len(keys), 0}}
-	for i := 0; i < len(queue); i++ {
-		elt := queue[i]
-		if elt.col == len(keys[elt.s]) {
-			elt.s++
-			// a leaf node
-			setBit(&ss.leaves, i, 1)
-		}
-
-		for j := elt.s; j < elt.e; {
-
-			frm := j
-
-			for ; j < elt.e && keys[j][elt.col] == keys[frm][elt.col]; j++ {
+	// Nodes are written level by level. Only the current and the next level are
+	// kept, and neither can hold more nodes than there are keys.
+	queue := make([]qElt, 1, len(keys))
+	queue[0] = qElt{0, len(keys)}
+	next := make([]qElt, 0, len(keys))
+	for col := 0; len(queue) > 0; col++ {
+		for _, elt := range queue {
+			if col == len(keys[elt.s]) {
+				elt.s++
+				// a leaf node
+				setBit(&ss.leaves, nodeID, 1)
 			}
-			queue = append(queue, qElt{frm, j, elt.col + 1})
-			ss.labels = append(ss.labels, keys[frm][elt.col])
-			setBit(&ss.labelBitmap, lIdx, 0)
+
+			for j := elt.s; j < elt.e; {
+				frm := j
+				for ; j < elt.e && keys[j][col] == keys[frm][col]; j++ {
+				}
+				next = append(next, qElt{frm, j})
+				ss.labels = append(ss.labels, keys[frm][col])
+				setBit(&ss.labelBitmap, lIdx, 0)
+				lIdx++
+			}
+			setBit(&ss.labelBitmap, lIdx, 1)
 			lIdx++
+			nodeID++
 		}
-		setBit(&ss.labelBitmap, lIdx, 1)
-		lIdx++
+		queue, next = next, queue[:0]
 	}
 
 	ss.init()

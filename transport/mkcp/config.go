@@ -18,11 +18,12 @@ type Config struct {
 	Header           string
 }
 
+// mtu and tti clamp values outside the supported range instead of rejecting the
+// configuration, so that a proxy or listener with an odd value still works.
 const (
 	defaultMTU = 1350
 	maxMTU     = 65500
 	defaultTTI = 50
-	maxTTI     = 1000
 )
 
 func (c Config) mtu() uint32 {
@@ -39,18 +40,11 @@ func (c Config) tti() uint32 {
 	if c.TTI == 0 {
 		return defaultTTI
 	}
-	if c.TTI > maxTTI {
-		return maxTTI
-	}
-	return c.TTI
+	return min(max(c.TTI, minTTI), maxTTI)
 }
 
 func (c Config) ticksPerSecond() uint32 {
-	ticks := 1000 / c.tti()
-	if ticks == 0 {
-		ticks = 1
-	}
-	return ticks
+	return 1000 / c.tti() // at least 1, see maxTTI
 }
 
 func (c Config) uplinkCapacity() uint32 {

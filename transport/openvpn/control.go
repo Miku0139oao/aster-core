@@ -4,94 +4,95 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
-	"net"
+	"maps"
+	"slices"
 	"sync"
 	"time"
-
-	"github.com/Miku0139oao/aster-core/common/pool"
 )
 
 // controlRecvWindow bounds how far ahead of the expected reliable MessageID
 // out-of-order control packets may be buffered.
 const controlRecvWindow = uint32(64)
 
+// maxTLSControlPayload keeps a control datagram below OpenVPN's default
+// control MTU (1250) even with tls-auth/tls-crypt and piggybacked ACKs.
+const maxTLSControlPayload = 1100
+
 const (
-	// controlReplayWindow is the sliding window for the long-form control
-	// channel packet ID (tls-auth / tls-crypt), matching OpenVPN's default
-	// --replay-window sequence backtrack of 64.
-	controlReplayWindow = 64
-	// controlReplayTimeTolerance bounds how far the timestamp of the first
-	// authenticated control packet may deviate from the local clock. OpenVPN
-	// keeps the timestamp constant for the lifetime of a TLS session, so it is
-	// only useful as a freshness check at session start (rejecting captured
-	// packets replayed from an older session).
+	// maxControlPacketAcks and maxAckPacketAcks are how many acknowledgements
+	// one packet carries: with a message, and in a P_ACK_V1. OpenVPN uses the
+	// same limits.
+	maxControlPacketAcks = 4
+	maxAckPacketAcks     = 8
+
+	// controlReplaySize is how far behind the newest packet ID a protected
+	// control packet may arrive, and controlReplayMaxDelay for how long. They
+	// match OpenVPN's default --replay-window.
+	controlReplaySize     = 64
+	controlReplayMaxDelay = 15 * time.Second
+
+	// controlReplayTimeTolerance is how much earlier than our own session the
+	// session of the server may have started. See isStaleLocked.
 	controlReplayTimeTolerance = 5 * time.Minute
-	// maxPendingControlMessages bounds the unacknowledged control packets
-	// retained for retransmission in one key epoch.
+
+	// maxPendingControlMessages bounds the unacknowledged messages that are kept
+	// for retransmission in one key epoch.
 	maxPendingControlMessages = 256
 )
 
 var errControlPendingLimit = errors.New("too many unacknowledged openvpn control packets")
 
-// controlReplayState is the long-form packet ID replay state for inbound
-// control packets protected by tls-auth or tls-crypt. Like OpenVPN's
-// tls_wrap packet_id state it lasts for the whole TLS session (it is not reset
-// by soft resets, which reuse the same tls_session).
-type controlReplayState struct {
-	initialized bool
-	unixTime    uint32
-	highest     uint32
-	window      uint64
-}
-
-type PacketIO interface {
-	ReadPacket(ctx context.Context) ([]byte, error)
-	WritePacket(ctx context.Context, packet []byte) error
-	Close() error
-	LocalAddr() net.Addr
-	RemoteAddr() net.Addr
-}
-
 type ControlChannel struct {
-	io     PacketIO
+	io     ControlIO
 	crypt  ControlCryptor
 	clock  func() time.Time
 	keyID  uint8
 	local  SessionID
 	remote SessionID
 
-	mu            sync.Mutex
-	sendPacketID  uint32
-	sendTime      uint32
-	sendMessage   uint32
-	recvMessage   uint32
-	ackPending    []uint32
-	pending       map[uint32]*ControlPacket
-	recvPending   map[uint32]*ControlPacket
+	mu           sync.Mutex
+	sendPacketID uint32
+	// sendPacketTime is the time of the first packet. All packets carry it,
+	// because a receiver drops a packet with an earlier time than the last one,
+	// which would happen to reordered packets.
+	sendPacketTime uint32
+	sendMessage    uint32
+	recvMessage    uint32
+	ackPending     []uint32
+	pending        map[uint32]*ControlPacket
+	recvPending    map[uint32]*ControlPacket
+	// answered is the session that acknowledged a message of ours before remote
+	// was known.
+	answered SessionID
+	// replay covers the whole session. A new key epoch does not reset the packet
+	// IDs of tls-auth and tls-crypt.
+	replay controlReplayWindow
+	// pendingSoftReset is a server soft reset for the next key epoch that
+	// arrived while the current epoch was still negotiating. waitForSoftReset
+	// consumes it.
+	pendingSoftReset *ControlPacket
+	// parkedTLS holds same-epoch P_CONTROL_V1 payloads that were read while
+	// waiting for a soft reset. ReadAll drains them in arrival order.
+	parkedTLS     [][]byte
 	readDeadline  time.Time
 	writeDeadline time.Time
-
-	// replay holds the tls-auth/tls-crypt packet ID replay state of the
-	// inbound direction.
-	replay controlReplayState
-
-	// softResetRecv records a server-initiated soft reset consumed by the
-	// watch path. Its reliable MessageID is the first message of the new key
-	// epoch and must be acknowledged when the reply soft reset is sent.
-	softResetRecv  bool
-	softResetKeyID uint8
-	softResetMsgID uint32
+	// deadlineMoved ends when readDeadline changes, which makes a waiting read
+	// start over with the new deadline.
+	deadlineMoved context.Context
+	moveDeadline  context.CancelFunc
 }
 
-func NewControlChannel(io PacketIO, crypt ControlCryptor, local SessionID) *ControlChannel {
+func NewControlChannel(io ControlIO, crypt ControlCryptor, local SessionID) *ControlChannel {
+	deadlineMoved, moveDeadline := context.WithCancel(context.Background())
 	return &ControlChannel{
-		io:          io,
-		crypt:       crypt,
-		clock:       time.Now,
-		local:       local,
-		pending:     make(map[uint32]*ControlPacket),
-		recvPending: make(map[uint32]*ControlPacket),
+		io:            io,
+		crypt:         crypt,
+		clock:         time.Now,
+		local:         local,
+		pending:       make(map[uint32]*ControlPacket),
+		recvPending:   make(map[uint32]*ControlPacket),
+		deadlineMoved: deadlineMoved,
+		moveDeadline:  moveDeadline,
 	}
 }
 
@@ -120,75 +121,6 @@ func (c *ControlChannel) SendReset(ctx context.Context) error {
 	return err
 }
 
-// KeyID returns the current control-channel key epoch. Data packets must be
-// labeled with the epoch their keys were derived under, so the data channel
-// must be rebuilt with whatever this returns after a soft reset.
-func (c *ControlChannel) KeyID() uint8 {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.keyID
-}
-
-// errSoftResetSameEpoch is returned when a soft reset would not move the
-// control channel to a new key epoch.
-var errSoftResetSameEpoch = errors.New("soft reset key epoch equals current epoch")
-
-// nextSoftResetKeyID returns the key epoch that follows keyID for a rekey soft
-// reset. OpenVPN's key_state_init increments session->key_id modulo 8 but skips
-// 0, so rekey epochs cycle 1..7 and then restart at 1; key id 0 is only used for
-// the initial key epoch.
-func nextSoftResetKeyID(keyID uint8) uint8 {
-	next := (keyID + 1) & KeyIDMask
-	if next == 0 {
-		next = 1
-	}
-	return next
-}
-
-// SendSoftReset sends a P_CONTROL_SOFT_RESET_V1 for a client-initiated rekey,
-// advancing the key ID to the next epoch. Called during TLS renegotiation
-// (rekey) to transition to a new key epoch. The old pending/recvPending maps
-// are cleared because they belong to the previous key epoch; the message
-// counters are reset for the new epoch.
-func (c *ControlChannel) SendSoftReset(ctx context.Context) error {
-	c.mu.Lock()
-	nextKeyID := nextSoftResetKeyID(c.keyID)
-	c.mu.Unlock()
-	return c.SendSoftResetTo(ctx, nextKeyID)
-}
-
-// SendSoftResetTo sends a P_CONTROL_SOFT_RESET_V1 at targetKeyID and adopts
-// that key epoch. A server-initiated rekey must be answered at the epoch the
-// server advertised in its soft reset. The old pending/recvPending maps are
-// cleared because they belong to the previous key epoch; the message counters
-// are reset for the new epoch. If the watch path consumed the server's soft
-// reset for this epoch, its reliable MessageID is acknowledged in the reply
-// and the receive counter continues after it.
-func (c *ControlChannel) SendSoftResetTo(ctx context.Context, targetKeyID uint8) error {
-	targetKeyID &= KeyIDMask
-	c.mu.Lock()
-	if targetKeyID == c.keyID {
-		c.mu.Unlock()
-		return errSoftResetSameEpoch
-	}
-	c.keyID = targetKeyID
-	c.sendMessage = 0
-	c.recvMessage = 0
-	c.ackPending = nil
-	if c.softResetRecv && c.softResetKeyID == targetKeyID {
-		// The server's soft reset is message 0 of the new epoch; its next
-		// control packet (e.g. TLS ServerHello) uses message ID 1.
-		c.recvMessage = c.softResetMsgID + 1
-		c.ackPending = appendAck(c.ackPending, c.softResetMsgID)
-	}
-	c.softResetRecv = false
-	c.pending = make(map[uint32]*ControlPacket)
-	c.recvPending = make(map[uint32]*ControlPacket)
-	c.mu.Unlock()
-	_, err := c.Send(ctx, PControlSoftResetV1, nil)
-	return err
-}
-
 func (c *ControlChannel) Send(ctx context.Context, opcode Opcode, payload []byte) (uint32, error) {
 	if !opcode.HasMessageID() {
 		return 0, fmt.Errorf("opcode %s cannot carry a reliable message", opcode)
@@ -205,12 +137,11 @@ func (c *ControlChannel) Send(ctx context.Context, opcode Opcode, payload []byte
 		Opcode:           opcode,
 		KeyID:            c.keyID,
 		LocalSession:     c.local,
-		AckIDs:           append([]uint32(nil), c.ackPending...),
+		AckIDs:           c.takeAcksLocked(maxControlPacketAcks),
 		AckRemoteSession: c.remote,
 		MessageID:        messageID,
 		Payload:          cloneBytes(payload),
 	}
-	c.ackPending = nil
 	c.pending[messageID] = packet
 	c.mu.Unlock()
 
@@ -220,45 +151,63 @@ func (c *ControlChannel) Send(ctx context.Context, opcode Opcode, payload []byte
 	return messageID, nil
 }
 
+// SendStream sends TLS bytes as consecutive P_CONTROL_V1 messages of at most
+// maxTLSControlPayload bytes and returns how many bytes were sent.
+func (c *ControlChannel) SendStream(ctx context.Context, b []byte) (int, error) {
+	sent := 0
+	for sent < len(b) {
+		end := min(sent+maxTLSControlPayload, len(b))
+		if _, err := c.Send(ctx, PControlV1, b[sent:end]); err != nil {
+			return sent, err
+		}
+		sent = end
+	}
+	return sent, nil
+}
+
+// SendAck sends the queued acknowledgements in as many packets as they need.
 func (c *ControlChannel) SendAck(ctx context.Context) error {
-	c.mu.Lock()
-	if len(c.ackPending) == 0 {
+	for {
+		c.mu.Lock()
+		if len(c.ackPending) == 0 {
+			c.mu.Unlock()
+			return nil
+		}
+		packet := &ControlPacket{
+			Opcode:           PAckV1,
+			KeyID:            c.keyID,
+			LocalSession:     c.local,
+			AckIDs:           c.takeAcksLocked(maxAckPacketAcks),
+			AckRemoteSession: c.remote,
+		}
 		c.mu.Unlock()
-		return nil
+		if err := c.writeControlPacket(ctx, packet); err != nil {
+			return err
+		}
 	}
-	packet := &ControlPacket{
-		Opcode:           PAckV1,
-		KeyID:            c.keyID,
-		LocalSession:     c.local,
-		AckIDs:           append([]uint32(nil), c.ackPending...),
-		AckRemoteSession: c.remote,
-	}
-	c.ackPending = nil
-	c.mu.Unlock()
-	return c.writeControlPacket(ctx, packet)
+}
+
+// takeAcksLocked removes the oldest queued acknowledgements, at most limit of
+// them, for the next packet. The others stay queued. c.mu must be held by the
+// caller.
+func (c *ControlChannel) takeAcksLocked(limit int) []uint32 {
+	n := min(len(c.ackPending), limit)
+	acks := slices.Clone(c.ackPending[:n])
+	c.ackPending = slices.Delete(c.ackPending, 0, n)
+	return acks
 }
 
 func (c *ControlChannel) Read(ctx context.Context) (*ControlPacket, error) {
 	return c.read(ctx, false)
 }
 
-// waitForSoftReset waits for a server-initiated rekey soft reset and returns
-// the key epoch advertised by the server.
-func (c *ControlChannel) waitForSoftReset(ctx context.Context) (uint8, error) {
-	for {
-		packet, err := c.read(ctx, true)
-		if err != nil {
-			return 0, err
-		}
-		if packet.Opcode == PControlSoftResetV1 {
-			return packet.KeyID & KeyIDMask, nil
-		}
-		if err := c.SendAck(ctx); err != nil {
-			return 0, err
-		}
-	}
-}
-
+// read returns the next in-order control packet of the current key epoch.
+// watchSoftReset is set only by waitForSoftReset: it additionally returns a
+// server soft reset for the next epoch, without advancing the receive sequence.
+// Without it such a reset goes to holdSoftResetLocked.
+//
+// Packets that are damaged, replayed or not for this session count as lost.
+// They never end the read, because the peer sends its messages again.
 func (c *ControlChannel) read(ctx context.Context, watchSoftReset bool) (*ControlPacket, error) {
 	for {
 		c.mu.Lock()
@@ -272,7 +221,6 @@ func (c *ControlChannel) read(ctx context.Context, watchSoftReset bool) (*Contro
 				}
 				if softReset {
 					delete(c.recvPending, c.recvMessage)
-					c.noteSoftResetLocked(packet)
 					c.mu.Unlock()
 					return packet, nil
 				}
@@ -291,90 +239,12 @@ func (c *ControlChannel) read(ctx context.Context, watchSoftReset bool) (*Contro
 		packet, packetID, unixTime, err := DecodeControlPacket(c.crypt, raw)
 		releasePooledPacket(raw, pooled)
 		if err != nil {
-			if watchSoftReset {
-				continue
-			}
-			return nil, err
+			continue
 		}
-
-		// Replay protection for the long-form packet ID authenticated by
-		// tls-auth / tls-crypt. Mirrors OpenVPN's crypto_check_replay: one
-		// sliding sequence window and timestamp for the whole TLS session.
-		if c.crypt != nil {
-			c.mu.Lock()
-			foreignSession := c.remote != (SessionID{}) && packet.LocalSession != c.remote
-			accepted := !foreignSession && c.acceptControlPacketIDLocked(packetID, unixTime)
-			c.mu.Unlock()
-			if foreignSession || !accepted {
-				continue
-			}
-		}
-
-		if watchSoftReset {
-			c.mu.Lock()
-			softReset, valid := c.classifyWatchPacketLocked(packet)
-			if valid && softReset {
-				c.noteSoftResetLocked(packet)
-			}
-			c.mu.Unlock()
-			if !valid {
-				continue
-			}
-			if softReset {
-				return packet, nil
-			}
-		}
-
-		var deliver *ControlPacket
-		sendAck := false
 
 		c.mu.Lock()
-		if c.remote == (SessionID{}) && packet.LocalSession != c.local {
-			c.remote = packet.LocalSession
-		}
-		if c.remote != (SessionID{}) && packet.LocalSession != c.remote {
-			// Packet from another session (stale peer, spoofed/replayed
-			// packet): ignore without touching reliable state.
-			c.mu.Unlock()
-			continue
-		}
-		if packet.KeyID != c.keyID {
-			// Packet from another key epoch. A legitimate server-initiated
-			// rekey soft reset is consumed by the watch path above, never here.
-			c.mu.Unlock()
-			continue
-		}
-		if len(packet.AckIDs) > 0 && packet.AckRemoteSession == c.local {
-			for _, ackID := range packet.AckIDs {
-				delete(c.pending, ackID)
-			}
-		}
-		if packet.Opcode.HasMessageID() {
-			c.ackPending = appendAck(c.ackPending, packet.MessageID)
-		}
-
-		switch {
-		case packet.Opcode == PAckV1:
-		case !packet.Opcode.HasMessageID():
-			deliver = packet
-		case packet.MessageID < c.recvMessage:
-			sendAck = true
-		case packet.MessageID == c.recvMessage:
-			deliver = packet
-			c.recvMessage++
-		default:
-			// Bounded reliable receive window: never retain out-of-order
-			// packets far beyond the expected MessageID.
-			if packet.MessageID-c.recvMessage < controlRecvWindow {
-				if _, exists := c.recvPending[packet.MessageID]; !exists {
-					c.recvPending[packet.MessageID] = packet
-				}
-				sendAck = true
-			}
-		}
-
+		deliver, sendAck := c.receiveLocked(packet, packetID, unixTime, watchSoftReset)
 		c.mu.Unlock()
-
 		if deliver != nil {
 			return deliver, nil
 		}
@@ -386,97 +256,104 @@ func (c *ControlChannel) read(ctx context.Context, watchSoftReset bool) (*Contro
 	}
 }
 
-// classifyWatchPacketLocked keeps packets from another session or key epoch
-// out of the established control channel. c.mu must be held by the caller.
-func (c *ControlChannel) classifyWatchPacketLocked(packet *ControlPacket) (softReset bool, valid bool) {
-	if c.remote == (SessionID{}) || packet.LocalSession != c.remote {
-		return false, false
+// receiveLocked updates the reliable layer with a packet that was just decoded.
+// deliver is the packet if read has to return it now. sendAck reports that an
+// acknowledgement was queued without a packet to deliver. Only messages that are
+// kept or were delivered before are acknowledged; the peer has to send all
+// others again. c.mu must be held by the caller.
+func (c *ControlChannel) receiveLocked(packet *ControlPacket, packetID, unixTime uint32, watchSoftReset bool) (deliver *ControlPacket, sendAck bool) {
+	// Check the time first, because acceptSessionLocked may adopt the session.
+	if c.isStaleLocked(unixTime) || !c.acceptSessionLocked(packet) {
+		return nil, false
 	}
-	if packet.Opcode == PControlSoftResetV1 {
-		// A server-initiated rekey advertises the next key epoch in the soft
-		// reset header. Accept only the next epoch so duplicate, retransmitted
-		// or replayed soft resets are ignored; the advertised epoch is adopted
-		// by SendSoftResetTo once the rekey completes.
-		nextEpoch := nextSoftResetKeyID(c.keyID)
-		accept := packet.KeyID&KeyIDMask == nextEpoch
-		return accept, accept
+	if c.crypt != nil && !c.replay.accept(packetID, unixTime, time.Now()) {
+		return nil, false
 	}
-	return false, packet.KeyID == c.keyID
-}
-
-// noteSoftResetLocked records the reliable MessageID of a server soft reset
-// consumed by the watch path. c.mu must be held by the caller.
-func (c *ControlChannel) noteSoftResetLocked(packet *ControlPacket) {
-	c.softResetRecv = true
-	c.softResetKeyID = packet.KeyID & KeyIDMask
-	c.softResetMsgID = packet.MessageID
-}
-
-// acceptControlPacketIDLocked validates and records the long-form packet ID
-// and timestamp of an authenticated control packet. Mirrors OpenVPN's
-// packet_id_test: duplicate IDs and timestamps going backwards are rejected
-// (replays), while a newer timestamp starts a new sequence window. c.mu must
-// be held by the caller and c.crypt must be non-nil.
-func (c *ControlChannel) acceptControlPacketIDLocked(packetID, unixTime uint32) bool {
-	if packetID == 0 {
-		return false
-	}
-	state := &c.replay
-	if !state.initialized {
-		// OpenVPN keeps the timestamp constant for the whole TLS session, so
-		// freshness can only be judged when the session starts. The peer
-		// timestamp is anchored at our own session start (the hard reset we
-		// sent): a captured packet replayed from an older session predates it,
-		// while a legitimate peer whose session starts later than ours (e.g.
-		// the hard reset was delayed by an outage) or whose clock runs ahead
-		// must be accepted. Rejecting future timestamps would loop forever
-		// because both sides keep their session timestamp on retransmissions.
-		anchor := c.clock().Unix()
-		if c.sendTime != 0 {
-			anchor = int64(c.sendTime)
+	if watchSoftReset {
+		softReset, valid := c.classifyWatchPacketLocked(packet)
+		if !valid {
+			return nil, false
 		}
-		tolerance := int64(controlReplayTimeTolerance / time.Second)
-		if anchor-int64(unixTime) > tolerance {
-			return false
+		if softReset {
+			return packet, false
 		}
-		state.initialized = true
-		state.unixTime = unixTime
-		state.highest = packetID
-		state.window = 1
-		return true
+	} else if c.holdSoftResetLocked(packet) {
+		return nil, false
 	}
+	if packet.KeyID != c.keyID {
+		// Packet from another key epoch. A legitimate server-initiated rekey soft
+		// reset was handled above.
+		return nil, false
+	}
+	for _, ackID := range packet.AckIDs {
+		delete(c.pending, ackID)
+	}
+	if packet.Opcode == PAckV1 {
+		return nil, false
+	}
+
+	ahead := packet.MessageID - c.recvMessage
 	switch {
-	case unixTime < state.unixTime:
-		// Timestamp went backwards: replay from an older sequence.
-		return false
-	case unixTime > state.unixTime:
-		// A newer timestamp starts a new sequence window (OpenVPN allows the
-		// peer's packet ID series to restart after a timestamp change).
-		state.unixTime = unixTime
-		state.highest = packetID
-		state.window = 1
-		return true
-	}
-
-	if packetID > state.highest {
-		shift := packetID - state.highest
-		if shift >= controlReplayWindow {
-			state.window = 1
-		} else {
-			state.window = state.window<<shift | 1
+	case ahead == 0:
+		c.recvMessage++
+		c.ackPending = appendAck(c.ackPending, packet.MessageID)
+		return packet, false
+	case int32(ahead) < 0:
+		// Delivered before, so the acknowledgement was lost.
+	case ahead < controlRecvWindow:
+		if _, exists := c.recvPending[packet.MessageID]; !exists {
+			c.recvPending[packet.MessageID] = packet
 		}
-		state.highest = packetID
-		return true
+	default:
+		// Bounded reliable receive window: never retain out-of-order packets far
+		// beyond the expected MessageID.
+		return nil, false
 	}
-	diff := state.highest - packetID
-	if diff >= controlReplayWindow {
+	c.ackPending = appendAck(c.ackPending, packet.MessageID)
+	return nil, true
+}
+
+// isStaleLocked reports whether the first protected packet of a session was
+// recorded in an older one. OpenVPN keeps the time of a session constant, so it
+// is compared with the start of our own session, and only until a packet was
+// accepted. A later time is always valid: the server may start its session after
+// an outage, or its clock may run ahead, and it repeats the same time when it
+// sends its packets again. c.mu must be held by the caller.
+func (c *ControlChannel) isStaleLocked(unixTime uint32) bool {
+	if c.crypt == nil || c.replay.seen {
 		return false
 	}
-	mask := uint64(1) << diff
-	if state.window&mask != 0 {
+	begin := int64(c.sendPacketTime)
+	if begin == 0 {
+		begin = c.clock().Unix()
+	}
+	return begin-int64(unixTime) > int64(controlReplayTimeTolerance/time.Second)
+}
+
+// acceptSessionLocked reports whether packet belongs to the session with the
+// server. The first hard reset of a server that answers our session ID decides
+// which session that is. The answer is the acknowledgement of our own reset. A
+// server sends it with its reset, or in a packet of its own when the reset has to
+// be sent again. c.mu must be held by the caller.
+func (c *ControlChannel) acceptSessionLocked(packet *ControlPacket) bool {
+	hasAcks := len(packet.AckIDs) > 0
+	if hasAcks && packet.AckRemoteSession != c.local {
 		return false
 	}
-	state.window |= mask
+	if c.remote != (SessionID{}) {
+		return packet.LocalSession == c.remote
+	}
+	if packet.LocalSession == (SessionID{}) {
+		return false
+	}
+	if hasAcks {
+		c.answered = packet.LocalSession
+	}
+	isReset := packet.Opcode == PControlHardResetServerV2 || packet.Opcode == PControlHardResetServerV1
+	if !isReset || packet.KeyID != c.keyID || packet.MessageID != 0 || packet.LocalSession != c.answered {
+		return false
+	}
+	c.remote = packet.LocalSession
 	return true
 }
 
@@ -486,48 +363,48 @@ func (c *ControlChannel) PendingMessages() int {
 	return len(c.pending)
 }
 
+// RetransmitPending sends every message again that the peer has not acknowledged,
+// in their original order.
 func (c *ControlChannel) RetransmitPending(ctx context.Context) error {
 	c.mu.Lock()
-	packets := make([]*ControlPacket, 0, len(c.pending))
-	for _, packet := range c.pending {
-		cp := *packet
-		cp.AckIDs = append([]uint32(nil), c.ackPending...)
-		cp.AckRemoteSession = c.remote
-		packets = append(packets, &cp)
-	}
-	if len(packets) > 0 {
-		// The pending acknowledgements are carried by the retransmissions.
-		c.ackPending = nil
-	}
+	pending := maps.Clone(c.pending)
 	c.mu.Unlock()
 
-	for _, packet := range packets {
-		if err := c.writeControlPacket(ctx, packet); err != nil {
+	for _, messageID := range slices.Sorted(maps.Keys(pending)) {
+		c.mu.Lock()
+		packet := pending[messageID]
+		if c.pending[messageID] != packet {
+			// Acknowledged meanwhile, or from a key epoch that is over.
+			c.mu.Unlock()
+			continue
+		}
+		again := *packet
+		again.AckIDs = c.takeAcksLocked(maxControlPacketAcks)
+		again.AckRemoteSession = c.remote
+		c.mu.Unlock()
+
+		if err := c.writeControlPacket(ctx, &again); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
+// writeControlPacket sends one packet. A datagram that the transport dropped is
+// not an error: messages are sent again until they are acknowledged, and a lost
+// acknowledgement makes the peer repeat its message.
 func (c *ControlChannel) writeControlPacket(ctx context.Context, packet *ControlPacket) error {
 	c.mu.Lock()
-	c.sendPacketID++
-	packetID := c.sendPacketID
-	// OpenVPN keeps the long-form packet ID timestamp constant for the whole
-	// TLS session (packet_id_send_update only sets it when unset or on 32-bit
-	// wrap); advancing it per packet would reset the peer's replay window.
-	if c.sendTime == 0 {
-		c.sendTime = uint32(c.clock().Unix())
+	if c.sendPacketID == 0 {
+		c.sendPacketTime = uint32(c.clock().Unix())
 	}
-	unixTime := c.sendTime
+	c.sendPacketID++
+	packetID, unixTime := c.sendPacketID, c.sendPacketTime
 	deadline := c.writeDeadline
 	c.mu.Unlock()
 
-	if !deadline.IsZero() {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithDeadline(ctx, deadline)
-		defer cancel()
-	}
+	ctx, cancel := withOptionalDeadline(ctx, deadline)
+	defer cancel()
 
 	encoded, err := packet.Encode(c.crypt, packetID, unixTime)
 	if err != nil {
@@ -537,36 +414,73 @@ func (c *ControlChannel) writeControlPacket(ctx context.Context, packet *Control
 		packet.Opcode == PControlHardResetClientV3 && packet.MessageID == 0 {
 		encoded = append(encoded, tlsCryptV2.WrappedClientKey()...)
 	}
-	return c.io.WritePacket(ctx, encoded)
+	if err := c.io.WritePacket(ctx, encoded); err != nil && !errors.Is(err, errPacketDropped) {
+		return err
+	}
+	return nil
 }
 
+// readRawControlPacket waits for the next packet until ctx or the read deadline
+// ends. The deadline may change meanwhile. It is reported as the plain
+// context.DeadlineExceeded, which ControlConn.Read relies on.
 func (c *ControlChannel) readRawControlPacket(ctx context.Context) ([]byte, bool, error) {
-	c.mu.Lock()
-	deadline := c.readDeadline
-	c.mu.Unlock()
+	for {
+		c.mu.Lock()
+		deadline, moved := c.readDeadline, c.deadlineMoved
+		c.mu.Unlock()
 
-	if !deadline.IsZero() {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithDeadline(ctx, deadline)
-		defer cancel()
+		packet, pooled, err := c.readRawUntil(ctx, deadline, moved)
+		if err != nil && moved.Err() != nil && ctx.Err() == nil {
+			continue
+		}
+		return packet, pooled, err
 	}
+}
 
-	return readPacketOwnedFromIO(ctx, c.io)
+// readRawUntil is one attempt of readRawControlPacket. It also ends with moved.
+func (c *ControlChannel) readRawUntil(ctx context.Context, deadline time.Time, moved context.Context) ([]byte, bool, error) {
+	ctx, cancel := withOptionalDeadline(ctx, deadline)
+	defer cancel()
+	stop := context.AfterFunc(moved, cancel)
+	defer stop()
+	// Check first, so that waiting packets cannot delay the end of ctx.
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+	return readControlPacketOwned(ctx, c.io)
+}
+
+// withOptionalDeadline is context.WithDeadline, except that the zero time means
+// no deadline.
+func withOptionalDeadline(ctx context.Context, deadline time.Time) (context.Context, context.CancelFunc) {
+	if deadline.IsZero() {
+		return context.WithCancel(ctx)
+	}
+	return context.WithDeadline(ctx, deadline)
 }
 
 func (c *ControlChannel) SetDeadline(t time.Time) error {
 	c.mu.Lock()
-	c.readDeadline = t
+	c.setReadDeadlineLocked(t)
 	c.writeDeadline = t
 	c.mu.Unlock()
 	return nil
 }
 
+// SetReadDeadline also applies to a read that is already waiting.
 func (c *ControlChannel) SetReadDeadline(t time.Time) error {
 	c.mu.Lock()
-	c.readDeadline = t
+	c.setReadDeadlineLocked(t)
 	c.mu.Unlock()
 	return nil
+}
+
+// setReadDeadlineLocked changes the read deadline and wakes waiting reads. c.mu
+// must be held by the caller.
+func (c *ControlChannel) setReadDeadlineLocked(t time.Time) {
+	c.readDeadline = t
+	c.moveDeadline()
+	c.deadlineMoved, c.moveDeadline = context.WithCancel(context.Background())
 }
 
 func (c *ControlChannel) SetWriteDeadline(t time.Time) error {
@@ -585,277 +499,54 @@ func appendAck(acks []uint32, ack uint32) []uint32 {
 	return append(acks, ack)
 }
 
-type ControlConn struct {
-	channel *ControlChannel
-	readBuf []byte
-	closed  bool
-	mu      sync.Mutex
+// controlReplayWindow recognizes packets protected by tls-auth or tls-crypt that
+// were received before. The zero value has not seen any packet.
+type controlReplayWindow struct {
+	seen bool
+	// unixTime and highest are the time and the packet ID of the newest packet.
+	unixTime uint32
+	highest  uint32
+	// accepted[i] is when packet ID highest-i was accepted. It is zero for a
+	// packet that is missing.
+	accepted [controlReplaySize]time.Time
 }
 
-func NewControlConn(channel *ControlChannel) *ControlConn {
-	return &ControlConn{channel: channel}
-}
-
-func (c *ControlConn) Read(b []byte) (int, error) {
-	c.mu.Lock()
-	if c.closed {
-		c.mu.Unlock()
-		return 0, net.ErrClosed
+// accept reports whether a packet is new, and records it. Packet IDs start again
+// when the time of the sender moves forward, so an earlier time is never valid. A
+// missing packet is accepted late, until a newer one is controlReplayMaxDelay
+// old.
+func (w *controlReplayWindow) accept(packetID, unixTime uint32, now time.Time) bool {
+	if packetID == 0 {
+		return false
 	}
-	if len(c.readBuf) > 0 {
-		n := copy(b, c.readBuf)
-		c.readBuf = c.readBuf[n:]
-		c.mu.Unlock()
-		return n, nil
+	if !w.seen || unixTime > w.unixTime {
+		*w = controlReplayWindow{seen: true, unixTime: unixTime, highest: packetID}
+		w.accepted[0] = now
+		return true
 	}
-	c.mu.Unlock()
-
-	for {
-		packet, err := c.channel.Read(context.Background())
-		if err != nil {
-			return 0, err
+	if unixTime < w.unixTime {
+		return false
+	}
+	if packetID > w.highest {
+		if shift := packetID - w.highest; shift < controlReplaySize {
+			copy(w.accepted[shift:], w.accepted[:controlReplaySize-shift])
+			clear(w.accepted[:shift])
+		} else {
+			clear(w.accepted[:])
 		}
-		if packet.Opcode != PControlV1 {
-			if err := c.channel.SendAck(context.Background()); err != nil {
-				return 0, err
-			}
-			continue
+		w.highest = packetID
+		w.accepted[0] = now
+		return true
+	}
+	behind := w.highest - packetID
+	if behind >= controlReplaySize || !w.accepted[behind].IsZero() {
+		return false
+	}
+	for _, at := range w.accepted[:behind] {
+		if !at.IsZero() && now.Sub(at) > controlReplayMaxDelay {
+			return false
 		}
-		if err := c.channel.SendAck(context.Background()); err != nil {
-			return 0, err
-		}
-		if len(packet.Payload) == 0 {
-			continue
-		}
-		n := copy(b, packet.Payload)
-		if n < len(packet.Payload) {
-			c.mu.Lock()
-			c.readBuf = append(c.readBuf, packet.Payload[n:]...)
-			c.mu.Unlock()
-		}
-		return n, nil
 	}
-}
-
-func (c *ControlConn) Write(b []byte) (int, error) {
-	c.mu.Lock()
-	if c.closed {
-		c.mu.Unlock()
-		return 0, net.ErrClosed
-	}
-	c.mu.Unlock()
-
-	if _, err := c.channel.Send(context.Background(), PControlV1, b); err != nil {
-		return 0, err
-	}
-	return len(b), nil
-}
-
-func (c *ControlConn) Close() error {
-	c.mu.Lock()
-	if c.closed {
-		c.mu.Unlock()
-		return nil
-	}
-	c.closed = true
-	c.mu.Unlock()
-	return c.channel.io.Close()
-}
-
-func (c *ControlConn) LocalAddr() net.Addr {
-	return c.channel.io.LocalAddr()
-}
-
-func (c *ControlConn) RemoteAddr() net.Addr {
-	return c.channel.io.RemoteAddr()
-}
-
-func (c *ControlConn) SetDeadline(t time.Time) error {
-	return c.channel.SetDeadline(t)
-}
-
-func (c *ControlConn) SetReadDeadline(t time.Time) error {
-	return c.channel.SetReadDeadline(t)
-}
-
-func (c *ControlConn) SetWriteDeadline(t time.Time) error {
-	return c.channel.SetWriteDeadline(t)
-}
-
-type streamPacketIO struct {
-	conn          net.Conn
-	deadlineMu    sync.Mutex
-	readDeadline  time.Time
-	writeDeadline time.Time
-}
-
-type datagramPacketIO struct {
-	conn          net.Conn
-	deadlineMu    sync.Mutex
-	readDeadline  time.Time
-	writeDeadline time.Time
-
-	// readMu guards readBuf. datagramPacketIO is normally read only by
-	// PacketMux.Run, but direct ReadPacket callers can race with it.
-	readMu  sync.Mutex
-	readBuf []byte
-}
-
-func NewDatagramPacketIO(conn net.Conn) PacketIO {
-	return &datagramPacketIO{conn: conn}
-}
-
-// readPacketOwned reads one datagram. The returned packet is a right-sized
-// copy from the shared allocator with its own lifetime; when pooled is true
-// the caller returns it with releasePooledPacket once finished. The 64 KiB
-// read scratch is reused across datagrams because UDP conn.Read requires a
-// buffer large enough for any datagram.
-func (d *datagramPacketIO) readPacketOwned(ctx context.Context) ([]byte, bool, error) {
-	if err := setReadDeadlineFromContext(d.conn, ctx, &d.deadlineMu, &d.readDeadline); err != nil {
-		return nil, false, err
-	}
-	d.readMu.Lock()
-	defer d.readMu.Unlock()
-	if d.readBuf == nil {
-		d.readBuf = make([]byte, 64*1024)
-	}
-	n, err := d.conn.Read(d.readBuf)
-	if err != nil {
-		return nil, false, contextIOError(ctx, err)
-	}
-	if n == 0 {
-		return nil, false, nil
-	}
-	packet := pool.Get(n)
-	copy(packet, d.readBuf[:n])
-	return packet, true, nil
-}
-
-func (d *datagramPacketIO) ReadPacket(ctx context.Context) ([]byte, error) {
-	packet, _, err := d.readPacketOwned(ctx)
-	return packet, err
-}
-
-func (d *datagramPacketIO) WritePacket(ctx context.Context, packet []byte) error {
-	if err := setWriteDeadlineFromContext(d.conn, ctx, &d.deadlineMu, &d.writeDeadline); err != nil {
-		return err
-	}
-	_, err := d.conn.Write(packet)
-	return contextIOError(ctx, err)
-}
-
-func (d *datagramPacketIO) Close() error {
-	return d.conn.Close()
-}
-
-func (d *datagramPacketIO) LocalAddr() net.Addr {
-	return d.conn.LocalAddr()
-}
-
-func (d *datagramPacketIO) RemoteAddr() net.Addr {
-	return d.conn.RemoteAddr()
-}
-
-func NewTCPPacketIO(conn net.Conn) PacketIO {
-	return &streamPacketIO{conn: conn}
-}
-
-func (s *streamPacketIO) readPacketOwned(ctx context.Context) ([]byte, bool, error) {
-	if err := setReadDeadlineFromContext(s.conn, ctx, &s.deadlineMu, &s.readDeadline); err != nil {
-		return nil, false, err
-	}
-	var lenBuf [2]byte
-	if _, err := io.ReadFull(s.conn, lenBuf[:]); err != nil {
-		return nil, false, contextIOError(ctx, err)
-	}
-	size := int(lenBuf[0])<<8 | int(lenBuf[1])
-	if size == 0 {
-		return nil, false, errors.New("empty openvpn tcp packet")
-	}
-	packet := pool.Get(size)
-	if _, err := io.ReadFull(s.conn, packet); err != nil {
-		_ = pool.Put(packet)
-		return nil, false, contextIOError(ctx, err)
-	}
-	return packet, true, nil
-}
-
-func (s *streamPacketIO) ReadPacket(ctx context.Context) ([]byte, error) {
-	packet, _, err := s.readPacketOwned(ctx)
-	return packet, err
-}
-
-func (s *streamPacketIO) WritePacket(ctx context.Context, packet []byte) error {
-	if len(packet) > 0xffff {
-		return fmt.Errorf("openvpn tcp packet too large: %d", len(packet))
-	}
-	if err := setWriteDeadlineFromContext(s.conn, ctx, &s.deadlineMu, &s.writeDeadline); err != nil {
-		return err
-	}
-	frame := pool.Get(2 + len(packet))
-	defer pool.Put(frame)
-	frame[0] = byte(len(packet) >> 8)
-	frame[1] = byte(len(packet))
-	copy(frame[2:], packet)
-	_, err := s.conn.Write(frame)
-	return contextIOError(ctx, err)
-}
-
-func (s *streamPacketIO) Close() error {
-	return s.conn.Close()
-}
-
-func (s *streamPacketIO) LocalAddr() net.Addr {
-	return s.conn.LocalAddr()
-}
-
-func (s *streamPacketIO) RemoteAddr() net.Addr {
-	return s.conn.RemoteAddr()
-}
-
-func setReadDeadlineFromContext(conn net.Conn, ctx context.Context, mu *sync.Mutex, current *time.Time) error {
-	deadline, hasDeadline := ctx.Deadline()
-	mu.Lock()
-	defer mu.Unlock()
-	if current.Equal(deadline) {
-		return nil
-	}
-	if hasDeadline {
-		if err := conn.SetReadDeadline(deadline); err != nil {
-			return err
-		}
-	} else if err := conn.SetReadDeadline(time.Time{}); err != nil {
-		return err
-	}
-	*current = deadline
-	return nil
-}
-
-func setWriteDeadlineFromContext(conn net.Conn, ctx context.Context, mu *sync.Mutex, current *time.Time) error {
-	deadline, hasDeadline := ctx.Deadline()
-	mu.Lock()
-	defer mu.Unlock()
-	if current.Equal(deadline) {
-		return nil
-	}
-	if hasDeadline {
-		if err := conn.SetWriteDeadline(deadline); err != nil {
-			return err
-		}
-	} else if err := conn.SetWriteDeadline(time.Time{}); err != nil {
-		return err
-	}
-	*current = deadline
-	return nil
-}
-
-func contextIOError(ctx context.Context, err error) error {
-	if err == nil {
-		return nil
-	}
-	var netErr net.Error
-	if errors.As(err, &netErr) && netErr.Timeout() && ctx.Err() != nil {
-		return ctx.Err()
-	}
-	return err
+	w.accepted[behind] = now
+	return true
 }

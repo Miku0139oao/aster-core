@@ -55,6 +55,17 @@ func (i *IPCIDR) Payload() string {
 	return i.ipnet.String()
 }
 
+// Prefix returns the matched network as written in the rule. Host bits may be
+// set.
+func (i *IPCIDR) Prefix() netip.Prefix {
+	return i.ipnet
+}
+
+// NoResolve reports whether the rule was told not to resolve the destination.
+func (i *IPCIDR) NoResolve() bool {
+	return i.noResolveIP
+}
+
 func NewIPCIDR(s string, adapter string, opts ...IPCIDROption) (*IPCIDR, error) {
 	ipnet, err := netip.ParsePrefix(s)
 	if err != nil {

@@ -89,6 +89,10 @@ type Builder struct {
 	realityConfig *utls.RealityConfig
 }
 
+// clientHelloRule: the server forwards everything to the website while it reads, so
+// a peer that does not speak TLS is being relayed from its first bytes on.
+var clientHelloRule = N.ClientHelloRule{HeaderEndsWait: N.NotTLSHandshake}
+
 func (b Builder) NewListener(l net.Listener) net.Listener {
 	return N.NewHandleContextListener(context.Background(), l, func(ctx context.Context, conn net.Conn) (net.Conn, error) {
 		c, err := utls.RealityServer(ctx, conn, b.realityConfig)
@@ -101,7 +105,7 @@ func (b Builder) NewListener(l net.Listener) net.Listener {
 	}, func(a any) {
 		stack := debug.Stack()
 		log.Errorln("reality server panic: %s\n%s", a, stack)
-	})
+	}, N.WithClientHelloRule(clientHelloRule))
 }
 
 type realityConnWrapper struct {

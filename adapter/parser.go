@@ -9,13 +9,13 @@ import (
 )
 
 func ParseProxy(mapping map[string]any, options ...ProxyOption) (C.Proxy, error) {
-	decoder := structure.NewDecoder(structure.Option{TagName: "proxy", WeaklyTypedInput: true, KeyReplacer: structure.DefaultKeyReplacer})
+	opt := applyProxyOptions(options...)
+	decoder := structure.NewDecoder(structure.Option{TagName: "proxy", WeaklyTypedInput: true, KeyReplacer: structure.DefaultKeyReplacer, OnUnusedKey: opt.reportUnusedProxyKey()})
 	proxyType, existType := mapping["type"].(string)
 	if !existType {
 		return nil, fmt.Errorf("missing type")
 	}
 
-	opt := applyProxyOptions(options...)
 	basicOption := outbound.BasicOption{
 		DialerForAPI: opt.DialerForAPI,
 		TunnelForAPI: opt.TunnelForAPI,
@@ -224,28 +224,71 @@ func ParseProxy(mapping map[string]any, options ...ProxyOption) (C.Proxy, error)
 		return nil, err
 	}
 
-	if muxMapping, muxExist := mapping["smux"].(map[string]any); muxExist {
-		muxOption := &outbound.SingMuxOption{}
-		err = decoder.Decode(muxMapping, muxOption)
-		if err != nil {
-			return nil, err
-		}
-		if muxOption.Enabled {
-			proxy, err = outbound.NewSingMux(*muxOption, proxy)
-			if err != nil {
-				return nil, err
-			}
-		}
+	proxy, err = applySingMux(proxy, mapping, opt.reportUnusedMuxKey())
+	if err != nil {
+		return nil, err
 	}
 
 	proxy = outbound.NewAutoCloseProxyAdapter(proxy)
 	return NewProxy(proxy), nil
 }
 
+// applySingMux wraps proxy with the multiplexer described by the smux section
+// of mapping. It returns proxy unchanged when the section is missing or
+// disabled. On error it closes proxy, because the caller drops it and some
+// outbounds register process-wide state that only Close removes.
+func applySingMux(proxy outbound.ProxyAdapter, mapping map[string]any, report structure.UnusedKeyFunc) (outbound.ProxyAdapter, error) {
+	muxMapping, muxExist := mapping["smux"].(map[string]any)
+	if !muxExist {
+		return proxy, nil
+	}
+
+	muxOption := &outbound.SingMuxOption{}
+	muxDecoder := structure.NewDecoder(structure.Option{TagName: "proxy", WeaklyTypedInput: true, KeyReplacer: structure.DefaultKeyReplacer, OnUnusedKey: report})
+	if err := muxDecoder.Decode(muxMapping, muxOption); err != nil {
+		_ = proxy.Close()
+		return nil, err
+	}
+	if !muxOption.Enabled {
+		return proxy, nil
+	}
+
+	return outbound.NewSingMux(*muxOption, proxy) // closes proxy on failure
+}
+
 type proxyOption struct {
 	DialerForAPI C.Dialer
 	TunnelForAPI C.Tunnel
 	ProviderName string
+	OnUnusedKey  structure.UnusedKeyFunc
+}
+
+// reportUnusedProxyKey leaves out the keys ParseProxy reads from the mapping
+// itself, which no option struct declares.
+func (o proxyOption) reportUnusedProxyKey() structure.UnusedKeyFunc {
+	if o.OnUnusedKey == nil {
+		return nil
+	}
+	return func(path, key string, known []string) {
+		if path == "" && (key == "type" || key == "smux") {
+			return
+		}
+		o.OnUnusedKey(path, key, known)
+	}
+}
+
+func (o proxyOption) reportUnusedMuxKey() structure.UnusedKeyFunc {
+	if o.OnUnusedKey == nil {
+		return nil
+	}
+	return func(path, key string, known []string) {
+		if path == "" {
+			path = "smux"
+		} else {
+			path = "smux." + path
+		}
+		o.OnUnusedKey(path, key, known)
+	}
 }
 
 func applyProxyOptions(options ...ProxyOption) proxyOption {
@@ -267,6 +310,13 @@ func WithDialerForAPI(dialer C.Dialer) ProxyOption {
 func WithTunnelForAPI(tunnel C.Tunnel) ProxyOption {
 	return func(opt *proxyOption) {
 		opt.TunnelForAPI = tunnel
+	}
+}
+
+// WithUnusedKeyReporter reports configuration keys the proxy type ignores.
+func WithUnusedKeyReporter(report structure.UnusedKeyFunc) ProxyOption {
+	return func(opt *proxyOption) {
+		opt.OnUnusedKey = report
 	}
 }
 

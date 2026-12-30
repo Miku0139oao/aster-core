@@ -21,8 +21,8 @@ type packetSender struct {
 	cancel context.CancelFunc
 	ch     chan C.PacketAdapter
 
-	// droppedFull counts packets dropped because the non-blocking Send found
-	// the per-flow queue full while Process was busy.
+	// droppedFull counts packets of this flow dropped because the non-blocking
+	// Send found ch full while Process was busy.
 	droppedFull atomic.Uint64
 
 	// destination NAT mapping
@@ -82,7 +82,7 @@ func metadataDestinationKey(metadata *C.Metadata) destinationKey {
 	return destinationKey{ip: metadata.DstIP.Unmap(), port: metadata.DstPort}
 }
 
-// packetSenderCapacity returns the per-flow PacketSender queue capacity.
+// packetSenderCapacity returns the per-flow PacketSender queue limit.
 func packetSenderCapacity() int {
 	if features.WithLowMemory {
 		return senderCapacityLowMemory
@@ -94,11 +94,10 @@ func packetSenderCapacity() int {
 // It ensures that packets can be sent sequentially and without blocking
 func newPacketSender() C.PacketSender {
 	ctx, cancel := context.WithCancel(context.Background())
-	ch := make(chan C.PacketAdapter, packetSenderCapacity())
 	return &packetSender{
 		ctx:    ctx,
 		cancel: cancel,
-		ch:     ch,
+		ch:     make(chan C.PacketAdapter, packetSenderCapacity()),
 	}
 }
 
@@ -188,11 +187,14 @@ func (s *packetSender) releaseAllMappings() {
 }
 
 func (s *packetSender) addMapping(originMetadata *C.Metadata, metadata *C.Metadata) bool {
+	return s.addMappingAt(originMetadata, metadata, time.Now())
+}
+
+func (s *packetSender) addMappingAt(originMetadata *C.Metadata, metadata *C.Metadata, now time.Time) bool {
 	originKey := metadataDestinationKey(originMetadata)
 	if s.hasOrigin(originKey) {
 		return true
 	}
-	now := time.Now()
 	s.maybePruneOriginMappings(now)
 	if !s.reserveMapping() {
 		return false
@@ -484,7 +486,10 @@ const udpDeadlineRefreshInterval = time.Second
 var udpDeadlineEpoch = time.Now()
 
 func (s *packetSender) RefreshReadDeadline(pc C.PacketConn) {
-	now := time.Now()
+	s.refreshReadDeadlineAt(pc, time.Now())
+}
+
+func (s *packetSender) refreshReadDeadlineAt(pc C.PacketConn, now time.Time) {
 	elapsed := now.Sub(udpDeadlineEpoch).Nanoseconds()
 	nextRefresh := s.nextDeadlineRefresh.Load()
 	if elapsed < nextRefresh || !s.nextDeadlineRefresh.CompareAndSwap(nextRefresh, elapsed+udpDeadlineRefreshInterval.Nanoseconds()) {
@@ -496,10 +501,13 @@ func (s *packetSender) RefreshReadDeadline(pc C.PacketConn) {
 }
 
 func (s *packetSender) targetAddress(metadata *C.Metadata) *net.UDPAddr {
+	return s.targetAddressAt(metadata, time.Now())
+}
+
+func (s *packetSender) targetAddressAt(metadata *C.Metadata, now time.Time) *net.UDPAddr {
 	key := metadataDestinationKey(metadata)
 	if s.originToTarget != nil {
 		if mapping := s.originToTarget[key]; mapping != nil {
-			now := time.Now()
 			mapping.lastUsed = now
 			s.touchOriginLRU(mapping)
 			// Refresh the hit before pruning so it cannot expire itself, and
@@ -511,7 +519,6 @@ func (s *packetSender) targetAddress(metadata *C.Metadata) *net.UDPAddr {
 		return nil
 	}
 	if s.hasSingle && s.singleOrigin == key {
-		now := time.Now()
 		s.singleLastUsed = now
 		s.maybePruneOriginMappings(now)
 		return s.singleTarget
@@ -523,7 +530,10 @@ func (s *packetSender) processPacket(pc C.PacketConn, packet C.PacketAdapter) {
 	defer packet.Drop()
 	metadata := packet.Metadata()
 
-	addr := s.targetAddress(metadata)
+	// One clock reading serves both the mapping and the read deadline. Reading
+	// the clock is a system call on routers without a vDSO clock.
+	now := time.Now()
+	addr := s.targetAddressAt(metadata, now)
 
 	if addr == nil {
 		originMetadata := metadata  // save origin metadata
@@ -547,13 +557,16 @@ func (s *packetSender) processPacket(pc C.PacketConn, packet C.PacketAdapter) {
 				log.Warnln("[UDP] Resolve Ip error: %s", err)
 				return
 			}
+			// The lookup may have taken seconds. Keeping the old reading would
+			// shorten the read deadline by that time.
+			now = time.Now()
 		}
 
 		if !metadata.DstIP.IsValid() {
 			log.Warnln("[UDP] Destination ip not valid: %#v", metadata)
 			return
 		}
-		if !s.addMapping(originMetadata, metadata) {
+		if !s.addMappingAt(originMetadata, metadata, now) {
 			drops := udpDestinationMappingDrops.Add(1)
 			if drops&(drops-1) == 0 {
 				log.Warnln("[UDP] Destination mapping limit reached; dropped %d packets (per-flow %d, total %d)", drops, maxUDPDestinationMappings, maxGlobalUDPDestinationMappings)
@@ -563,7 +576,7 @@ func (s *packetSender) processPacket(pc C.PacketConn, packet C.PacketAdapter) {
 		addr = metadata.UDPAddr()
 	}
 	if handleUDPToRemote(packet, pc, addr) == nil {
-		s.RefreshReadDeadline(pc)
+		s.refreshReadDeadlineAt(pc, now)
 	}
 }
 
@@ -583,13 +596,15 @@ func (s *packetSender) Process(pc C.PacketConn, proxy C.WriteBackProxy) {
 	}
 }
 
+// dropAll drops the packets still queued. It may run concurrently with itself
+// and with Process; each packet is received, and so released, only once.
 func (s *packetSender) dropAll() {
 	for {
 		select {
-		case data := <-s.ch:
-			data.Drop() // drop all data still in chan
+		case packet := <-s.ch:
+			packet.Drop()
 		default:
-			return // no data, exit goroutine
+			return
 		}
 	}
 }
@@ -604,18 +619,20 @@ func (s *packetSender) Send(packet C.PacketAdapter) {
 
 	select {
 	case s.ch <- packet:
-		// Close may drain the channel between enqueue and now. Re-drain so a
-		// packet that landed after dropAll is not stranded without Drop().
+		// The packet belongs to the queue now and may already be recycled. When
+		// Close ran between the check above and the push, its dropAll may have
+		// missed this packet, so drain again.
 		select {
 		case <-s.ctx.Done():
 			s.dropAll()
 		default:
 		}
 	case <-s.ctx.Done():
-		packet.Drop() // sender closed when putting data to chan
+		packet.Drop() // sender closed
 	default:
-		s.droppedFull.Add(1)
 		packet.Drop() // chan is full
+		s.droppedFull.Add(1)
+		recordUDPDrop(&udpFlowQueueDrops, "flow queue limit reached")
 	}
 }
 

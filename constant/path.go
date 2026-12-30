@@ -100,6 +100,36 @@ func (p *path) IsSafePath(path string) bool {
 	return false
 }
 
+// ContainsCoreFiles reports whether path is, or is a parent of, the home
+// directory or the directory of the configuration file. Such a directory must
+// never be published or replaced as a whole. Unlike IsSafePath the result does
+// not depend on SKIP_SAFE_PATH_CHECK.
+func (p *path) ContainsCoreFiles(path string) bool {
+	target := resolvedDir(p.Resolve(path))
+	coreDirs := []string{p.homeDir}
+	if filepath.IsAbs(p.configFile) {
+		coreDirs = append(coreDirs, filepath.Dir(p.configFile))
+		// The configuration file itself may be a symbolic link into another
+		// directory, which then holds the same secrets.
+		if resolved, err := filepath.EvalSymlinks(p.configFile); err == nil {
+			coreDirs = append(coreDirs, filepath.Dir(resolved))
+		}
+	}
+	for _, dir := range coreDirs {
+		if rel, err := filepath.Rel(target, resolvedDir(dir)); err == nil && filepath.IsLocal(rel) {
+			return true
+		}
+	}
+	return false
+}
+
+func resolvedDir(dir string) string {
+	if resolved, err := filepath.EvalSymlinks(dir); err == nil {
+		return resolved
+	}
+	return filepath.Clean(dir)
+}
+
 func (p *path) SafePaths() []string {
 	return append([]string{p.homeDir}, p.safePaths...) // add homedir to safePaths
 }

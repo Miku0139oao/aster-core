@@ -137,25 +137,53 @@ func (s *ServerConfig) serverV2(ctx context.Context, conn net.Conn) (net.Conn, s
 		return nil, "", fmt.Errorf("shadow-tls: dial handshake server: %w", err)
 	}
 	hashConn := newHashWriteConn(conn, s.password)
-	serverCopyDone := make(chan error, 1)
+	// serverCopyErr and the results of the client side may only be used after the
+	// channel next to them is closed.
+	var serverCopyErr error
+	serverCopyDone := make(chan struct{})
 	go func() {
-		_, copyErr := io.Copy(hashConn, handshakeConn)
-		serverCopyDone <- copyErr
+		defer close(serverCopyDone)
+		_, serverCopyErr = io.Copy(hashConn, handshakeConn)
+	}()
+	var (
+		request   []byte
+		clientErr error
+	)
+	clientHandshakeDone := make(chan struct{})
+	go func() {
+		defer close(clientHandshakeDone)
+		request, clientErr = copyUntilHandshakeFinishedV2(
+			handshakeConn,
+			N.NewCachedConn(conn, clientHello),
+			hashConn,
+			2,
+		)
 	}()
 
-	request, err := copyUntilHandshakeFinishedV2(
-		handshakeConn,
-		N.NewCachedConn(conn, clientHello),
-		hashConn,
-		2,
-	)
-	if err == nil {
+	select {
+	case <-clientHandshakeDone:
+	case <-serverCopyDone:
+		// Without the handshake server there is nothing left to relay, so do not
+		// wait for a client that may never send another record.
+		_ = handshakeConn.Close()
+		_ = conn.SetReadDeadline(time.Now())
+		<-clientHandshakeDone
+		if clientErr != nil {
+			if serverCopyErr == nil {
+				serverCopyErr = io.EOF
+			}
+			return nil, "", fmt.Errorf("shadow-tls: relay handshake: %w", serverCopyErr)
+		}
+		// The client authenticated before the deadline took effect.
+		_ = conn.SetReadDeadline(time.Time{})
+	}
+	if clientErr == nil {
 		log.Debugln("[ShadowTLS] handshake finished")
 		_ = handshakeConn.Close()
 		<-serverCopyDone
 		return N.NewCachedConn(newConn(conn), request), "", nil
 	}
-	if errors.Is(err, os.ErrPermission) {
+	if errors.Is(clientErr, os.ErrPermission) {
 		log.Warnln("[ShadowTLS] fallback connection")
 		hashConn.Fallback()
 		clientCopyDone := make(chan error, 1)
@@ -163,12 +191,12 @@ func (s *ServerConfig) serverV2(ctx context.Context, conn net.Conn) (net.Conn, s
 			_, copyErr := io.Copy(handshakeConn, conn)
 			clientCopyDone <- copyErr
 		}()
-		var clientCopyErr, serverCopyErr error
+		var clientCopyErr error
 		select {
 		case clientCopyErr = <-clientCopyDone:
 			finishCopyDirection(handshakeConn, conn, clientCopyErr)
-			serverCopyErr = <-serverCopyDone
-		case serverCopyErr = <-serverCopyDone:
+			<-serverCopyDone
+		case <-serverCopyDone:
 			finishCopyDirection(conn, handshakeConn, serverCopyErr)
 			clientCopyErr = <-clientCopyDone
 		}
@@ -180,7 +208,7 @@ func (s *ServerConfig) serverV2(ctx context.Context, conn net.Conn) (net.Conn, s
 	}
 	_ = handshakeConn.Close()
 	<-serverCopyDone
-	return nil, "", err
+	return nil, "", clientErr
 }
 
 func (s *ServerConfig) serverV3(ctx context.Context, conn net.Conn) (net.Conn, string, error) {

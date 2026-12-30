@@ -78,8 +78,8 @@ StackInuse: 544 -> 8544 KiB (8.0 KiB/conn)
 
 ### P0-2　每個排隊中的 UDP 封包都釘住一塊 16 KiB slab
 
-- **檔案**：`common/net/packet/packet.go`（`waitReadFrom`、`enhanceUDPConn.WaitReadFrom`）、`common/net/packet/packet_posix.go`、`listener/tproxy/udp.go`、`listener/tproxy/packet.go`、`listener/tunnel/udp.go`、`tunnel/tunnel.go`（`queueCapacity=64`、`senderCapacity=128`）、`tunnel/connection.go`（`packetSender.ch`）。
-- **問題**：讀取 UDP 時固定 `pool.Get(pool.UDPBufferSize)`（16 KiB，低記憶體 8 KiB），封包實際大小常見只有 60–1,400 bytes。封包進入 `packetSender.ch`（每個 NAT entry 128 格）與 worker queue（每 worker 64 格）排隊期間，整塊 16 KiB 都被保留。理論上限是 NAT 8192 entries × 128 × 16 KiB，遠超任何實機 RAM；實務上一個目的端卡住的 UDP flow 就能釘住 2 MiB。
+- **檔案**：`common/net/packet/packet.go`（`waitReadFrom`、`enhanceUDPConn.WaitReadFrom`）、`common/net/packet/packet_posix.go`、`listener/tproxy/udp.go`、`listener/tproxy/packet.go`、`listener/tunnel/udp.go`、`tunnel/tunnel.go`（worker queue，256 格，`with_low_memory` 為 64）、`tunnel/packet_queue.go`（`senderCapacity=128`，`with_low_memory` 為 16）、`tunnel/connection.go`（`packetSender.ch`，固定容量的 channel，128 格，`with_low_memory` 為 16）。
+- **問題**：讀取 UDP 時固定 `pool.Get(pool.UDPBufferSize)`（16 KiB，低記憶體 8 KiB），封包實際大小常見只有 60–1,400 bytes。封包進入 `packetSender.ch`（每個 NAT entry 最多 128 格，`with_low_memory` 為 16）與 worker queue（每 worker 256 格，`with_low_memory` 為 64）排隊期間，整塊 16 KiB 都被保留。理論上限是 NAT 8192 entries × 128 × 16 KiB，遠超任何實機 RAM；實務上一個目的端卡住的 UDP flow 就能釘住 2 MiB。
 - **建議作法**：
   1. 讀完後若 `readN <= 某門檻（例如 2 KiB）`，`pool.Get(readN)` 複製一份、立刻歸還 16 KiB 讀取 buffer；`put` 改釘小塊。複製幾百 bytes 的成本遠低於釘住 16 KiB。門檻與是否複製要用 `BenchmarkPacketMetadata`／`handlePacket` 類 benchmark 確認 ns/op 與 allocs 不惡化。
   2. 另行評估全域「在途 UDP bytes 上限」（例如 4 MiB／低記憶體 1 MiB），超限時在 `Send` 直接 `Drop()`，並在 `udpNATAdmissionDrops` 之外增加計數器暴露到 `/memory` 或 log。

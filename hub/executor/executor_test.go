@@ -53,6 +53,7 @@ func TestApplyConfigContinuesAfterTrafficControlFailure(t *testing.T) {
 	originalHome := C.Path.HomeDir()
 	C.SetHomeDir(home)
 	t.Cleanup(func() { C.SetHomeDir(originalHome) })
+	suspendTunnel(t)
 
 	// OpenStore rejects a non-regular file, so pointing the store at a
 	// directory makes TrafficControl.Configure fail deterministically.
@@ -111,6 +112,7 @@ func TestApplyConfigPublishesRulesAfterRuleProvidersLoaded(t *testing.T) {
 	originalHome := C.Path.HomeDir()
 	C.SetHomeDir(home)
 	t.Cleanup(func() { C.SetHomeDir(originalHome) })
+	suspendTunnel(t)
 
 	previousMode := tunnel.Mode()
 	previousProxies := tunnel.Proxies()
@@ -192,6 +194,7 @@ func TestApplyConfigCreatesTunAfterRuleProvidersPublished(t *testing.T) {
 	originalHome := C.Path.HomeDir()
 	C.SetHomeDir(home)
 	t.Cleanup(func() { C.SetHomeDir(originalHome) })
+	suspendTunnel(t)
 
 	require.NoError(t, os.WriteFile(filepath.Join(home, "tun-routes.yaml"), []byte(
 		"payload:\n  - 10.42.0.0/16\n",

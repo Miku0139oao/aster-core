@@ -66,11 +66,11 @@ func NewAND(payload string, adapter string, parseRule common.ParseRuleFunc) (*Lo
 	return logic, nil
 }
 
-// BindRuleProviders recursively pins nested RULE-SET rules to the provider
-// generation that was validated with this logic rule. Sub-rule lists are
-// bound as parseRules parses them, so this must not walk subRules: that map is
-// shared by every sub-rule list and contains nested SUB-RULE logic values,
-// which would recurse through this same method without bound.
+// BindRuleProviders recursively pins the RULE-SET rules in this rule's own
+// expression to the provider generation that was validated with it, the same
+// rules ProviderNames reports. It must not walk subRules: that map is shared by
+// every SUB-RULE rule, including the ones inside it, so the recursion would not
+// end. Whoever parses the sub-rules binds each of them.
 func (logic *Logic) BindRuleProviders(providers map[string]P.RuleProvider) {
 	for _, rule := range logic.rules {
 		if binder, ok := rule.(interface {

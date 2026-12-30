@@ -6,14 +6,36 @@ import (
 	"encoding/base64"
 	"net/url"
 	"testing"
-	"time"
 
 	"github.com/Miku0139oao/aster-core/adapter"
 	. "github.com/Miku0139oao/aster-core/common/convert"
-	"github.com/Miku0139oao/aster-core/log"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
+
+const (
+	testUUID             = "b831381d-6324-4d53-ad4f-8cda48b30811"
+	testRealityPublicKey = "ppQ9FwLrLIa0AOrp1WvcyiaQ37vg2WSy_CD4bIdiTUw"
+)
+
+// convertOne converts a single link that must not be skipped.
+func convertOne(t *testing.T, link string) map[string]any {
+	t.Helper()
+	proxies, skipped, err := ConvertsV2RayWithReport([]byte(link))
+	require.NoError(t, err)
+	require.Empty(t, skipped)
+	require.Len(t, proxies, 1)
+	return proxies[0]
+}
+
+// requireOutbound checks that the outbound accepts a converted proxy.
+func requireOutbound(t *testing.T, mapping map[string]any) {
+	t.Helper()
+	proxy, err := adapter.ParseProxy(mapping)
+	require.NoError(t, err)
+	require.NoError(t, proxy.Close())
+}
 
 func TestConvertsV2RayAnyTLSReality(t *testing.T) {
 	privateKey, err := ecdh.X25519().GenerateKey(rand.Reader)
@@ -421,6 +443,265 @@ func TestConvertsV2RayTrojanHTTPUpgrade(t *testing.T) {
 	assert.NoError(t, err)
 }
 
+func TestRealityLinkKeepsMLKEM(t *testing.T) {
+	for _, tt := range []struct {
+		name, query string
+		want        any
+	}{
+		{"absent", "", nil},
+		{"empty", "&support-x25519mlkem768=", nil},
+		{"true", "&support-x25519mlkem768=true", true},
+		{"one", "&support-x25519mlkem768=1", true},
+		{"false", "&support-x25519mlkem768=false", false},
+		{"zero", "&support-x25519mlkem768=0", false},
+		{"invalid", "&support-x25519mlkem768=invalid", nil},
+	} {
+		for _, scheme := range []string{"vless", "vmess", "anytls"} {
+			t.Run(scheme+"/"+tt.name, func(t *testing.T) {
+				link := scheme + "://" + testUUID + "@example.com:443" +
+					"?security=reality&type=tcp&sid=00112233&pbk=" + testRealityPublicKey + tt.query
+				want := map[string]any{"public-key": testRealityPublicKey, "short-id": "00112233"}
+				if tt.want != nil {
+					want["support-x25519mlkem768"] = tt.want
+				}
+				for _, input := range []string{link, base64.StdEncoding.EncodeToString([]byte(link))} {
+					proxy := convertOne(t, input)
+					require.Equal(t, want, proxy["reality-opts"])
+					requireOutbound(t, proxy)
+				}
+			})
+		}
+	}
+
+	for _, scheme := range []string{"vless", "vmess"} {
+		t.Run(scheme+"/no public key", func(t *testing.T) {
+			proxy := convertOne(t, scheme+"://"+testUUID+"@example.com:443?security=reality&type=tcp&support-x25519mlkem768=true")
+			require.NotContains(t, proxy, "reality-opts")
+			requireOutbound(t, proxy)
+		})
+	}
+	t.Run("anytls/no public key", func(t *testing.T) {
+		proxies, skipped, err := ConvertsV2RayWithReport([]byte("anytls://password@example.com:443?security=reality&support-x25519mlkem768=true"))
+		require.Error(t, err)
+		require.Empty(t, proxies)
+		require.Equal(t, []Skipped{{Line: 1, Scheme: "anytls", Reason: "missing REALITY public key"}}, skipped)
+	})
+}
+
+func TestXHTTPLinkKeepsHeaders(t *testing.T) {
+	convertExtra := func(t *testing.T, extra string) map[string]any {
+		t.Helper()
+		query := url.Values{"security": {"tls"}, "type": {"xhttp"}, "path": {"/x"}, "extra": {extra}}
+		proxy := convertOne(t, "vless://"+testUUID+"@example.com:443?"+query.Encode()+"#xhttp")
+		requireOutbound(t, proxy)
+		opts, ok := proxy["xhttp-opts"].(map[string]any)
+		require.True(t, ok)
+		return opts
+	}
+	for _, tt := range []struct {
+		name, headers string
+		want          map[string]any
+	}{
+		{"strings", `{"X-Token":"abc","X-Site":"example"}`, map[string]any{"X-Token": "abc", "X-Site": "example"}},
+		{"mixed", `{"X-Token":"abc","X-Bool":true,"X-Null":null,"X-Number":1000000,"X-Object":{},"X-List":["a"]}`, map[string]any{"X-Token": "abc"}},
+		{"no string left", `{"X-Number":1,"X-Null":null}`, nil},
+		{"empty", `{}`, nil},
+		{"not an object", `"X-Token"`, nil},
+	} {
+		check := func(t *testing.T, opts map[string]any) {
+			t.Helper()
+			if tt.want == nil {
+				require.NotContains(t, opts, "headers")
+			} else {
+				require.Equal(t, tt.want, opts["headers"])
+			}
+		}
+		t.Run("upload/"+tt.name, func(t *testing.T) {
+			check(t, convertExtra(t, `{"headers":`+tt.headers+`}`))
+		})
+		t.Run("download/"+tt.name, func(t *testing.T) {
+			opts := convertExtra(t, `{"downloadSettings":{"address":"download.example.com","port":443,"security":"tls",`+
+				`"xhttpSettings":{"path":"/x","headers":`+tt.headers+`}}}`)
+			require.NotContains(t, opts, "headers")
+			download, ok := opts["download-settings"].(map[string]any)
+			require.True(t, ok)
+			check(t, download)
+		})
+	}
+}
+
+func TestHysteria2UserInfo(t *testing.T) {
+	for _, tt := range []struct{ name, link, password string }{
+		{"plain", "hysteria2://letmein@192.0.2.1:443/#hy2", "letmein"},
+		{"escaped", "hysteria2://test%20%2B%2F%3A%40%23%3F%25@192.0.2.1:443/#hy2", "test +/:@#?%"},
+		{"user and password", "hy2://user:pass%20word%2B@192.0.2.1:443/#hy2", "user:pass word+"},
+		{"literal percent escape", "hy2://test%252F@192.0.2.1:443/#hy2", "test%2F"},
+		{"literal plus", "hy2://test+value@192.0.2.1:443/#hy2", "test+value"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			proxy := convertOne(t, tt.link)
+			require.Equal(t, tt.password, proxy["password"])
+			requireOutbound(t, proxy)
+		})
+	}
+}
+
+func TestHysteria2IPv6PortHopping(t *testing.T) {
+	for _, tt := range []struct {
+		name, link, server, port string
+		ports                    any
+	}{
+		{"port and range", "hysteria2://letmein@[2001:db8::1]:443,5000-6000/?sni=example.com#hop", "2001:db8::1", "443", "443,5000-6000"},
+		{"range only", "hysteria2://letmein@[2001:db8::1]:5000-6000/?sni=example.com#hop", "2001:db8::1", "5000", "5000-6000"},
+		{"zone", "hysteria2://letmein@[fe80::1%25eth0]:443,5000-6000/?sni=example.com#hop", "fe80::1%eth0", "443", "443,5000-6000"},
+		{"single port", "hysteria2://letmein@[2001:db8::1]:8443/?sni=example.com#hop", "2001:db8::1", "8443", nil},
+		{"no port", "hysteria2://letmein@[2001:db8::1]/?sni=example.com#hop", "2001:db8::1", "443", nil},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			proxy := convertOne(t, tt.link)
+			require.Equal(t, tt.server, proxy["server"])
+			require.Equal(t, tt.port, proxy["port"])
+			require.Equal(t, tt.ports, proxy["ports"])
+			requireOutbound(t, proxy)
+		})
+	}
+}
+
+func TestShadowsocksPaddedBase64(t *testing.T) {
+	// The padding is present and the two alphabets differ for this content.
+	content := []byte("aes-256-gcm:~~~~@192.0.2.1:8888")
+	for name, encoding := range map[string]*base64.Encoding{
+		"padded":          base64.StdEncoding,
+		"unpadded":        base64.RawStdEncoding,
+		"url-safe padded": base64.URLEncoding,
+		"url-safe":        base64.RawURLEncoding,
+	} {
+		t.Run(name, func(t *testing.T) {
+			proxy := convertOne(t, "ss://"+encoding.EncodeToString(content)+"#ss-legacy")
+			require.Equal(t, "ss-legacy", proxy["name"])
+			require.Equal(t, "192.0.2.1", proxy["server"])
+			require.Equal(t, "8888", proxy["port"])
+			require.Equal(t, "aes-256-gcm", proxy["cipher"])
+			require.Equal(t, "~~~~", proxy["password"])
+			requireOutbound(t, proxy)
+		})
+	}
+}
+
+func TestVLESSEncodedAuthority(t *testing.T) {
+	const query = "?security=tls&type=tcp&sni=front.example.com#encoded"
+	for _, tt := range []struct{ name, user, content, server, uuid string }{
+		{"host", testUUID + "@", "example.com:443", "example.com", testUUID},
+		{"id and host", "", testUUID + "@example.com:443", "example.com", testUUID},
+		{"id and IPv6 host", "", testUUID + "@[2001:db8::1]:443", "2001:db8::1", testUUID},
+		{"escaped id", "", "my%20id%40home@example.com:443", "example.com", "my id@home"},
+	} {
+		for name, encoding := range map[string]*base64.Encoding{
+			"padded":   base64.StdEncoding,
+			"unpadded": base64.RawStdEncoding,
+		} {
+			t.Run(tt.name+"/"+name, func(t *testing.T) {
+				proxy := convertOne(t, "vless://"+tt.user+encoding.EncodeToString([]byte(tt.content))+query)
+				require.Equal(t, "encoded", proxy["name"])
+				require.Equal(t, tt.server, proxy["server"])
+				require.Equal(t, "443", proxy["port"])
+				require.Equal(t, tt.uuid, proxy["uuid"])
+				require.Equal(t, true, proxy["tls"])
+				require.Equal(t, "front.example.com", proxy["servername"])
+				requireOutbound(t, proxy)
+			})
+		}
+	}
+}
+
+func TestAnyTLSLinkCredentials(t *testing.T) {
+	for _, tt := range []struct{ name, userInfo string }{
+		{"password", "secret"},
+		{"user and password", "user:secret"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			proxy := convertOne(t, "anytls://"+tt.userInfo+"@example.com:443?sni=front.example.com#anytls")
+			require.Equal(t, "secret", proxy["password"])
+			require.NotContains(t, proxy, "username")
+
+			outbound, err := adapter.ParseProxy(proxy, adapter.WithUnusedKeyReporter(func(path, key string, _ []string) {
+				t.Errorf("the outbound ignores the option %q at %q", key, path)
+			}))
+			require.NoError(t, err)
+			require.NoError(t, outbound.Close())
+		})
+	}
+}
+
+func TestTrojanWebsocketHost(t *testing.T) {
+	for _, network := range []string{"ws", "httpupgrade"} {
+		for _, tt := range []struct {
+			name, query string
+			host        any
+		}{
+			{"with host", "&host=cdn.example.com", "cdn.example.com"},
+			{"host and sni", "&sni=front.example.com&host=cdn.example.com", "cdn.example.com"},
+			{"without host", "", nil},
+			{"empty host", "&host=", nil},
+		} {
+			t.Run(network+"/"+tt.name, func(t *testing.T) {
+				proxy := convertOne(t, "trojan://secret@192.0.2.1:443?security=tls&type="+network+"&path=%2Fws"+tt.query+"#trojan-ws")
+				require.Equal(t, "ws", proxy["network"])
+				wsOpts, ok := proxy["ws-opts"].(map[string]any)
+				require.True(t, ok)
+				require.Equal(t, "/ws", wsOpts["path"])
+				headers, ok := wsOpts["headers"].(map[string]any)
+				require.True(t, ok)
+				require.NotEmpty(t, headers["User-Agent"])
+				if tt.host == nil {
+					require.NotContains(t, headers, "Host")
+				} else {
+					require.Equal(t, tt.host, headers["Host"])
+				}
+				requireOutbound(t, proxy)
+			})
+		}
+	}
+}
+
+func TestSupportedSchemes(t *testing.T) {
+	encode := func(s string) string { return base64.RawURLEncoding.EncodeToString([]byte(s)) }
+	vmess := base64.StdEncoding.EncodeToString([]byte(`{"v":"2","ps":"node","add":"example.com","port":"443",` +
+		`"id":"` + testUUID + `","aid":"0","scy":"auto","net":"tcp","type":"none","tls":"tls"}`))
+	ssr := encode("example.com:443:origin:aes-256-cfb:plain:" + encode("password") + "/?remarks=" + encode("node"))
+	realm := "token@rendezvous.example.com:8443/realm?auth=password&stun=stun.example.com:3478&sni=example.com#node"
+
+	for _, tt := range []struct{ name, scheme, body, proxyType string }{
+		{"hysteria", "hysteria", "example.com:443?auth=password&peer=example.com&upmbps=100&downmbps=100&alpn=hysteria#node", "hysteria"},
+		{"hysteria2", "hysteria2", "password@example.com:443?sni=example.com#node", "hysteria2"},
+		{"hy2", "hy2", "password@example.com:443?sni=example.com#node", "hysteria2"},
+		{"hysteria2+realm", "hysteria2+realm", realm, "hysteria2"},
+		{"hy2+realm", "hy2+realm", realm, "hysteria2"},
+		{"tuic", "tuic", testUUID + ":password@example.com:443?congestion_control=bbr&alpn=h3&sni=example.com#node", "tuic"},
+		{"tuic token", "tuic", "token@example.com:443?alpn=h3#node", "tuic"},
+		{"trojan", "trojan", "password@example.com:443?sni=example.com#node", "trojan"},
+		{"vless", "vless", testUUID + "@example.com:443?security=tls&type=tcp&sni=example.com#node", "vless"},
+		{"vmess", "vmess", vmess, "vmess"},
+		{"vmess aead", "vmess", testUUID + "@example.com:443?security=tls&type=tcp&encryption=auto#node", "vmess"},
+		{"ss", "ss", encode("aes-256-gcm:password") + "@example.com:443#node", "ss"},
+		{"ssr", "ssr", ssr, "ssr"},
+		{"socks", "socks", "user:password@example.com:1080#node", "socks5"},
+		{"socks5", "socks5", "user:password@example.com:1080#node", "socks5"},
+		{"socks5h", "socks5h", "user:password@example.com:1080#node", "socks5"},
+		{"http", "http", "user:password@example.com:8080#node", "http"},
+		{"https", "https", "user:password@example.com:8443#node", "http"},
+		{"anytls", "anytls", "password@example.com:443?sni=example.com#node", "anytls"},
+		{"mierus", "mierus", "user:password@example.com?port=443&protocol=TCP#node", "mieru"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			proxy := convertOne(t, tt.scheme+"://"+tt.body)
+			require.Equal(t, tt.proxyType, proxy["type"])
+			require.Contains(t, proxy["name"], "node")
+			requireOutbound(t, proxy)
+		})
+	}
+}
+
 func TestConvertsV2RaySSSIP002Base64UserInfo(t *testing.T) {
 	payload := "aes-256-gcm:pa>ssxy"
 	for _, tt := range []struct {
@@ -633,20 +914,14 @@ func TestConvertsV2RayVlessErrorDoesNotConsumeName(t *testing.T) {
 
 func TestConvertsV2RayVlessErrorDoesNotLogCredential(t *testing.T) {
 	const uuid = "11111111-2222-3333-4444-555555555555"
-	sub := log.SubscribeLevel(log.WARNING)
-	if sub == nil {
-		t.Skip("log subscription unavailable")
-	}
-	defer log.UnSubscribe(sub)
-
-	_, err := ConvertsV2Ray([]byte("vless://" + uuid + "@:443?security=tls#Node"))
-	assert.Error(t, err)
-	select {
-	case ev := <-sub:
-		assert.NotContains(t, ev.Payload, uuid)
-		assert.Contains(t, ev.Payload, "scheme:vless")
-	case <-time.After(2 * time.Second):
-		t.Fatal("expected warning log event")
+	warnings := captureWarnings(t, func() {
+		_, err := ConvertsV2Ray([]byte("vless://" + uuid + "@:443?security=tls#Node"))
+		assert.Error(t, err)
+	})
+	require.NotEmpty(t, warnings)
+	assert.Contains(t, warnings[0], "line 1 (vless)")
+	for _, warning := range warnings {
+		assert.NotContains(t, warning, uuid)
 	}
 }
 
@@ -693,6 +968,23 @@ func TestConvertsV2RayVlessXHTTPExtraScalarTypes(t *testing.T) {
 				_, err := adapter.ParseProxy(proxies[0])
 				assert.NoError(t, err)
 			}
+		})
+	}
+}
+
+func TestConvertsV2RaySSErrorsAreReported(t *testing.T) {
+	encode := func(s string) string { return base64.RawURLEncoding.EncodeToString([]byte(s)) }
+	for _, tt := range []struct{ name, link, reason string }{
+		{"no port in legacy link", "ss://" + encode("aes-256-gcm:password@example.com") + "#Node", "missing server port"},
+		{"userinfo is not base64", "ss://aes_256!@example.com:8388#Node", "invalid credentials"},
+		{"unknown cipher", "ss://" + encode("unknown:password") + "@example.com:8388#Node", "invalid credentials"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			proxies, skipped, err := ConvertsV2RayWithReport([]byte(tt.link + "\nss://aes-256-gcm:password@example.com:8388#Node"))
+			require.NoError(t, err)
+			require.Equal(t, []Skipped{{Line: 1, Scheme: "ss", Reason: tt.reason}}, skipped)
+			require.Len(t, proxies, 1)
+			require.Equal(t, "Node", proxies[0]["name"], "a skipped link does not take the name")
 		})
 	}
 }

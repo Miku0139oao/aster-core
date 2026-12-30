@@ -1,12 +1,47 @@
 package provider
 
 import (
+	"slices"
+	"strings"
 	"testing"
 
 	C "github.com/Miku0139oao/aster-core/constant"
+	"github.com/Miku0139oao/aster-core/log"
 
 	"github.com/stretchr/testify/assert"
 )
+
+func TestDomainStrategySkipsInvalidDomains(t *testing.T) {
+	previousLevel := log.Level()
+	log.SetLevel(log.WARNING)
+	t.Cleanup(func() { log.SetLevel(previousLevel) })
+
+	strategy := NewDomainStrategy()
+	strategy.Reset()
+	for _, domain := range []string{"a..skipped.example", "slash.example/path", "valid.example"} {
+		strategy.Insert(domain)
+	}
+	strategy.FinishInsert()
+
+	assert.Equal(t, 1, strategy.Count())
+	assert.Nil(t, strategy.domainTrie)
+	assert.True(t, strategy.Match(&C.Metadata{Host: "valid.example"}, C.RuleMatchHelper{}))
+	for _, want := range []string{
+		`invalid domain "a..skipped.example": label 2 is empty`,
+		`invalid domain "slash.example/path": slash is not allowed`,
+	} {
+		assert.True(t, slices.ContainsFunc(log.Recent(), func(entry log.RecentEntry) bool {
+			return strings.Contains(entry.Message, want)
+		}), "no warning contains %q", want)
+	}
+
+	strategy.Reset()
+	strategy.Insert("trailing.example.")
+	strategy.FinishInsert()
+	assert.Nil(t, strategy.domainSet)
+	assert.Equal(t, 0, strategy.Count())
+	assert.False(t, strategy.Match(&C.Metadata{Host: "valid.example"}, C.RuleMatchHelper{}))
+}
 
 func TestDomainStrategyDumpMrs(t *testing.T) {
 	tests := []struct {

@@ -154,6 +154,76 @@ func TestV3UnauthenticatedConnectionFallsBack(t *testing.T) {
 	}
 }
 
+// Once the handshake server hangs up there is nothing left to relay, so the
+// connection has to end even though the client stays open and silent. No deadline
+// is set on the server side, because that would end the connection as well.
+func TestV2HandshakeServerCloseEndsConnection(t *testing.T) {
+	const limit = 5 * time.Second
+	hello := []byte{handshake, 3, 1, 0, 1, clientHello}
+
+	relayed := make(chan []byte, 1)
+	dial := func(context.Context, string, string) (net.Conn, error) {
+		near, far := net.Pipe()
+		go func() {
+			defer far.Close()
+			received := make([]byte, len(hello))
+			n, _ := io.ReadFull(far, received)
+			relayed <- received[:n]
+		}()
+		return near, nil
+	}
+	serverConfig, err := NewServerConfig(
+		2,
+		testPassword,
+		nil,
+		HandshakeConfig{Server: "handshake.example:443", DialContext: dial},
+		nil,
+		false,
+		WildcardSNIOff,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	clientSide, serverSide := net.Pipe()
+	defer clientSide.Close()
+	defer serverSide.Close()
+	serverDone := make(chan error, 1)
+	go func() {
+		conn, serverErr := Server(context.Background(), serverSide, serverConfig)
+		if conn != nil {
+			_ = conn.Close()
+		}
+		serverDone <- serverErr
+	}()
+
+	if err = clientSide.SetWriteDeadline(time.Now().Add(limit)); err != nil {
+		t.Fatalf("set client write deadline: %v", err)
+	}
+	if _, err = clientSide.Write(hello); err != nil {
+		t.Fatalf("client write: %v", err)
+	}
+	select {
+	case err = <-serverDone:
+	case <-time.After(limit):
+		t.Fatal("server still waits for the client after the handshake server closed")
+	}
+	if !errors.Is(err, io.EOF) {
+		t.Fatalf("server error = %v, want %v", err, io.EOF)
+	}
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("server error = %v, must not report the internal deadline", err)
+	}
+	select {
+	case received := <-relayed:
+		if !bytes.Equal(received, hello) {
+			t.Fatalf("handshake server received %x, want %x", received, hello)
+		}
+	default:
+		t.Fatal("handshake server received nothing")
+	}
+}
+
 func TestV2InterruptedHeaderRead(t *testing.T) {
 	clientSide, serverSide := net.Pipe()
 	defer clientSide.Close()
@@ -426,6 +496,121 @@ type writeSpyConn struct {
 func (c *writeSpyConn) Write(p []byte) (int, error) {
 	c.writes++
 	return len(p), nil
+}
+
+// A record only leaves in a single vectored write when it reaches the TCP
+// connection itself, so wrappers that allow it must be skipped. Wrappers that
+// do not allow it still have to see every byte.
+func TestRecordWriteThroughWrappedTCPConn(t *testing.T) {
+	payload := bytes.Repeat([]byte("shadowtls-record-"), 64)
+	payloadHMAC := hmac.New(sha1.New, []byte(testPassword))
+	_, _ = payloadHMAC.Write(payload)
+
+	versions := []struct {
+		name   string
+		wrap   func(conn net.Conn) net.Conn
+		record []byte
+	}{
+		{
+			name:   "v2",
+			wrap:   func(conn net.Conn) net.Conn { return newConn(conn) },
+			record: makeApplicationDataRecord(payload),
+		},
+		{
+			name: "v3",
+			wrap: func(conn net.Conn) net.Conn {
+				return newVerifiedConn(conn, hmac.New(sha1.New, []byte(testPassword)), nil, nil)
+			},
+			record: makeApplicationDataRecord(payloadHMAC.Sum(nil)[:hmacSize], payload),
+		},
+	}
+	wrappers := []struct {
+		name        string
+		replaceable bool
+	}{
+		{name: "replaceable", replaceable: true},
+		{name: "not-replaceable", replaceable: false},
+	}
+	for _, version := range versions {
+		for _, wrapper := range wrappers {
+			t.Run(version.name+"-"+wrapper.name, func(t *testing.T) {
+				local, peer := newTCPPair(t)
+				spy := &upstreamSpyConn{Conn: local, replaceable: wrapper.replaceable}
+
+				n, err := version.wrap(spy).Write(payload)
+				if err != nil || n != len(payload) {
+					t.Fatalf("Write() = %d, %v; want %d, nil", n, err, len(payload))
+				}
+				if err = local.Close(); err != nil {
+					t.Fatalf("close writer: %v", err)
+				}
+				received, err := io.ReadAll(peer)
+				if err != nil {
+					t.Fatalf("peer read: %v", err)
+				}
+				if !bytes.Equal(received, version.record) {
+					t.Fatalf("peer received %x, want %x", received, version.record)
+				}
+
+				if wrapper.replaceable {
+					if spy.writes != 0 {
+						t.Fatalf("writes through replaceable wrapper = %d, want 0", spy.writes)
+					}
+					return
+				}
+				if !bytes.Equal(spy.written, version.record) {
+					t.Fatalf("wrapper saw %x, want %x", spy.written, version.record)
+				}
+			})
+		}
+	}
+}
+
+type upstreamSpyConn struct {
+	net.Conn
+	replaceable bool
+	writes      int
+	written     []byte
+}
+
+func (c *upstreamSpyConn) Write(p []byte) (int, error) {
+	c.writes++
+	n, err := c.Conn.Write(p)
+	c.written = append(c.written, p[:n]...)
+	return n, err
+}
+
+func (c *upstreamSpyConn) Upstream() any { return c.Conn }
+
+func (c *upstreamSpyConn) WriterReplaceable() bool { return c.replaceable }
+
+func makeApplicationDataRecord(parts ...[]byte) []byte {
+	body := bytes.Join(parts, nil)
+	record := []byte{applicationData, 3, 3}
+	record = binary.BigEndian.AppendUint16(record, uint16(len(body)))
+	return append(record, body...)
+}
+
+func newTCPPair(t *testing.T) (net.Conn, net.Conn) {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	local, err := net.Dial("tcp", listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = local.Close() })
+	peer, err := listener.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = peer.Close() })
+	setTestDeadline(t, local)
+	setTestDeadline(t, peer)
+	return local, peer
 }
 
 type serverResult struct {

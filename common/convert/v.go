@@ -2,22 +2,51 @@ package convert
 
 import (
 	"encoding/json"
-	"errors"
-	"fmt"
 	"net/url"
 	"strconv"
 	"strings"
 )
 
-func handleVShareLink(names map[string]int, url *url.URL, scheme string, proxy map[string]any) error {
+// decodeVLessAuthority decodes the part of a VLESS link between "://" and the
+// parameters when it is Base64: either host:port, or id@host:port. Any other
+// link is left as it is. It returns the reason why the link has to be skipped,
+// or an empty string.
+func decodeVLessAuthority(link *url.URL) string {
+	decoded, err := tryDecodeBase64([]byte(link.Host))
+	if err != nil {
+		return ""
+	}
+	host := string(decoded)
+	if at := strings.LastIndex(host, "@"); at >= 0 {
+		var userInfo string
+		userInfo, host = host[:at], host[at+1:]
+		// Some apps encode method:id@host:port and describe TLS and the transport
+		// with parameters of their own. Read as a standard link, such a node would
+		// connect without TLS and send the ID in the clear.
+		if strings.Contains(userInfo, ":") {
+			return reasonUnsupportedParameters
+		}
+		id, err := url.PathUnescape(userInfo)
+		if err != nil {
+			return reasonInvalidCredentials
+		}
+		link.User = url.User(id)
+	}
+	link.Host = host
+	return ""
+}
+
+// handleVShareLink fills proxy from a VLESS or VMess AEAD link. It returns the
+// reason why the link has to be skipped, or an empty string.
+func handleVShareLink(names map[string]int, url *url.URL, scheme string, proxy map[string]any) string {
 	// Xray VMessAEAD / VLESS share link standard
 	// https://github.com/XTLS/Xray-core/discussions/716
 	query := url.Query()
 	if url.Hostname() == "" {
-		return errors.New("url.Hostname() is empty")
+		return reasonMissingHost
 	}
 	if url.Port() == "" {
-		return errors.New("url.Port() is empty")
+		return reasonMissingPort
 	}
 	proxy["type"] = scheme
 	proxy["server"] = url.Hostname()
@@ -42,11 +71,8 @@ func handleVShareLink(names map[string]int, url *url.URL, scheme string, proxy m
 	if sni := query.Get("sni"); sni != "" {
 		proxy["servername"] = sni
 	}
-	if realityPublicKey := query.Get("pbk"); realityPublicKey != "" {
-		proxy["reality-opts"] = map[string]any{
-			"public-key": realityPublicKey,
-			"short-id":   query.Get("sid"),
-		}
+	if realityOpts := realityOptions(query); realityOpts != nil {
+		proxy["reality-opts"] = realityOpts
 	}
 
 	switch query.Get("packetEncoding") {
@@ -115,7 +141,7 @@ func handleVShareLink(names map[string]int, url *url.URL, scheme string, proxy m
 		if earlyData := query.Get("ed"); earlyData != "" {
 			med, err := strconv.Atoi(earlyData)
 			if err != nil {
-				return fmt.Errorf("bad WebSocket max early data size: %v", err)
+				return reasonInvalidEarlyData
 			}
 			switch network {
 			case "ws":
@@ -165,7 +191,45 @@ func handleVShareLink(names map[string]int, url *url.URL, scheme string, proxy m
 	// Allocate the name only after validation succeeds so rejected links do
 	// not consume a name slot.
 	proxy["name"] = uniqueName(names, url.Fragment)
-	return nil
+	return ""
+}
+
+// realityOptions builds reality-opts from the link parameters. It returns nil
+// when the link has no REALITY public key.
+func realityOptions(query url.Values) map[string]any {
+	publicKey := query.Get("pbk")
+	if publicKey == "" {
+		return nil
+	}
+	opts := map[string]any{
+		"public-key": publicKey,
+		"short-id":   query.Get("sid"),
+	}
+	// Links without the parameter, or with an unknown value, keep the default.
+	if enabled, err := strconv.ParseBool(query.Get("support-x25519mlkem768")); err == nil {
+		opts["support-x25519mlkem768"] = enabled
+	}
+	return opts
+}
+
+// stringHeaders keeps the string values of a decoded JSON header object, and
+// returns nil when none is left. Other values cannot be sent as written, and
+// some of them would make the outbound reject the whole proxy.
+func stringHeaders(value any) map[string]any {
+	object, ok := value.(map[string]any)
+	if !ok {
+		return nil
+	}
+	headers := make(map[string]any, len(object))
+	for name, value := range object {
+		if s, ok := value.(string); ok {
+			headers[name] = s
+		}
+	}
+	if len(headers) == 0 {
+		return nil
+	}
+	return headers
 }
 
 // xhttpScalarString returns the string form of an xray extra JSON scalar that
@@ -204,6 +268,10 @@ func parseXHTTPExtra(extra map[string]any, opts map[string]any) {
 			}
 		}
 		return reuse
+	}
+
+	if headers := stringHeaders(extra["headers"]); headers != nil {
+		opts["headers"] = headers
 	}
 
 	if v, ok := extra["noGRPCHeader"].(bool); ok && v {
@@ -362,7 +430,8 @@ func parseXHTTPExtra(extra map[string]any, opts map[string]any) {
 			if host, ok := xhttpAny["host"].(string); ok && host != "" {
 				ds["host"] = host
 			}
-			if headers, ok := xhttpAny["headers"].(map[string]any); ok && len(headers) > 0 {
+			// Without headers of its own, the download side uses the upload headers.
+			if headers := stringHeaders(xhttpAny["headers"]); headers != nil {
 				ds["headers"] = headers
 			}
 

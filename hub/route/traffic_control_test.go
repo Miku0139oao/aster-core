@@ -382,6 +382,214 @@ func TestTrafficControlCSVExport(t *testing.T) {
 	require.Contains(t, response.Body.String(), ",12,34,1,0")
 }
 
+type trafficControlPoliciesResponse struct {
+	Revision  uint64 `json:"revision"`
+	Persisted *bool  `json:"persisted"`
+	Note      string `json:"note"`
+	// Raw messages tell an integer from a string that holds digits.
+	Config struct {
+		MaxStoreSize json.RawMessage `json:"max-store-size"`
+		Global       struct {
+			UploadBPS   json.RawMessage `json:"upload-bps"`
+			DownloadBPS json.RawMessage `json:"download-bps"`
+			Quota       struct {
+				TotalBytes json.RawMessage `json:"total-bytes"`
+			} `json:"quota"`
+		} `json:"global"`
+	} `json:"config"`
+}
+
+func trafficControlRequest(t *testing.T, method, path, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	request := httptest.NewRequest(method, "http://controller/api/aster"+path, strings.NewReader(body))
+	if body != "" {
+		request.Header.Set("Content-Type", "application/json")
+	}
+	response := httptest.NewRecorder()
+	router(false, "", "", Cors{}, asterRoutePolicy{}).ServeHTTP(response, request)
+	return response
+}
+
+func decodeTrafficControlPolicies(t *testing.T, response *httptest.ResponseRecorder) trafficControlPoliciesResponse {
+	t.Helper()
+	require.Equal(t, 200, response.Code, response.Body.String())
+	var policies trafficControlPoliciesResponse
+	require.NoError(t, json.Unmarshal(response.Body.Bytes(), &policies))
+	return policies
+}
+
+// requireTrafficControlError checks the status and that both error fields carry
+// the same text, which it returns.
+func requireTrafficControlError(t *testing.T, status int, response *httptest.ResponseRecorder) string {
+	t.Helper()
+	require.Equal(t, status, response.Code, response.Body.String())
+	var body map[string]string
+	require.NoError(t, json.Unmarshal(response.Body.Bytes(), &body))
+	require.NotEmpty(t, body["message"])
+	require.Equal(t, body["message"], body["error"])
+	return body["message"]
+}
+
+func TestTrafficControlCapabilitiesAdvertisePolicyPersistenceAndDiagnostics(t *testing.T) {
+	setupTrafficControlRouteTest(t)
+	response := trafficControlRequest(t, "GET", "/capabilities", "")
+	require.Equal(t, 200, response.Code)
+
+	var capabilities struct {
+		TrafficControl struct {
+			Persistence       *bool `json:"persistence"`
+			PolicyPersistence *bool `json:"policy_persistence"`
+		} `json:"traffic_control"`
+		Diagnostics struct {
+			Version int `json:"version"`
+		} `json:"diagnostics"`
+	}
+	require.NoError(t, json.Unmarshal(response.Body.Bytes(), &capabilities))
+	require.NotNil(t, capabilities.TrafficControl.Persistence)
+	require.True(t, *capabilities.TrafficControl.Persistence)
+	require.NotNil(t, capabilities.TrafficControl.PolicyPersistence)
+	require.False(t, *capabilities.TrafficControl.PolicyPersistence)
+	require.Equal(t, 1, capabilities.Diagnostics.Version)
+}
+
+func TestTrafficControlErrorsUseBothFields(t *testing.T) {
+	setupTrafficControlRouteTest(t)
+	_, revision := trafficControl.Default.Config()
+
+	message := requireTrafficControlError(t, 400, trafficControlRequest(t, "GET", "/traffic-control/reports?granularity=week", ""))
+	require.Equal(t, "invalid report granularity", message)
+
+	message = requireTrafficControlError(t, 409, trafficControlRequest(t, "PUT", "/traffic-control/policies",
+		fmt.Sprintf(`{"revision":%d,"config":{"enabled":false}}`, revision+1)))
+	require.Contains(t, message, "revision conflict")
+
+	message = requireTrafficControlError(t, 404, trafficControlRequest(t, "POST", "/traffic-control/policies/missing/reset", ""))
+	require.Equal(t, trafficControl.ErrPolicyNotFound.Error(), message)
+}
+
+func TestTrafficControlPolicyUpdateAcceptsUnits(t *testing.T) {
+	setupTrafficControlRouteTest(t)
+	fileConfig, revision := trafficControl.Default.Config()
+
+	body, err := json.Marshal(map[string]any{
+		"revision": revision,
+		"config": map[string]any{
+			"enabled": true, "store": fileConfig.StorePath, "max-store-size": "64MiB",
+			"global": map[string]any{
+				"upload-bps": 20_000_000, "download-bps": "100mbps",
+				"quota": map[string]any{"total-bytes": "100GiB", "window": "30d"},
+			},
+		},
+	})
+	require.NoError(t, err)
+	updated := decodeTrafficControlPolicies(t, trafficControlRequest(t, "PUT", "/traffic-control/policies", string(body)))
+	read := decodeTrafficControlPolicies(t, trafficControlRequest(t, "GET", "/traffic-control/policies", ""))
+	for _, policies := range []trafficControlPoliciesResponse{updated, read} {
+		require.Equal(t, "67108864", string(policies.Config.MaxStoreSize))
+		require.Equal(t, "20000000", string(policies.Config.Global.UploadBPS))
+		require.Equal(t, "100000000", string(policies.Config.Global.DownloadBPS))
+		require.Equal(t, "107374182400", string(policies.Config.Global.Quota.TotalBytes))
+		require.NotNil(t, policies.Persisted)
+		require.False(t, *policies.Persisted)
+		require.Equal(t, "runtime only; replaced by the configuration file on reload or restart", policies.Note)
+	}
+
+	// Applying the configuration file again, as a reload does, drops the update.
+	require.NoError(t, trafficControl.Default.Configure(fileConfig))
+	reloaded := decodeTrafficControlPolicies(t, trafficControlRequest(t, "GET", "/traffic-control/policies", ""))
+	require.Greater(t, reloaded.Revision, read.Revision)
+	require.Empty(t, reloaded.Config.Global.DownloadBPS)
+	require.Empty(t, reloaded.Config.Global.Quota.TotalBytes)
+	current, _ := trafficControl.Default.Config()
+	require.Equal(t, fileConfig.Policies, current.Policies)
+}
+
+func TestTrafficControlPolicyUpdateRejectsBytesPerSecond(t *testing.T) {
+	setupTrafficControlRouteTest(t)
+	before, revision := trafficControl.Default.Config()
+	message := requireTrafficControlError(t, 400, trafficControlRequest(t, "PUT", "/traffic-control/policies",
+		fmt.Sprintf(`{"revision":%d,"config":{"enabled":true,"global":{"download-bps":"100MBps"}}}`, revision)))
+	require.Contains(t, message, "bytes per second")
+	require.Contains(t, message, "mbps")
+
+	after, unchanged := trafficControl.Default.Config()
+	require.Equal(t, revision, unchanged)
+	require.Equal(t, before, after)
+}
+
+func TestTrafficControlReportKeysRoute(t *testing.T) {
+	setupTrafficControlRouteTest(t)
+	response := trafficControlRequest(t, "GET", "/traffic-control/reports/keys", "")
+	require.Equal(t, 200, response.Code)
+	require.JSONEq(t, `{"keys":[]}`, response.Body.String(), "no data must encode as [] not null")
+
+	started := time.Now().Unix()
+	session := trafficControl.Default.Open(trafficControl.Flow{})
+	require.NotNil(t, session)
+	session.Record(trafficControl.Upload, 12)
+	session.Close()
+
+	for _, query := range []string{"", "?prefix=", "?prefix=global:"} {
+		response = trafficControlRequest(t, "GET", "/traffic-control/reports/keys"+query, "")
+		require.Equal(t, 200, response.Code)
+		var payload struct {
+			Keys []trafficControl.ReportKey `json:"keys"`
+		}
+		require.NoError(t, json.Unmarshal(response.Body.Bytes(), &payload))
+		require.Len(t, payload.Keys, 1, query)
+		require.Equal(t, "global:global", payload.Keys[0].Key)
+		require.GreaterOrEqual(t, payload.Keys[0].LastSeen, started)
+	}
+
+	response = trafficControlRequest(t, "GET", "/traffic-control/reports/keys?prefix=device:", "")
+	require.Equal(t, 200, response.Code)
+	require.JSONEq(t, `{"keys":[]}`, response.Body.String())
+}
+
+func TestReportTimeFormats(t *testing.T) {
+	setupTrafficControlRouteTest(t)
+	from := time.Date(2026, time.December, 1, 0, 0, 0, 0, time.UTC).Unix()
+	to := time.Date(2026, time.December, 2, 0, 0, 0, 0, time.UTC).Unix()
+	for _, test := range []struct{ name, query string }{
+		{"unix seconds", fmt.Sprintf("from=%d&to=%d", from, to)},
+		{"utc", "from=2026-12-01T00:00:00Z&to=2026-12-02T00:00:00Z"},
+		{"encoded offset", "from=2026-12-01T08%3A00%3A00%2B08%3A00&to=2026-12-02T08%3A00%3A00%2B08%3A00"},
+		{"plain offset", "from=2026-12-01T08:00:00+08:00&to=2026-12-02T08:00:00+08:00"},
+		{"negative offset", "from=2026-11-30T19:00:00-05:00&to=2026-12-01T19:00:00-05:00"},
+		{"mixed", fmt.Sprintf("from=%d&to=2026-12-02T08:00:00+08:00", from)},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			for _, path := range []string{"/traffic-control/reports", "/traffic-control/reports/summary"} {
+				response := trafficControlRequest(t, "GET", path+"?"+test.query, "")
+				require.Equal(t, 200, response.Code, response.Body.String())
+				var payload struct {
+					From int64 `json:"from"`
+					To   int64 `json:"to"`
+				}
+				require.NoError(t, json.Unmarshal(response.Body.Bytes(), &payload))
+				require.Equal(t, from, payload.From)
+				require.Equal(t, to, payload.To)
+			}
+		})
+	}
+
+	for _, name := range []string{"from", "to"} {
+		for _, value := range []string{"yesterday", "2026-12-01", "2026-12-01T00:00:00", "1.5"} {
+			t.Run("invalid "+name+" "+value, func(t *testing.T) {
+				message := requireTrafficControlError(t, 400, trafficControlRequest(t, "GET", "/traffic-control/reports?"+name+"="+value, ""))
+				require.True(t, strings.HasPrefix(message, "invalid report "+name), message)
+				require.Contains(t, message, "Unix seconds")
+				require.Contains(t, message, "RFC 3339")
+			})
+		}
+	}
+
+	t.Run("inverted range", func(t *testing.T) {
+		message := requireTrafficControlError(t, 400, trafficControlRequest(t, "GET", "/traffic-control/reports?from=2026-12-02T00:00:00Z&to=2026-12-01T00:00:00Z", ""))
+		require.Contains(t, message, "report range must be positive")
+	})
+}
+
 func TestTunSchemaPatchRoundTripsDNSMode(t *testing.T) {
 	base := LC.Tun{Enable: true, AutoRoute: true, DNSMode: "", ProcessorsPerChannel: 1}
 

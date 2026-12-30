@@ -1,275 +1,230 @@
 package openvpn
 
 import (
+	"bytes"
 	"errors"
+
+	"github.com/rasky/go-lzo"
 )
 
 const (
 	lzoCompressNone = 0xFA // not compressed
 	lzoCompressLZO  = 0x66 // LZO compressed
+)
 
-	// maxLZODecompressedSize bounds a single decompressed data packet.
-	// OpenVPN decompresses into a fixed frame buffer sized for the tunnel MTU
-	// (1500 bytes); the cap leaves plenty of margin while preventing a small
-	// compressed payload from expanding without bound.
-	maxLZODecompressedSize = 16 * 1024
+const (
+	// maxLZOOutput bounds one decompressed packet. OpenVPN decompresses into a
+	// buffer for the tunnel MTU of 1500 bytes, so this leaves plenty of margin
+	// while a small packet cannot expand without bound.
+	maxLZOOutput = 16 * 1024
 
-	lzoM2MaxOffset = 0x0800
+	// maxUncompressedPacket bounds a packet that was sent uncompressed. No IP
+	// packet is larger.
+	maxUncompressedPacket = 65535
 )
 
 var ErrLZODecompress = errors.New("lzo decompression failed")
 
+// lzo1xState is what the previous LZO1X instruction was. It decides the meaning
+// of instructions below 16.
+type lzo1xState uint8
+
+const (
+	// lzo1xAfterMatch follows a match without trailing literals, and is also the
+	// state at the start of a stream. A small instruction is a literal run.
+	lzo1xAfterMatch lzo1xState = iota
+	// lzo1xAfterRun follows a literal run. A small instruction is a match of 3
+	// bytes.
+	lzo1xAfterRun
+	// lzo1xAfterTrailing follows the 1 to 3 literals that belong to a match. A
+	// small instruction is a match of 2 bytes.
+	lzo1xAfterTrailing
+)
+
+// lzo1xScanner consumes an LZO1X stream. Its methods return false when the input
+// is too short or the output would become too large.
+type lzo1xScanner struct {
+	src  []byte // input that was not consumed yet
+	left int    // output that is still allowed
+}
+
+func (s *lzo1xScanner) readByte() (b byte, ok bool) {
+	if len(s.src) == 0 {
+		return 0, false
+	}
+	b = s.src[0]
+	s.src = s.src[1:]
+	return b, true
+}
+
+// readOffset reads the two offset bytes of a match.
+func (s *lzo1xScanner) readOffset() (low, high byte, ok bool) {
+	if len(s.src) < 2 {
+		return 0, 0, false
+	}
+	low, high = s.src[0], s.src[1]
+	s.src = s.src[2:]
+	return low, high, true
+}
+
+// readLength reads an extended length and adds base to it. It fails as soon as
+// the length exceeds the output that is left, so it cannot overflow.
+func (s *lzo1xScanner) readLength(base int) (n int, ok bool) {
+	for {
+		b, ok := s.readByte()
+		if !ok {
+			return 0, false
+		}
+		if b != 0 {
+			last := int(b) + base
+			if n > s.left-last {
+				return 0, false
+			}
+			return n + last, true
+		}
+		if n > s.left-255 {
+			return 0, false
+		}
+		n += 255
+	}
+}
+
+// produce accounts for n bytes of output.
+func (s *lzo1xScanner) produce(n int) bool {
+	if n > s.left {
+		return false
+	}
+	s.left -= n
+	return true
+}
+
+// literals skips n bytes of input that are copied to the output.
+func (s *lzo1xScanner) literals(n int) bool {
+	if n > len(s.src) || !s.produce(n) {
+		return false
+	}
+	s.src = s.src[n:]
+	return true
+}
+
+// lzo1xOutputSize returns the size src decompresses to, by walking the LZO1X
+// instructions without producing any output. src excludes the comp-lzo header.
+// It returns ErrLZODecompress when the stream ends before its end marker, or as
+// soon as the size exceeds limit.
+func lzo1xOutputSize(src []byte, limit int) (int, error) {
+	s := lzo1xScanner{src: src, left: limit}
+	state := lzo1xAfterMatch
+
+	op, ok := s.readByte()
+	if !ok {
+		return 0, ErrLZODecompress
+	}
+	// Only the first instruction can be a short form of a literal run.
+	if op > 17 {
+		n := int(op) - 17
+		if !s.literals(n) {
+			return 0, ErrLZODecompress
+		}
+		state = lzo1xAfterRun
+		if n < 4 {
+			state = lzo1xAfterTrailing
+		}
+		if op, ok = s.readByte(); !ok {
+			return 0, ErrLZODecompress
+		}
+	}
+
+	for {
+		if op < 16 && state == lzo1xAfterMatch {
+			n := int(op) + 3
+			if op == 0 {
+				if n, ok = s.readLength(15 + 3); !ok {
+					return 0, ErrLZODecompress
+				}
+			}
+			if !s.literals(n) {
+				return 0, ErrLZODecompress
+			}
+			state = lzo1xAfterRun
+		} else {
+			var n int
+			// The low bits of the second to last byte of a match are the number
+			// of literals that follow it.
+			trailing := int(op & 3)
+			switch {
+			case op >= 64:
+				n = int(op>>5) + 1
+				_, ok = s.readByte()
+			case op >= 16:
+				mask := byte(31)
+				if op < 32 {
+					mask = 7
+				}
+				n = int(op&mask) + 2
+				if op&mask == 0 {
+					if n, ok = s.readLength(int(mask) + 2); !ok {
+						return 0, ErrLZODecompress
+					}
+				}
+				var low, high byte
+				low, high, ok = s.readOffset()
+				if ok && op < 32 && op&8 == 0 && low>>2 == 0 && high == 0 {
+					return limit - s.left, nil // end marker
+				}
+				trailing = int(low & 3)
+			default:
+				n = 2
+				if state == lzo1xAfterRun {
+					n = 3
+				}
+				_, ok = s.readByte()
+			}
+			if !ok || !s.produce(n) || !s.literals(trailing) {
+				return 0, ErrLZODecompress
+			}
+			state = lzo1xAfterMatch
+			if trailing > 0 {
+				state = lzo1xAfterTrailing
+			}
+		}
+		if op, ok = s.readByte(); !ok {
+			return 0, ErrLZODecompress
+		}
+	}
+}
+
 // lzo1xDecompressSafe handles OpenVPN comp-lzo data packets.
 // First byte is the compression header, followed by the payload.
+// Decompressed packets never exceed maxLZOOutput; larger ones are rejected before
+// memory is allocated for them.
 func lzo1xDecompressSafe(src []byte) ([]byte, error) {
 	if len(src) == 0 {
 		return nil, ErrLZODecompress
 	}
 
-	switch src[0] {
+	header, payload := src[0], src[1:]
+	switch header {
 	case lzoCompressNone:
-		if len(src) > 1 {
-			return src[1:], nil
+		if len(payload) > maxUncompressedPacket {
+			return nil, ErrLZODecompress
 		}
-		return nil, nil
+		if len(payload) == 0 {
+			return nil, nil
+		}
+		return payload, nil
 	case lzoCompressLZO:
-		if len(src) > 1 {
-			return lzo1xDecompressBounded(src[1:], maxLZODecompressedSize)
+		size, err := lzo1xOutputSize(payload, maxLZOOutput)
+		if err != nil {
+			return nil, err
 		}
-		return nil, nil
+		out, err := lzo.Decompress1X(bytes.NewReader(payload), len(payload), size)
+		if err != nil {
+			return nil, ErrLZODecompress
+		}
+		return out, nil
 	default:
 		return nil, ErrLZODecompress
 	}
-}
-
-// lzo1xDecompressBounded decodes an LZO1X stream, rejecting output larger than
-// maxOut. The standard go-lzo decoder grows its output slice without limit
-// (its outLen argument is only a preallocation hint), which lets a crafted
-// payload expand into a decompression bomb; OpenVPN decompresses into a fixed
-// destination buffer and drops packets that do not fit.
-func lzo1xDecompressBounded(src []byte, maxOut int) ([]byte, error) {
-	if maxOut < 0 {
-		return nil, ErrLZODecompress
-	}
-	capacity := len(src)
-	if capacity > maxOut {
-		capacity = maxOut
-	}
-	out := make([]byte, 0, capacity)
-	pos := 0
-	var ip byte
-	var t, mPos, v16 int
-	var last2 byte
-	var ok bool
-
-	readU8 := func() (byte, bool) {
-		if pos >= len(src) {
-			return 0, false
-		}
-		b := src[pos]
-		pos++
-		return b, true
-	}
-	readU16 := func() (int, bool) {
-		b0, ok := readU8()
-		if !ok {
-			return 0, false
-		}
-		b1, ok := readU8()
-		if !ok {
-			return 0, false
-		}
-		return int(b0) + int(b1)<<8, true
-	}
-	readMulti := func(base int) (int, bool) {
-		total := 0
-		for {
-			b, ok := readU8()
-			if !ok {
-				return 0, false
-			}
-			if b == 0 {
-				total += 255
-				if total > maxOut {
-					return 0, false
-				}
-				continue
-			}
-			total += int(b) + base
-			if total > maxOut {
-				return 0, false
-			}
-			return total, true
-		}
-	}
-	appendLiteral := func(n int) bool {
-		if n < 0 || n > len(src)-pos || len(out)+n > maxOut {
-			return false
-		}
-		out = append(out, src[pos:pos+n]...)
-		pos += n
-		return true
-	}
-	copyMatch := func(matchPos, n int) bool {
-		if matchPos < 0 || matchPos >= len(out) || n < 0 || len(out)+n > maxOut {
-			return false
-		}
-		for i := 0; i < n; i++ {
-			out = append(out, out[matchPos])
-			matchPos++
-		}
-		return true
-	}
-
-	ip, ok = readU8()
-	if !ok {
-		return nil, ErrLZODecompress
-	}
-	if ip > 17 {
-		t = int(ip) - 17
-		if t < 4 {
-			goto matchNext
-		}
-		if !appendLiteral(t) {
-			return nil, ErrLZODecompress
-		}
-		goto firstLiteralRun
-	}
-
-beginLoop:
-	t = int(ip)
-	if t >= 16 {
-		goto match
-	}
-	if t == 0 {
-		t, ok = readMulti(15)
-		if !ok {
-			return nil, ErrLZODecompress
-		}
-	}
-	if !appendLiteral(t + 3) {
-		return nil, ErrLZODecompress
-	}
-
-firstLiteralRun:
-	ip, ok = readU8()
-	if !ok {
-		return nil, ErrLZODecompress
-	}
-	last2 = ip
-	t = int(ip)
-	if t >= 16 {
-		goto match
-	}
-	mPos = len(out) - (1 + lzoM2MaxOffset)
-	mPos -= t >> 2
-	ip, ok = readU8()
-	if !ok {
-		return nil, ErrLZODecompress
-	}
-	mPos -= int(ip) << 2
-	if mPos < 0 {
-		return nil, ErrLZODecompress
-	}
-	if !copyMatch(mPos, 3) {
-		return nil, ErrLZODecompress
-	}
-	goto matchDone
-
-match:
-	t = int(ip)
-	last2 = ip
-	if t >= 64 {
-		mPos = len(out) - 1
-		mPos -= (t >> 2) & 7
-		ip, ok = readU8()
-		if !ok {
-			return nil, ErrLZODecompress
-		}
-		mPos -= int(ip) << 3
-		t = (t >> 5) - 1
-		goto copyMatchOp
-	} else if t >= 32 {
-		t &= 31
-		if t == 0 {
-			t, ok = readMulti(31)
-			if !ok {
-				return nil, ErrLZODecompress
-			}
-		}
-		mPos = len(out) - 1
-		v16, ok = readU16()
-		if !ok {
-			return nil, ErrLZODecompress
-		}
-		mPos -= v16 >> 2
-		last2 = byte(v16 & 0xFF)
-	} else if t >= 16 {
-		mPos = len(out)
-		mPos -= (t & 8) << 11
-		t &= 7
-		if t == 0 {
-			t, ok = readMulti(7)
-			if !ok {
-				return nil, ErrLZODecompress
-			}
-		}
-		v16, ok = readU16()
-		if !ok {
-			return nil, ErrLZODecompress
-		}
-		mPos -= v16 >> 2
-		if mPos == len(out) {
-			return out, nil
-		}
-		mPos -= 0x4000
-		last2 = byte(v16 & 0xFF)
-	} else {
-		mPos = len(out) - 1
-		mPos -= t >> 2
-		ip, ok = readU8()
-		if !ok {
-			return nil, ErrLZODecompress
-		}
-		mPos -= int(ip) << 2
-		if mPos < 0 {
-			return nil, ErrLZODecompress
-		}
-		if !copyMatch(mPos, 2) {
-			return nil, ErrLZODecompress
-		}
-		goto matchDone
-	}
-
-copyMatchOp:
-	if mPos < 0 {
-		return nil, ErrLZODecompress
-	}
-	if !copyMatch(mPos, t+2) {
-		return nil, ErrLZODecompress
-	}
-
-matchDone:
-	t = int(last2 & 3)
-	if t == 0 {
-		goto matchEnd
-	}
-matchNext:
-	if !appendLiteral(t) {
-		return nil, ErrLZODecompress
-	}
-	ip, ok = readU8()
-	if !ok {
-		return nil, ErrLZODecompress
-	}
-	goto match
-
-matchEnd:
-	ip, ok = readU8()
-	if !ok {
-		return nil, ErrLZODecompress
-	}
-	goto beginLoop
 }
 
 // lzo1xCompressSafe handles OpenVPN comp-lzo data packets.

@@ -10,15 +10,27 @@ import (
 	"github.com/metacubex/randv2"
 )
 
+// The versions are derived from the system clock during package initialization. A device
+// without a battery-backed clock may boot years in the past, so the Chrome, curl and
+// Firefox versions have a lower bound.
+
 // The Chrome version generator will suffer from deviation of a normal distribution.
 
 func ChromeVersion() int {
+	return chromeVersionAt(time.Now())
+}
+
+func chromeVersionAt(now time.Time) int {
 	// Start from Chrome 144, released on 2026.1.13.
 	startVersion := 144
 	timeStart := time.Date(2026, 1, 13, 0, 0, 0, 0, time.UTC).Unix() / 86400
-	timeCurrent := time.Now().Unix() / 86400
+	timeCurrent := now.Unix() / 86400
 	timeDiff := int((timeCurrent - timeStart - 35)) - int(math.Floor(math.Pow(randv2.Float64(), 2)*105))
-	return startVersion + (timeDiff / 35) // It's 31.15 currently.
+	version := startVersion + (timeDiff / 35) // It's 31.15 currently.
+	if version < startVersion {
+		return startVersion // the GREASE helpers below cannot index with a negative version
+	}
+	return version
 }
 
 var safariMinorMap [25]int = [25]int{
@@ -30,20 +42,36 @@ var safariMinorMap [25]int = [25]int{
 // The following version generators use deterministic generators, but with the distribution scaled by a curve.
 
 func CurlVersion() string {
+	return curlVersionAt(time.Now())
+}
+
+func curlVersionAt(now time.Time) string {
 	// curl 8.0.0 was released on 20/03/2023.
-	timeCurrent := time.Now().Unix() / 86400
+	timeCurrent := now.Unix() / 86400
 	timeStart := time.Date(2023, 3, 20, 0, 0, 0, 0, time.UTC).Unix() / 86400
 	timeDiff := int((timeCurrent - timeStart - 60)) - int(math.Floor(math.Pow(randv2.Float64(), 2)*165))
 	minorValue := int(timeDiff / 57) // The release cadence is actually 56.67 days.
+	if minorValue < 0 {
+		minorValue = 0
+	}
 	return "8." + strconv.Itoa(minorValue) + ".0"
 }
 
 func FirefoxVersion() int {
+	return firefoxVersionAt(time.Now())
+}
+
+func firefoxVersionAt(now time.Time) int {
 	// Firefox 128 ESR was released on 09/07/2023.
-	timeCurrent := time.Now().Unix() / 86400
+	startVersion := 128
+	timeCurrent := now.Unix() / 86400
 	timeStart := time.Date(2024, 7, 29, 0, 0, 0, 0, time.UTC).Unix() / 86400
 	timeDiff := timeCurrent - timeStart - 25 - int64(math.Floor(math.Pow(randv2.Float64(), 2)*50))
-	return int(timeDiff/30) + 128
+	version := int(timeDiff/30) + startVersion
+	if version < startVersion {
+		return startVersion
+	}
+	return version
 }
 
 func SafariVersion() string {

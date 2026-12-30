@@ -1,6 +1,7 @@
 package trie_test
 
 import (
+	"fmt"
 	"net/netip"
 	"reflect"
 	"strings"
@@ -264,6 +265,66 @@ func TestValidAndSplitDomainMatchesReference(t *testing.T) {
 		if gotOK && cap(gotParts) != cap(wantParts) {
 			t.Fatalf("ValidAndSplitDomain(%q) cap = %d, want %d", domain, cap(gotParts), cap(wantParts))
 		}
+	}
+}
+
+func TestInvalidDomainReasons(t *testing.T) {
+	tests := []struct {
+		domain string
+		reason string
+	}{
+		{"", "domain is empty"},
+		{".", "trailing dot is not allowed"},
+		{"example.com.", "trailing dot is not allowed"},
+		{" example.com", "leading whitespace is not allowed"},
+		{"example.com\t", "trailing whitespace is not allowed"},
+		{"A..COM", "label 2 is empty"},
+		{"..com", "label 2 is empty"},
+		{"stun.+", `"+" wildcard is only allowed in the first label`},
+		{"a.+.b", `"+" wildcard is only allowed in the first label`},
+		{"+.+.com", `"+" wildcard is only allowed in the first label`},
+		{"+", `"+" wildcard must be followed by another label`},
+		{"a+b.com", `"+" wildcard must occupy the entire label 1`},
+		{"a*b.com", `"*" wildcard must occupy the entire label 1`},
+		{"www.*a.com", `"*" wildcard must occupy the entire label 2`},
+	}
+	for _, test := range tests {
+		tree := trie.New[netip.Addr]()
+		err := tree.Insert(test.domain, localIP)
+		assert.ErrorIsf(t, err, trie.ErrInvalidDomain, "should reject %q", test.domain)
+		assert.EqualError(t, err, fmt.Sprintf("invalid domain %q: %s", test.domain, test.reason))
+		assert.Truef(t, tree.IsEmpty(), "rejected domain %q changed the trie", test.domain)
+	}
+}
+
+// TestDomainLookupDoesNotAllocate also covers rejected queries: explaining an
+// invalid domain is reserved for Insert and ValidateDomain.
+func TestDomainLookupDoesNotAllocate(t *testing.T) {
+	tree := trie.New[netip.Addr]()
+	for _, domain := range []string{"*.example.com", "+.foo.com", "www.google.com"} {
+		assert.NoError(t, tree.Insert(domain, localIP))
+	}
+	set := tree.NewDomainSet()
+	queries := []struct {
+		domain string
+		hit    bool
+	}{
+		{"www.example.com", true},
+		{"a.b.foo.com", true},
+		{"www.google.com", true},
+		{"www.unknown.dev", false},
+		{"www..com", false},
+		{"www.example.com.", false},
+	}
+	for _, query := range queries {
+		var searchHit, setHit bool
+		allocs := testing.AllocsPerRun(100, func() {
+			searchHit = tree.Search(query.domain) != nil
+			setHit = set.Has(query.domain)
+		})
+		assert.Zerof(t, allocs, "query %q allocates", query.domain)
+		assert.Equalf(t, query.hit, searchHit, "Search(%q)", query.domain)
+		assert.Equalf(t, query.hit, setHit, "Has(%q)", query.domain)
 	}
 }
 

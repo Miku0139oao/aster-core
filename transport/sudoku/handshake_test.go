@@ -375,7 +375,7 @@ func TestUoTPacketConnReadFrom(t *testing.T) {
 
 	var stream []byte
 	stream = append(stream, frame("example.com:53", 0, "dns")...)         // domain peers are dropped
-	stream = append(stream, frame("8.8.8.8:53", 0, "too long for p")...)  // consumed, reported as short
+	stream = append(stream, frame("8.8.8.8:53", 0, "too long for p")...)  // truncated to the size of p
 	stream = append(stream, frame("[::ffff:1.2.3.4]:5353", 300, "ok")...) // padded address, mapped IPv6
 	client, server := net.Pipe()
 	defer client.Close()
@@ -386,8 +386,8 @@ func TestUoTPacketConnReadFrom(t *testing.T) {
 
 	pc := NewUoTPacketConn(client)
 	p := make([]byte, 8)
-	if _, _, err := pc.ReadFrom(p); !errors.Is(err, io.ErrShortBuffer) {
-		t.Fatalf("oversized datagram: err = %v, want io.ErrShortBuffer", err)
+	if n, _, err := pc.ReadFrom(p); err != nil || string(p[:n]) != "too long" {
+		t.Fatalf("oversized datagram: %q, %v, want it truncated to %d bytes", p[:n], err, len(p))
 	}
 	n, from, err := pc.ReadFrom(p)
 	if err != nil || string(p[:n]) != "ok" {
@@ -403,7 +403,7 @@ func TestUoTPacketConnWaitReadFromLargeDatagram(t *testing.T) {
 	payload := bytes.Repeat([]byte{0x5a}, payloadLen)
 
 	// A domain peer is dropped; the large datagram that follows must be delivered
-	// whole rather than dropped as io.ErrShortBuffer by a fixed read buffer.
+	// whole rather than truncated to a fixed read buffer.
 	domainAddr, err := EncodeAddress("example.com:53")
 	if err != nil {
 		t.Fatal(err)

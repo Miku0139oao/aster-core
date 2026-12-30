@@ -35,25 +35,23 @@ type dhcpClient struct {
 
 var _ dnsClient = (*dhcpClient)(nil)
 
+// currentClients returns the clients of the latest DHCP answer. An update replaces
+// the slice and never changes its elements, so callers can range over the result
+// without holding the lock. They must not modify it.
+func (d *dhcpClient) currentClients() []dnsClient {
+	d.lock.Lock()
+	defer d.lock.Unlock()
+	return d.clients
+}
+
 // Address implements dnsClient
 func (d *dhcpClient) Address() string {
-	clients := d.clientsSnapshot()
+	clients := d.currentClients()
 	addrs := make([]string, 0, len(clients))
 	for _, c := range clients {
 		addrs = append(addrs, c.Address())
 	}
 	return strings.Join(addrs, ",")
-}
-
-func (d *dhcpClient) clientsSnapshot() []dnsClient {
-	d.lock.Lock()
-	defer d.lock.Unlock()
-	if len(d.clients) == 0 {
-		return nil
-	}
-	clients := make([]dnsClient, len(d.clients))
-	copy(clients, d.clients)
-	return clients
 }
 
 func (d *dhcpClient) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.Msg, err error) {
@@ -67,7 +65,8 @@ func (d *dhcpClient) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.Msg,
 }
 
 func (d *dhcpClient) ResetConnection() {
-	for _, client := range d.clientsSnapshot() {
+	// The lock is not held during the resets: they can block, and queries need it.
+	for _, client := range d.currentClients() {
 		client.ResetConnection()
 	}
 }

@@ -57,6 +57,10 @@ aster:
     - edge-anytls
 ```
 
+啟用 Aster 時請一併設定 Controller 的 `secret`（和 `aster.secret` 不同）。沒設時啟動會印出提醒，而且 `PUT /configs` 只能重新載入目前的設定檔。
+
+`external-controller` 綁在非 loopback 位址時，該位址不提供 Admin API，日誌會印出警告；請改用 `external-controller-tls`、`external-controller-unix`，或綁在 `127.0.0.1`。
+
 ## 設定欄位
 
 | 欄位 | 必填 | 說明 |
@@ -103,7 +107,7 @@ aster:
 - `applied_revision`：listener runtime 已套用狀態。
 - `pending`：兩者不一致。
 
-所有 mutation 都必須帶目前 revision，藉此避免 lost update。
+更新與刪除使用者必須帶目前 revision，藉此避免 lost update。建立使用者、重設流量與輪替訂閱可以省略，核心會使用目前的 revision。
 
 典型流程：
 
@@ -122,7 +126,7 @@ sequenceDiagram
     API-->>UI: revision = 5
 ```
 
-若另一個 client 已先寫入，request 會得到 `409 Conflict`，管理端應重新讀取，而不是盲目重試舊 payload。
+若另一個 client 已先寫入，帶有舊 revision 的 request 會得到 `409 Conflict`，回應的 `current_revision` 是目前的 revision；管理端應重新讀取，而不是盲目重試舊 payload。
 
 ## Traffic 模型
 
@@ -143,7 +147,9 @@ Reset traffic 會增加 generation，避免 reset 前仍在途的舊 snapshot �
 
 ## Subscription
 
-只有設定 `public-base-url` 才會回傳 subscription URL。Public hostname 會作為 proxy link server，port 則取自 listener 實際監聽位址。
+只有設定 `public-base-url` 才會回傳 subscription URL。Public hostname 會作為 proxy link server，port 則取自 listener 實際監聽位址。沒有網址時，`subscription_url_unavailable` 會說明原因。
+
+預設內容是 Base64 編碼的分享連結；網址加上 `?format=clash` 會回傳含 `proxies` 的 YAML，可以直接當作 proxy provider 的網址。
 
 Eligible：
 

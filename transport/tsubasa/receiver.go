@@ -19,6 +19,9 @@ const (
 	// receiveBytes 是 r.held 的上限，accept 在納入成員封包前以它擋下超額
 	// 封包；r.buffered 另計修復符號位元組，不受這個值限制。
 	receiveBytes = 2*connWindow + receiveSlack
+	// repairBudget 是所有條帶合計可保留的修復符號位元組。最舊的未完成條帶
+	// 不受此限，否則成員額度也用完時，接收端會無法前進。
+	repairBudget = receiveBytes / 2
 	// 單一條帶的包號跨度與成員數上限，發送端用同一組數值。
 	receiveStripeSpan    = 1024
 	receiveStripePackets = 256
@@ -36,8 +39,10 @@ type receiver struct {
 	largest, settled, floor, next uint64
 	seen                          map[uint64]bool // accept 或修復還原寫入、位於 floor 以上的包號
 	stripes                       []*receiveStripe
-	buffered                      int // 條帶保留的成員與修復符號位元組總數
-	held                          int // 其中屬於成員封包的位元組數
+	buffered                      int            // 條帶保留的成員與修復符號位元組總數
+	held                          int            // 其中屬於成員封包的位元組數
+	repairHeld                    int            // 所有條帶保留的修復符號位元組，受 repairBudget 限制
+	oldest                        *receiveStripe // 最舊的未完成條帶，沒有時為 nil
 
 	allClocks arrivalClock           // 不分路徑的整體到達時序
 	clocks    map[byte]*arrivalClock // 各路徑的到達時序，首次收到該路徑才建立
@@ -311,8 +316,12 @@ func (r *receiver) advance(w uint64) {
 	for len(r.stripes) != 0 && r.stripes[0].first < w {
 		r.buffered -= r.stripes[0].bytes
 		r.held -= r.stripes[0].held
+		r.repairHeld -= r.stripes[0].repairBytes()
 		r.stripes[0] = nil
 		r.stripes = r.stripes[1:]
+	}
+	if r.oldest != nil && r.oldest.first < w {
+		r.findOldest()
 	}
 	if r.next < w {
 		// 只刪 seen 中 <w 的項目，並讓 next 至少等於 w。
@@ -364,11 +373,95 @@ func (r *receiver) locateStripe(first uint64) (int, bool) {
 	})
 }
 
-// insertStripe 在 at 插入一個起始於 first 的新條帶並回傳它。
+// insertStripe 在 at 插入一個起始於 first 的新條帶並回傳它。新條帶比 oldest
+// 更舊時由它接手：原本的 oldest 不再有額度豁免，合計超過預算就捨棄它的修復
+// 符號。其他條帶本來就在預算內，所以只需要處理這一條。
 func (r *receiver) insertStripe(at int, first uint64) *receiveStripe {
 	s := &receiveStripe{stripeSummary: stripeSummary{first: first}}
 	r.stripes = slices.Insert(r.stripes, at, s)
+	if prev := r.oldest; prev == nil || first < prev.first {
+		r.oldest = s
+		if prev != nil && r.repairHeld > repairBudget {
+			r.dropRepairs(prev)
+		}
+	}
 	return s
+}
+
+// findOldest 重新找出最舊的未完成條帶，只在原本那條完成或移除時需要。
+func (r *receiver) findOldest() {
+	r.oldest = nil
+	for _, s := range r.stripes {
+		if !s.whole {
+			r.oldest = s
+			return
+		}
+	}
+}
+
+// repairBytes 是本條帶保留的修復符號位元組。
+func (s *receiveStripe) repairBytes() int { return s.bytes - s.held }
+
+// dropRepairs 捨棄條帶的修復符號，保留成員與已確定的形狀。
+func (r *receiver) dropRepairs(s *receiveStripe) {
+	n := s.repairBytes()
+	s.bytes -= n
+	r.buffered -= n
+	r.repairHeld -= n
+	s.repairs, s.parity = nil, 0
+}
+
+// repairNeed 回傳收下 f 要增加的位元組數，會被忽略的修復幀為 0；oldest 表示
+// f 屬於最舊的未完成條帶，或會建立比它更舊的條帶。
+func (r *receiver) repairNeed(f streamFrame) (need int, oldest bool) {
+	shape, ok := repairShapeOf(f)
+	if !ok || shape.first < r.floor || !r.stripeAllowed(shape.first, shape.last) {
+		return 0, false
+	}
+	at, found := r.locateStripe(shape.first)
+	if !found {
+		if shape.first < r.next {
+			return 0, false
+		}
+		return len(f.data), r.oldest == nil || shape.first < r.oldest.first
+	}
+	s := r.stripes[at]
+	if s.whole || len(s.repairs) >= 2*shape.sources+8 {
+		return 0, false
+	}
+	if s.sources != 0 && (s.sources != shape.sources || s.last != shape.last || s.symWidth != shape.width) {
+		return 0, false
+	}
+	if _, dup := s.repairs[f.seed]; dup {
+		return 0, false
+	}
+	return len(f.data), s == r.oldest
+}
+
+// repairsFit 判斷封包 pn 的修復幀能否收下。預算內只需加總長度；超過時，
+// 帶有最舊未完成條帶修復符號的封包仍放行，其餘只計入真的會保留的位元組。
+func (r *receiver) repairsFit(pn uint64, frames []streamFrame) bool {
+	size := 0
+	for i := range frames {
+		if frames[i].kind == frameRepair && frames[i].id <= pn {
+			size += len(frames[i].data)
+		}
+	}
+	if size == 0 || r.repairHeld+size <= repairBudget {
+		return true
+	}
+	size = 0
+	for i := range frames {
+		if frames[i].kind != frameRepair || frames[i].id > pn {
+			continue
+		}
+		need, oldest := r.repairNeed(frames[i])
+		if oldest {
+			return true
+		}
+		size += need
+	}
+	return size == 0 || r.repairHeld+size <= repairBudget
 }
 
 func (r *receiver) setOf(first uint64) *receiveStripe {
@@ -446,6 +539,9 @@ func (r *receiver) accept(path byte, pn, back uint64, frames []streamFrame, own 
 		}
 	} else if beyond {
 		return // 範圍外的封包不保留也不確認，交給發送端處理
+	}
+	if !r.repairsFit(pn, frames) {
+		return // 必須在寫入 seen 之前判斷，才等同沒收到、不會被確認
 	}
 	if !beyond {
 		r.seen[pn] = true
@@ -549,8 +645,8 @@ func (r *receiver) stripeForRepair(first uint64) (*receiveStripe, bool) {
 }
 
 // storeParity 收下一個修復符號：同一 seed 只留第一份，單一條帶的修復
-// 數量以 2*sources+8 為上限，並同步累加緩衝位元組。f.data 已是本封包
-// 專屬的拷貝，之後不會再被改動。
+// 數量以 2*sources+8 為上限，並同步累加緩衝位元組。f.data 借用整個封包的
+// 緩衝區，複製後才保留，否則很短的符號也會留住整個封包，計數就不準。
 func (r *receiver) storeParity(s *receiveStripe, f streamFrame) bool {
 	if _, dup := s.repairs[f.seed]; dup {
 		return false
@@ -561,10 +657,11 @@ func (r *receiver) storeParity(s *receiveStripe, f streamFrame) bool {
 	if s.repairs == nil {
 		s.repairs = make(map[uint32][]byte)
 	}
-	s.repairs[f.seed] = f.data
+	s.repairs[f.seed] = slices.Clone(f.data)
 	s.parity = len(s.repairs)
 	s.bytes += len(f.data)
 	r.buffered += len(f.data)
+	r.repairHeld += len(f.data)
 	return true
 }
 
@@ -574,6 +671,12 @@ func (r *receiver) takeRepair(f streamFrame, deliver func(streamFrame)) {
 	shape, ok := repairShapeOf(f)
 	if !ok || shape.first < r.floor || !r.stripeAllowed(shape.first, shape.last) {
 		return
+	}
+	// 同一封包可能帶多個修復幀：封包因最舊條帶放行時，其他條帶仍受預算限制。
+	if r.repairHeld+len(f.data) > repairBudget {
+		if _, oldest := r.repairNeed(f); !oldest {
+			return
+		}
 	}
 	s, ok := r.stripeForRepair(shape.first)
 	if !ok || s.whole {
@@ -639,8 +742,12 @@ func (r *receiver) markWhole(s *receiveStripe) {
 	s.whole, s.received = true, s.sources
 	r.buffered -= s.bytes
 	r.held -= s.held
+	r.repairHeld -= s.repairBytes()
 	s.bytes, s.held = 0, 0
 	s.kept, s.repairs = nil, nil
+	if s == r.oldest {
+		r.findOldest()
+	}
 }
 
 // rebuildMembers 收集 kept 中缺的 idx 與對應半段來源後呼叫

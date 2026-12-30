@@ -123,6 +123,46 @@ func TestDomainSetWildcardFallbackAtEnd(t *testing.T) {
 	assert.False(t, set.Has("a.a.a"))
 }
 
+// TestDomainSetWildcardShadow covers literal branches that start like a query
+// but end elsewhere: they must neither hide a wildcard match nor create one.
+func TestDomainSetWildcardShadow(t *testing.T) {
+	tests := []struct {
+		patterns []string
+		hit      string
+		miss     string
+	}{
+		{
+			patterns: []string{"*.example.com", "dead.a.example.com"},
+			hit:      "a.example.com",
+			miss:     "b.a.example.com",
+		},
+		{
+			patterns: []string{"*.*.example.com", "dead.*.a.example.com", "dead.b.a.example.com"},
+			hit:      "b.a.example.com",
+			miss:     "a.example.com",
+		},
+		{
+			patterns: []string{"*.*.*.example.com", "*.a.example.com"},
+			hit:      "b.c.a.example.com",
+			miss:     "d.b.c.a.example.com",
+		},
+	}
+	for _, test := range tests {
+		tree := trie.New[struct{}]()
+		var builder trie.DomainSetBuilder
+		for _, pattern := range test.patterns {
+			assert.NoError(t, tree.Insert(pattern, struct{}{}))
+			assert.NoError(t, builder.Insert(pattern))
+		}
+		assert.NotNilf(t, tree.Search(test.hit), "trie %q", test.patterns)
+		assert.Nilf(t, tree.Search(test.miss), "trie %q", test.patterns)
+		for _, set := range []*trie.DomainSet{tree.NewDomainSet(), builder.Build()} {
+			assert.Truef(t, set.Has(test.hit), "patterns %q query %q", test.patterns, test.hit)
+			assert.Falsef(t, set.Has(test.miss), "patterns %q query %q", test.patterns, test.miss)
+		}
+	}
+}
+
 func TestDomainSetCase(t *testing.T) {
 	tree := trie.New[struct{}]()
 	for _, domain := range []string{"example.com", "+.mixed.example.org"} {

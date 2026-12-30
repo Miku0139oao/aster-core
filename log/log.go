@@ -175,6 +175,7 @@ func emitArgs(logLevel LogLevel, args ...any) {
 }
 
 func dispatch(event Event) {
+	recordRecent(event)
 	// Avoid queueing events no subscriber accepts (for example console INFO
 	// lines while only an error-level /logs client is attached).
 	if source.HasSubscribers() && LogLevel(subscriberMinLevel.Load()) <= event.LogLevel {

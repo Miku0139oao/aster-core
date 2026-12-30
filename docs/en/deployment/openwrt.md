@@ -1,5 +1,7 @@
 # OpenWrt and Nikki
 
+To get the binary, see [Downloads](/en/downloads). Use this project's `aster-core` package, or decompress the `linux-amd64-v1` file (or the one for your architecture) from [`Prerelease-main`](https://github.com/Miku0139oao/aster-core/releases/tag/Prerelease-main) and install it as `/usr/libexec/aster-core`. Do not use Mihomo binaries redistributed by third parties, such as copies hosted on Tencent Cloud.
+
 ## How the integration works
 
 The Aster OpenWrt package:
@@ -14,9 +16,9 @@ Nikki therefore does not need init-script or LuCI code changes.
 
 ## Requirements
 
-- OpenWrt 24.10 or newer.
+- Building from source requires OpenWrt 25.12 or newer. The 24.10 feed has no Go 1.27; use the [prebuilt binary](#install-without-building) there.
 - Packages feed.
-- `golang/host`
+- `golang1.27/host`
 - `upx/host`
 - Target dependencies: CA bundle, `ip-full`, `kmod-inet-diag`, `kmod-tun`, `kmod-sched-bpf`
 
@@ -26,7 +28,7 @@ Nikki therefore does not need init-script or LuCI code changes.
 cp -r openwrt/aster-core /path/to/openwrt/package/aster-core
 cd /path/to/openwrt
 ./scripts/feeds update packages
-./scripts/feeds install golang upx
+./scripts/feeds install golang1.27 upx
 make menuconfig
 make package/aster-core/compile V=s
 ```
@@ -48,6 +50,24 @@ make package/aster-core/compile V=s \
 
 It must be an absolute Linux path the OpenWrt build environment can read.
 
+## Version string
+
+The package version is a date, such as `2026.12.27`. The core version printed by `mihomo -v` is separate:
+
+| Source | Version |
+| --- | --- |
+| `PKG_SOURCE_VERSION` is a full 40-character commit ID | `alpha-main-<first 7 characters>` |
+| `PKG_SOURCE_VERSION` is a branch or tag, or `ASTER_CORE_LOCAL_SOURCE` is set | `alpha-openwrt-<package version>` |
+
+Set `ASTER_CORE_VERSION` to use your own string. Clean the package first so that an earlier build is not reused:
+
+```sh
+make package/aster-core/clean
+make package/aster-core/compile V=s ASTER_CORE_VERSION=alpha-openwrt-custom
+```
+
+Keep the `alpha-` prefix so that the built-in updater uses `Prerelease-main`. The updater only checks whether the strings are equal, so a dashboard keeps offering an update while yours differs from the published one.
+
 ## Before publishing a feed
 
 The repository recipe’s `PKG_SOURCE_VERSION:=main` and `PKG_MIRROR_HASH:=skip` are only for development.
@@ -62,7 +82,17 @@ For a production feed:
 
 ## Switching from an existing Mihomo package
 
-Older Nikki:
+Older Nikki uses a separate Mihomo package. OpenWrt 25.12 and newer use apk. Name only the Mihomo package that is installed:
+
+```sh
+apk del mihomo-meta
+apk add --allow-untrusted ./aster-core-*.apk
+apk add nikki luci-app-nikki
+```
+
+The first step may keep `mihomo-meta` because Nikki still needs a `mihomo` provider; installing Aster then replaces it. `--allow-untrusted` is needed because a package you built yourself is not signed with a key the router trusts.
+
+On systems that still use opkg:
 
 ```sh
 opkg remove mihomo-meta mihomo-alpha --force-depends
@@ -73,8 +103,6 @@ opkg install nikki luci-app-nikki
 `--force-depends` is only for briefly removing a concrete provider. You must install Aster immediately so the virtual `mihomo` dependency is restored.
 
 Newer Nikki may ship the core inside its own package and also provide `mihomo`. In that case do not delete Nikki. After Aster is installed, the higher alternatives priority selects Aster. Removing Aster restores Nikki’s bundled core.
-
-APK-based snapshots should use the matching `apk add/del`.
 
 ## Verify
 
@@ -93,6 +121,67 @@ Mihomo Meta ...
 ```
 
 `Mihomo Meta` is an intentional compatibility string. Nikki’s LuCI backend parses it.
+
+## Install without building
+
+Every `Prerelease-main` release has prebuilt binaries. Print the router's package architecture:
+
+```sh
+. /etc/openwrt_release; echo "$DISTRIB_ARCH"
+```
+
+Then pick the matching download name:
+
+| OpenWrt architecture | Download name |
+| --- | --- |
+| `x86_64` | `amd64-v1` |
+| `aarch64_*` | `arm64` |
+| `arm_cortex-a7*` | `armv7` |
+| `mipsel_24kc` | `mipsle-softfloat` |
+
+Other names are in the `output` column of the `linux` rows in [`.github/build-targets.txt`](https://github.com/Miku0139oao/aster-core/blob/main/.github/build-targets.txt).
+
+Download the binary and check it. Change `arch` to your download name:
+
+```sh
+cd /tmp
+arch=arm64
+base=https://github.com/Miku0139oao/aster-core/releases/download/Prerelease-main
+
+wget -O version.txt "$base/version.txt"
+wget -O checksums.txt "$base/checksums.txt"
+file="aster-core-linux-${arch}-$(cat version.txt).gz"
+wget -O "$file" "$base/$file"
+
+grep -F "  ./$file" checksums.txt > aster-core.sha256 && sha256sum -c aster-core.sha256
+```
+
+The last command must print `OK` before you continue. BusyBox `sha256sum` has no `--ignore-missing`, so `grep` first selects the line for this file. If the check fails, download all three files again: the release may have been replaced in between.
+
+The prebuilt binary is not UPX-packed, so check the free space with `df -h /overlay` first. Then install the binary and point `/usr/bin/mihomo` at it:
+
+```sh
+mkdir -p /usr/libexec
+gzip -dc "$file" > /usr/libexec/aster-core.new &&
+  chmod 0755 /usr/libexec/aster-core.new &&
+  mv /usr/libexec/aster-core.new /usr/libexec/aster-core &&
+  ln -sf /usr/libexec/aster-core /usr/bin/mihomo
+/usr/bin/mihomo -v
+```
+
+If decompression fails, delete `/usr/libexec/aster-core.new`; the previous core is still in place.
+
+The package manager does not know about these files:
+
+- Keep the installed Mihomo package, or the Nikki package that bundles a core. Nikki still needs it to satisfy its `mihomo` dependency.
+- Install the packages Aster uses if they are missing: `ca-bundle`, `ip-full`, `kmod-inet-diag`, `kmod-tun` and `kmod-sched-bpf`.
+- Installing, upgrading or removing a package that provides `/usr/bin/mihomo` may rewrite the link. Run `/usr/bin/mihomo -v` afterward, and repeat the `ln -sf` command if it does not print the version you installed.
+
+## Update
+
+If you installed the `aster-core` package, update it by installing a newer package. The dashboard's core update replaces the binary directly. The package manager still records the old version, and a later package operation may put the old binary back. The replacement is also not UPX-packed and takes more overlay space.
+
+If you installed a prebuilt binary, repeat the steps above or use the dashboard, then restart Nikki.
 
 ## dae-like Kernel DIRECT (recommended)
 

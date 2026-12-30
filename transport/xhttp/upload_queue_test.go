@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -298,6 +299,89 @@ func TestUploadQueueRetainsPacketsMapAfterOOODrain(t *testing.T) {
 	require.Empty(t, q.packets)
 	require.Equal(t, uint64(3), q.nextSeq)
 	require.NoError(t, q.Close())
+}
+
+func TestUploadQueueDropsStaleSequence(t *testing.T) {
+	reserved := 0
+	q := NewUploadQueue(2, 8)
+	q.SetByteBudget(func(n int) bool {
+		reserved += n
+		return true
+	}, func(n int) { reserved -= n })
+
+	buf := make([]byte, 8)
+	require.NoError(t, q.Push(Packet{Seq: 0, Payload: []byte("a")}))
+	n, err := q.Read(buf)
+	require.NoError(t, err)
+	require.Equal(t, "a", string(buf[:n]))
+
+	for range 1000 {
+		require.NoError(t, q.CanPush(0))
+		require.NoError(t, q.Push(Packet{Seq: 0, Payload: []byte("stale")}))
+	}
+	require.Zero(t, q.storedPackets())
+	require.Zero(t, q.queuedBytes)
+	require.Zero(t, reserved)
+
+	// A full queue still accepts a resent packet, and only that.
+	require.NoError(t, q.Push(Packet{Seq: 2, Payload: []byte("c")}))
+	require.NoError(t, q.Push(Packet{Seq: 1, Payload: []byte("b")}))
+	require.NoError(t, q.CanPush(0))
+	require.NoError(t, q.Push(Packet{Seq: 0, Payload: []byte("stale")}))
+	require.ErrorIs(t, q.CanPush(3), ErrQueueTooLarge)
+	require.Equal(t, 2, reserved)
+
+	for _, want := range []string{"b", "c"} {
+		n, err = q.Read(buf)
+		require.NoError(t, err)
+		require.Equal(t, want, string(buf[:n]))
+	}
+	require.Zero(t, q.queuedBytes)
+	require.Zero(t, reserved)
+
+	require.NoError(t, q.Close())
+	require.ErrorIs(t, q.CanPush(0), io.ErrClosedPipe)
+	require.ErrorIs(t, q.Push(Packet{Seq: 0, Payload: []byte("stale")}), io.ErrClosedPipe)
+}
+
+func TestUploadQueueAcceptsReaderAfterPackets(t *testing.T) {
+	q := NewUploadQueue(2, 8)
+	require.NoError(t, q.Push(Packet{Seq: 0, Payload: []byte("a")}))
+	buf := make([]byte, 8)
+	n, err := q.Read(buf)
+	require.NoError(t, err)
+	require.Equal(t, "a", string(buf[:n]))
+
+	// A stream has no sequence number, so it is never a resent packet.
+	require.NoError(t, q.Push(Packet{Reader: io.NopCloser(strings.NewReader("stream"))}))
+	n, err = q.Read(buf)
+	require.NoError(t, err)
+	require.Equal(t, "stream", string(buf[:n]))
+	require.NoError(t, q.Close())
+}
+
+// closeHook is an upload stream without data that runs when it is closed.
+type closeHook func()
+
+func (closeHook) Read([]byte) (int, error) { return 0, io.EOF }
+
+func (h closeHook) Close() error {
+	h()
+	return nil
+}
+
+func TestUploadQueueClosesReaderOutsideLock(t *testing.T) {
+	q := NewUploadQueue(2, 8)
+	closed := 0
+	require.NoError(t, q.Push(Packet{Reader: closeHook(func() {
+		closed++
+		require.True(t, q.mu.TryLock(), "the queue is locked while its reader closes")
+		q.mu.Unlock()
+		require.ErrorIs(t, q.CanPush(0), io.ErrClosedPipe)
+	})}))
+	require.NoError(t, q.Close())
+	require.NoError(t, q.Close())
+	require.Equal(t, 1, closed)
 }
 
 func BenchmarkUploadQueueSequential(b *testing.B) {

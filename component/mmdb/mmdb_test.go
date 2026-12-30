@@ -1,15 +1,22 @@
 package mmdb
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
 	"net"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	C "github.com/Miku0139oao/aster-core/constant"
+
+	"github.com/oschwald/maxminddb-golang"
 )
 
 // TestReplaceIPConcurrentLookups exercises the reader swap under the race
@@ -166,6 +173,223 @@ func TestReplaceASNConcurrentLookups(t *testing.T) {
 	case err := <-errCh:
 		t.Fatal(err)
 	default:
+	}
+}
+
+// optReplaceTarget describes one kind of database for the tests that have to
+// hold for both of them.
+type optReplaceTarget struct {
+	name      string
+	path      func() string
+	replace   func(path string, data []byte) error
+	lookup    func() string
+	oldData   string
+	newData   string
+	oldResult string
+	newResult string
+}
+
+func optReplaceTargets() []optReplaceTarget {
+	ip := net.ParseIP("1.2.3.4")
+	return []optReplaceTarget{
+		{
+			name:      "ip",
+			path:      C.Path.MMDB,
+			replace:   ReplaceIP,
+			lookup:    func() string { return strings.Join(IPInstance().LookupCode(ip), ",") },
+			oldData:   "sing-a",
+			newData:   "sing-b",
+			oldResult: "aa",
+			newResult: "bb",
+		},
+		{
+			name:    "asn",
+			path:    C.Path.ASN,
+			replace: ReplaceASN,
+			lookup: func() string {
+				asn, name := ASNInstance().LookupASN(ip)
+				return asn + " " + name
+			},
+			oldData:   "ipinfo-a",
+			newData:   "ipinfo-b",
+			oldResult: "12345 TestNet",
+			newResult: "222 NetB",
+		},
+	}
+}
+
+// setup loads the old database from a new home directory. It returns the path of
+// the file and makes the test restore whatever it changes about replacing it.
+func (target optReplaceTarget) setup(t *testing.T) string {
+	t.Helper()
+	optResetMMDBState(t)
+	dir := t.TempDir()
+	optSetTestHomeDir(t, dir)
+	path := target.path()
+	if err := os.WriteFile(path, optMMDBFixture(t, target.oldData), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	target.assertLookup(t, target.oldResult)
+
+	oldRename, oldOpen, oldDelays := renameDatabase, openDatabaseFile, replaceDelays
+	t.Cleanup(func() {
+		renameDatabase, openDatabaseFile, replaceDelays = oldRename, oldOpen, oldDelays
+	})
+	// The simulated failures come on top of real ones, so use the delays of the
+	// system that has them.
+	replaceDelays = defaultReplaceDelays("windows")
+	return path
+}
+
+func (target optReplaceTarget) assertLookup(t *testing.T, want string) {
+	t.Helper()
+	if got := target.lookup(); got != want {
+		t.Fatalf("lookup = %q, want %q", got, want)
+	}
+}
+
+// assertFile checks the content of path and that no staged file is left over.
+func (target optReplaceTarget) assertFile(t *testing.T, path, fixture string) {
+	t.Helper()
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, optMMDBFixture(t, fixture)) {
+		t.Fatalf("the database file does not hold %s", fixture)
+	}
+	entries, err := os.ReadDir(filepath.Dir(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("directory holds %v, want only the database", entries)
+	}
+}
+
+var errOptFileInUse = errors.New("file is in use")
+
+func TestReplaceRetriesRename(t *testing.T) {
+	for _, target := range optReplaceTargets() {
+		t.Run(target.name, func(t *testing.T) {
+			path := target.setup(t)
+			attempts := 0
+			renameDatabase = func(from, to string) error {
+				attempts++
+				if attempts <= 2 {
+					return errOptFileInUse
+				}
+				return os.Rename(from, to)
+			}
+
+			if err := target.replace(path, optMMDBFixture(t, target.newData)); err != nil {
+				t.Fatalf("replace: %v", err)
+			}
+			if attempts < 3 {
+				t.Fatalf("renamed after %d attempts, want at least 3", attempts)
+			}
+			target.assertLookup(t, target.newResult)
+			target.assertFile(t, path, target.newData)
+		})
+	}
+}
+
+func TestReplaceRetriesOpen(t *testing.T) {
+	for _, target := range optReplaceTargets() {
+		t.Run(target.name, func(t *testing.T) {
+			path := target.setup(t)
+			attempts := 0
+			openDatabaseFile = func(file string) (*maxminddb.Reader, error) {
+				attempts++
+				if attempts <= 2 {
+					return nil, errOptFileInUse
+				}
+				return maxminddb.Open(file)
+			}
+
+			if err := target.replace(path, optMMDBFixture(t, target.newData)); err != nil {
+				t.Fatalf("replace: %v", err)
+			}
+			if attempts < 3 {
+				t.Fatalf("opened after %d attempts, want at least 3", attempts)
+			}
+			target.assertLookup(t, target.newResult)
+			target.assertFile(t, path, target.newData)
+		})
+	}
+}
+
+func TestReplaceFailureServesOldDatabase(t *testing.T) {
+	for _, target := range optReplaceTargets() {
+		t.Run(target.name, func(t *testing.T) {
+			path := target.setup(t)
+			replaceDelays.rename = []time.Duration{time.Millisecond, time.Millisecond}
+			attempts := 0
+			renameDatabase = func(string, string) error {
+				attempts++
+				return errOptFileInUse
+			}
+
+			err := target.replace(path, optMMDBFixture(t, target.newData))
+			if !errors.Is(err, errOptFileInUse) {
+				t.Fatalf("replace error = %v, want %v", err, errOptFileInUse)
+			}
+			if attempts != 3 {
+				t.Fatalf("renamed %d times, want one attempt and two retries", attempts)
+			}
+			target.assertLookup(t, target.oldResult)
+			target.assertFile(t, path, target.oldData)
+
+			// The next update works again.
+			renameDatabase = os.Rename
+			replaceDelays = defaultReplaceDelays("windows")
+			if err := target.replace(path, optMMDBFixture(t, target.newData)); err != nil {
+				t.Fatalf("replace after a failure: %v", err)
+			}
+			target.assertLookup(t, target.newResult)
+		})
+	}
+}
+
+// Lookups must not end up without a database, whatever happens to the file.
+func TestReplaceServesNewDatabaseWhenFileCannotBeOpened(t *testing.T) {
+	for _, target := range optReplaceTargets() {
+		t.Run(target.name, func(t *testing.T) {
+			path := target.setup(t)
+			replaceDelays.open = []time.Duration{time.Millisecond, time.Millisecond}
+			attempts := 0
+			openDatabaseFile = func(string) (*maxminddb.Reader, error) {
+				attempts++
+				return nil, errOptFileInUse
+			}
+
+			err := target.replace(path, optMMDBFixture(t, target.newData))
+			if !errors.Is(err, errOptFileInUse) {
+				t.Fatalf("replace error = %v, want %v", err, errOptFileInUse)
+			}
+			if attempts != 3 {
+				t.Fatalf("opened %d times, want one attempt and two retries", attempts)
+			}
+			target.assertLookup(t, target.newResult)
+			target.assertFile(t, path, target.newData)
+		})
+	}
+}
+
+func TestReplaceDelaysAreBounded(t *testing.T) {
+	delays := defaultReplaceDelays("windows")
+	if len(delays.rename) == 0 || len(delays.open) == 0 {
+		t.Fatalf("Windows delays = %+v, want retries for both steps", delays)
+	}
+	var total time.Duration
+	for _, delay := range append(slices.Clone(delays.rename), delays.open...) {
+		total += delay
+	}
+	if total > time.Second {
+		t.Fatalf("lookups can be held up for %s, want at most one second", total)
+	}
+	if delays := defaultReplaceDelays("linux"); len(delays.rename) != 0 || len(delays.open) != 0 {
+		t.Fatalf("Linux delays = %+v, want none", delays)
 	}
 }
 

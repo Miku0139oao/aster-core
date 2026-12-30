@@ -40,7 +40,7 @@ sudo /usr/bin/aster-core -d /etc/mihomo -t
 
 ## 目錄與權限
 
-建議：
+新安裝的套件已經把 `config.yaml` 設為 `0600`。從舊套件升級，或自己建立檔案時，用下面的指令確認權限：
 
 ```sh
 sudo install -d -m 700 /etc/mihomo
@@ -48,7 +48,7 @@ sudo chmod 600 /etc/mihomo/config.yaml
 sudo chmod 600 /etc/mihomo/aster-state.json* 2>/dev/null || true
 ```
 
-如果 service 使用專用 user，請把 owner 改成該 account。Aster store directory 必須符合 owner-only 規則。
+如果 service 使用專用 user，請把 owner 改成該 account。Aster store directory 必須由執行服務的帳號擁有，且不可讓 group 或 other 寫入。
 
 ## 主服務
 
@@ -67,11 +67,27 @@ Unit 執行：
 重新載入：
 
 ```sh
-sudo /usr/bin/aster-core -d /etc/mihomo -t
 sudo systemctl reload aster-core
 ```
 
-先 `-t`，再 reload，避免把明顯無效設定交給執行中服務。
+單元會先用 `-t` 檢查設定，通過才通知核心重新載入。檢查失敗時指令會回報錯誤，服務繼續用原本的設定執行。原因可以從日誌看到：
+
+```sh
+sudo journalctl -u aster-core -n 20 --no-pager
+```
+
+檢查期間可能出現 `can't open cache file` 警告，因為執行中的核心正在使用 `cache.db`，可以忽略。
+
+用 drop-in 改過 `ExecStart` 的 `-d` 或 `-f` 時，要一起覆寫 `ExecReload`。執行 `sudo systemctl edit aster-core`，空白的那一行用來清掉原本的指令：
+
+```ini
+[Service]
+ExecStart=
+ExecStart=/usr/bin/aster-core -d /srv/aster-core
+ExecReload=
+ExecReload=/usr/bin/aster-core -d /srv/aster-core -t
+ExecReload=/bin/kill -HUP $MAINPID
+```
 
 ## 多實例
 
@@ -109,6 +125,14 @@ Package unit 可能授予：
 
 這組能力涵蓋多種 Mihomo 功能，但權限很高。若只跑 HTTP/SOCKS client，可建立更小權限的自訂 unit。
 
+套件的單元另外限制了這些行為：
+
+- `/home`、`/root` 與 `/run/user` 是唯讀。設定目錄請放在 `/etc/mihomo`；一定要放在家目錄時，用 drop-in 設定 `ProtectHome=false`。
+- 新建立的檔案只有擁有者能讀（`UMask=0077`）。
+- 不能載入核心模組、讀取核心日誌、修改 cgroup，也不能取得額外權限。
+
+單元沒有開啟 `ProtectSystem`、`ProtectKernelTunables`、`ProtectClock` 與 `PrivateTmp`，因為更新核心、透明代理、NTP 寫入系統時間與放在 `/tmp` 的 Unix socket 需要這些存取。用不到這些功能時，可以在 drop-in 自行開啟。
+
 ## 手動 binary service
 
 範例：
@@ -122,6 +146,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 ExecStart=/usr/local/bin/aster-core -d /etc/mihomo
+ExecReload=/usr/local/bin/aster-core -d /etc/mihomo -t
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=5

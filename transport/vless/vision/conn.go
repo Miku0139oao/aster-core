@@ -20,6 +20,20 @@ import (
 
 var _ N.ExtendedConn = (*Conn)(nil)
 
+const (
+	// maxEmptyContinueFrames is how many consecutive PaddingContinue frames
+	// without content a single read skips, so a peer that streams them cannot
+	// keep ReadBuffer looping. Padding does not count as content.
+	maxEmptyContinueFrames = 1024
+
+	// maxConsecutiveEmptyBlocks is the empty frame at which a read fails.
+	maxConsecutiveEmptyBlocks = maxEmptyContinueFrames + 1
+)
+
+// ErrTooManyEmptyBlocks is returned when the peer keeps sending padding frames
+// that carry no content.
+var ErrTooManyEmptyBlocks = errors.New("XTLS Vision received too many empty padding frames")
+
 // A Conn relays in both directions at once, and the two directions do not keep
 // to their own state: FilterTLS mutates the sniffing fields from the read and
 // the write path alike, while Upstream, FrontHeadroom and the Replaceable
@@ -52,6 +66,7 @@ type Conn struct {
 
 	// Owned by the read path.
 	readRemainingBuffer  *buf.Buffer
+	readRemainingErr     error // arrived with readRemainingBuffer, reported after its data
 	readRemainingContent int
 	readRemainingPadding int
 
@@ -112,19 +127,18 @@ func (vc *Conn) Read(b []byte) (int, error) {
 	return vc.ExtendedReader.Read(b)
 }
 
-// maxEmptyContinueFrames bounds the consecutive zero-length PaddingContinue
-// frames accepted by a single read, so a peer streaming empty headers cannot
-// keep ReadBuffer looping.
-const maxEmptyContinueFrames = 1024
-
 func (vc *Conn) ReadBuffer(buffer *buf.Buffer) error {
-	emptyContinueFrames := 0
+	emptyBlocks := 0
 	for {
 		if vc.readRemainingBuffer != nil {
 			_, err := buffer.ReadOnceFrom(vc.readRemainingBuffer)
 			if vc.readRemainingBuffer.IsEmpty() {
 				vc.readRemainingBuffer.Release()
 				vc.readRemainingBuffer = nil
+				if err == nil {
+					err = vc.readRemainingErr
+				}
+				vc.readRemainingErr = nil
 			}
 			return err
 		}
@@ -141,26 +155,24 @@ func (vc *Conn) ReadBuffer(buffer *buf.Buffer) error {
 			split := buffer.FreeLen() < readSize
 			if split {
 				readBuffer = buf.NewSize(readSize)
-				vc.readRemainingBuffer = readBuffer
 			}
 			n, err := vc.ExtendedReader.Read(readBuffer.FreeBytes()[:readSize])
 			readBuffer.Truncate(n)
 			vc.readRemainingContent -= n
 			vc.FilterTLS(readBuffer.Bytes())
-			if split {
-				// Hand the caller what fits and keep the rest buffered. Do not
-				// recurse into the top branch: it would turn a failed outer read
-				// into io.EOF and drop the outer error when the inner copy fails.
-				_, innerErr := buffer.ReadOnceFrom(vc.readRemainingBuffer)
-				if vc.readRemainingBuffer.IsEmpty() {
-					vc.readRemainingBuffer.Release()
-					vc.readRemainingBuffer = nil
-				}
-				if err == nil {
-					err = innerErr
-				}
+			if !split {
+				return err
 			}
-			return err
+			if readBuffer.IsEmpty() {
+				readBuffer.Release()
+				return err
+			}
+			// Back to top, which hands the caller what fits and keeps the rest.
+			// An error that arrived with the data is not lost, it follows the
+			// last byte.
+			vc.readRemainingBuffer = readBuffer
+			vc.readRemainingErr = err
+			continue
 		}
 		if vc.readRemainingPadding > 0 {
 			n, err := io.CopyN(io.Discard, vc.ExtendedReader, int64(vc.readRemainingPadding))
@@ -169,105 +181,112 @@ func (vc *Conn) ReadBuffer(buffer *buf.Buffer) error {
 			}
 			vc.readRemainingPadding -= int(n)
 		}
-		if !vc.readProcess.Load() {
-			return vc.ExtendedReader.ReadBuffer(buffer)
-		}
-		switch vc.lastCommand() {
-		case commandPaddingContinue:
-			// if vc.isTLS || vc.packetsToFilter > 0 {
-			need := PaddingHeaderLen
-			if !vc.readFilterUUID.Load() {
-				need = PaddingHeaderLen - uuid.Size
-			}
-			var header []byte
-			if buffer.FreeLen() < need {
-				header = make([]byte, need)
-			} else {
-				header = buffer.FreeBytes()[:need]
-			}
-			_, err := io.ReadFull(vc.ExtendedReader, header)
-			if err != nil {
-				return err
-			}
-			if vc.readFilterUUID.Load() {
-				vc.readFilterUUID.Store(false)
-				if !bytes.Equal(vc.userUUID[:], header[:uuid.Size]) {
-					err = fmt.Errorf("XTLS Vision server responded unknown UUID: %s", uuid.FromBytesOrNil(header[:uuid.Size]))
-					log.Errorln("%v", err)
+		if vc.readProcess.Load() {
+			switch vc.lastCommand() {
+			case commandPaddingContinue:
+				// if vc.isTLS || vc.packetsToFilter > 0 {
+				need := PaddingHeaderLen
+				if !vc.readFilterUUID.Load() {
+					need = PaddingHeaderLen - uuid.Size
+				}
+				var header []byte
+				if buffer.FreeLen() < need {
+					header = make([]byte, need)
+				} else {
+					header = buffer.FreeBytes()[:need]
+				}
+				_, err := io.ReadFull(vc.ExtendedReader, header)
+				if err != nil {
 					return err
 				}
-				header = header[uuid.Size:]
-			}
-			vc.readRemainingPadding = int(binary.BigEndian.Uint16(header[3:]))
-			vc.readRemainingContent = int(binary.BigEndian.Uint16(header[1:]))
-			command := header[0]
-			vc.readLastCommand.Store(uint32(command))
-			if log.Enabled(log.DEBUG) {
-				log.Debugln("XTLS Vision read padding: command=%d, payloadLen=%d, paddingLen=%d",
-					command, vc.readRemainingContent, vc.readRemainingPadding)
-			}
-			if command == commandPaddingContinue && vc.readRemainingContent == 0 && vc.readRemainingPadding == 0 {
-				emptyContinueFrames++
-				if emptyContinueFrames > maxEmptyContinueFrames {
-					return fmt.Errorf("XTLS Vision received too many empty padding frames: %d", emptyContinueFrames)
-				}
-			} else {
-				emptyContinueFrames = 0
-			}
-			//}
-		case commandPaddingEnd:
-			vc.readProcess.Store(false)
-		case commandPaddingDirect:
-			needReturn := false
-			if vc.input != nil {
-				_, err := buffer.ReadOnceFrom(vc.input)
-				if err != nil {
-					if !errors.Is(err, io.EOF) {
+				if vc.readFilterUUID.Load() {
+					vc.readFilterUUID.Store(false)
+					if !bytes.Equal(vc.userUUID[:], header[:uuid.Size]) {
+						err = fmt.Errorf("XTLS Vision server responded unknown UUID: %s", uuid.FromBytesOrNil(header[:uuid.Size]))
+						log.Errorln("%v", err)
 						return err
 					}
+					header = header[uuid.Size:]
 				}
-				if vc.input.Len() == 0 {
-					needReturn = true
-					if vc.inputInline {
-						*vc.input = bytes.Reader{} // drop the reference to rawInput's memory
+				vc.readRemainingPadding = int(binary.BigEndian.Uint16(header[3:]))
+				vc.readRemainingContent = int(binary.BigEndian.Uint16(header[1:]))
+				command := header[0]
+				vc.readLastCommand.Store(uint32(command))
+				if log.Enabled(log.DEBUG) {
+					log.Debugln("XTLS Vision read padding: command=%d, payloadLen=%d, paddingLen=%d",
+						command, vc.readRemainingContent, vc.readRemainingPadding)
+				}
+				// A block with content ends this call, so the counter only ever
+				// covers consecutive blocks.
+				if command == commandPaddingContinue && vc.readRemainingContent == 0 {
+					emptyBlocks++
+					if emptyBlocks >= maxConsecutiveEmptyBlocks {
+						return ErrTooManyEmptyBlocks
 					}
-					vc.input = nil
-				} else { // buffer is full
+				}
+				continue
+				//}
+			case commandPaddingEnd:
+				vc.readProcess.Store(false)
+				continue
+			case commandPaddingDirect:
+				needReturn := false
+				if vc.input != nil {
+					_, err := buffer.ReadOnceFrom(vc.input)
+					if err != nil {
+						if !errors.Is(err, io.EOF) {
+							return err
+						}
+					}
+					if vc.input.Len() == 0 {
+						needReturn = true
+						if vc.inputInline {
+							*vc.input = bytes.Reader{} // drop the reference to rawInput's memory
+						}
+						vc.input = nil
+					} else { // buffer is full
+						return nil
+					}
+				}
+				if vc.rawInput != nil {
+					// The end of input filled the buffer exactly, so rawInput has
+					// to wait for the next call.
+					if needReturn && buffer.IsFull() {
+						return nil
+					}
+					_, err := buffer.ReadOnceFrom(vc.rawInput)
+					if err != nil {
+						if !errors.Is(err, io.EOF) {
+							return err
+						}
+					}
+					needReturn = true
+					if vc.rawInput.Len() == 0 {
+						if vc.rawInputInline {
+							*vc.rawInput = bytes.Buffer{} // drop the reference to its memory
+						}
+						vc.rawInput = nil
+					}
+				}
+				if vc.input == nil && vc.rawInput == nil {
+					vc.readProcess.Store(false)
+					vc.ExtendedReader = N.NewExtendedReader(vc.netConn)
+					if log.Enabled(log.DEBUG) {
+						log.Debugln("XTLS Vision direct read start")
+					}
+				}
+				if needReturn {
 					return nil
 				}
-			}
-			if vc.rawInput != nil {
-				_, err := buffer.ReadOnceFrom(vc.rawInput)
-				if err != nil {
-					if !errors.Is(err, io.EOF) {
-						return err
-					}
-				}
-				needReturn = true
-				if vc.rawInput.Len() == 0 {
-					if vc.rawInputInline {
-						*vc.rawInput = bytes.Buffer{} // drop the reference to its memory
-					}
-					vc.rawInput = nil
-				}
-			}
-			if vc.input == nil && vc.rawInput == nil {
-				vc.readProcess.Store(false)
-				vc.ExtendedReader = N.NewExtendedReader(vc.netConn)
+			default:
+				err := fmt.Errorf("XTLS Vision read unknown command: %d", vc.lastCommand())
 				if log.Enabled(log.DEBUG) {
-					log.Debugln("XTLS Vision direct read start")
+					log.Debugln("%v", err)
 				}
+				return err
 			}
-			if needReturn {
-				return nil
-			}
-		default:
-			err := fmt.Errorf("XTLS Vision read unknown command: %d", vc.lastCommand())
-			if log.Enabled(log.DEBUG) {
-				log.Debugln("%v", err)
-			}
-			return err
 		}
+		return vc.ExtendedReader.ReadBuffer(buffer)
 	}
 }
 

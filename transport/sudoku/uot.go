@@ -109,6 +109,8 @@ func NewUoTPacketConn(conn net.Conn) *UoTPacketConn {
 	return &UoTPacketConn{conn: conn, reader: NewUoTReader(conn)}
 }
 
+// ReadFrom reads the next datagram. Like a UDP socket it truncates a datagram that does not fit
+// in p; the next call returns the following datagram.
 func (c *UoTPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 	c.readMu.Lock()
 	defer c.readMu.Unlock()
@@ -119,12 +121,6 @@ func (c *UoTPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 		}
 
 		udpAddr, err := uotUDPAddr(addr)
-		if payloadLen > len(p) {
-			if discardErr := discardBytes(c.conn, payloadLen); discardErr != nil {
-				return 0, nil, discardErr
-			}
-			return 0, nil, io.ErrShortBuffer
-		}
 		if err != nil {
 			if discardErr := discardBytes(c.conn, payloadLen); discardErr != nil {
 				return 0, nil, discardErr
@@ -132,16 +128,20 @@ func (c *UoTPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 			log.Debugln("[Sudoku][UoT] discard datagram with invalid address %s: %v", addr, err)
 			continue
 		}
-		if _, err := io.ReadFull(c.conn, p[:payloadLen]); err != nil {
+		n := min(payloadLen, len(p))
+		if _, err := io.ReadFull(c.conn, p[:n]); err != nil {
 			return 0, nil, err
 		}
-		return payloadLen, udpAddr, nil
+		if err := discardBytes(c.conn, payloadLen-n); err != nil {
+			return 0, nil, err
+		}
+		return n, udpAddr, nil
 	}
 }
 
 // WaitReadFrom reads the next datagram into a pooled buffer sized to the frame.
-// It implements packet.WaitReadFrom so generic PacketConn readers never cap a
-// datagram at their fixed read buffer and drop it as io.ErrShortBuffer.
+// It implements packet.WaitReadFrom so generic PacketConn readers never truncate
+// a datagram to their fixed read buffer.
 func (c *UoTPacketConn) WaitReadFrom() (data []byte, put func(), addr net.Addr, err error) {
 	c.readMu.Lock()
 	defer c.readMu.Unlock()

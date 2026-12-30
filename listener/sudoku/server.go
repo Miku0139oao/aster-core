@@ -111,6 +111,12 @@ func (l *Listener) handleConn(conn net.Conn, tunnel C.Tunnel, additions ...inbou
 		} else {
 			log.Debugln("[Sudoku] handshake failed from %s: %v", conn.RemoteAddr(), err)
 		}
+		// Nobody will use this HTTPMask session again, so remove it now instead of waiting for
+		// its TTL. Only this path may do so: a fallback relay still needs the session, and after
+		// a regular Close the client may still be pulling buffered data.
+		if aborter, ok := handshakeConn.(interface{ AbortHandshake() }); ok {
+			aborter.AbortHandshake()
+		}
 		closeConns()
 		return
 	}
@@ -140,6 +146,7 @@ func (l *Listener) handleConn(conn net.Conn, tunnel C.Tunnel, additions ...inbou
 		for {
 			stream, target, err := mux.AcceptTCP()
 			if err != nil {
+				// AcceptTCP skips streams with an invalid target, so the session itself ended.
 				return
 			}
 			targetAddr := socks5.ParseAddr(target)
@@ -147,7 +154,9 @@ func (l *Listener) handleConn(conn net.Conn, tunnel C.Tunnel, additions ...inbou
 				_ = stream.Close()
 				continue
 			}
-			go l.handler.HandleSocket(targetAddr, stream, additions...)
+			// Mux streams ignore deadlines, so without the wrapper the short sniffing peek would
+			// never end when the target speaks first.
+			go l.handler.HandleSocket(targetAddr, N.NewDeadlineConn(stream), additions...)
 		}
 	default:
 		targetAddr := socks5.ParseAddr(session.Target)
@@ -207,11 +216,13 @@ func (p *uotPacket) WriteBack(b []byte, addr net.Addr) (int, error) {
 	return p.writer.WriteTo(b, addr)
 }
 
+// Drop returns the payload, a whole buffer from common/pool, and may be called more than once.
+// WriteBack stays usable afterwards because the NAT table keeps the packet for replies.
 func (p *uotPacket) Drop() {
-	if p.payload != nil {
-		// ReadDatagram allocates the payload from common/pool.
-		_ = pool.Put(p.payload)
+	if p.payload == nil {
+		return
 	}
+	_ = pool.Put(p.payload)
 	p.payload = nil
 }
 

@@ -15,33 +15,34 @@ flowchart TD
     G --> H[Controller routes]
 ```
 
-`main.go`:
+`main.go` calls `component/cli`:
 
-1. Parse flags/env.
-2. Handle `convert-ruleset`, `generate`, and `age` subcommands.
+1. Handle the `generate`, `age`, `convert-ruleset`, `convert-links`, `help`, and `version` subcommands.
+2. Parse flags/env.
 3. Set home, geodata, and age keys.
-4. Obtain config bytes or a file.
-5. On `-t`, only parse.
+4. On `-t`, only check the configuration and list every problem.
+5. Obtain config bytes or a file.
 6. In normal mode call `hub.Parse`.
-7. Register updater, post-up/down, and signals.
+7. Run post-up and wait for signals; on exit, shut down and run post-down.
 
 ## Apply config
 
 The main `hub/executor` order is:
 
 1. Lock config apply.
-2. Pause the tunnel.
-3. Update CA, experimental, and auth users.
-4. Update proxies/providers.
-5. Update rules, sniffer, hosts.
-6. Update general, NTP, DNS.
-7. Stage Aster managed listeners.
-8. Patch listeners.
-9. Configure Aster.
-10. Update TUN, iptables, tunnels.
-11. Load providers/profile/updater.
-12. Reset resolver connections.
+2. On a reload, prefetch providers to shorten the pause.
+3. Pause the tunnel.
+4. Update CA, experimental, and auth users.
+5. Update proxies.
+6. Update traffic control, sniffer, hosts.
+7. Update general, DNS, NTP.
+8. Stage Aster managed listeners, update listeners, then configure Aster.
+9. Update iptables, tunnels.
+10. Load proxy providers, profile, and rule providers.
+11. Switch to the new rules, start the new health checks, and retire providers and geodata that are no longer used.
+12. Update TUN.
 13. Resume running.
+14. Run a GC, reset resolver connections, and start UI and geodata updates in the background.
 
 This is not a full ACID transaction. Later errors can still happen after some subsystems have already updated. The Aster listener path is separately fail-closed.
 
@@ -61,7 +62,7 @@ flowchart LR
     J --> K[Transport]
 ```
 
-TCP creates a connection tracker. UDP is hashed by key onto a worker queue. When the queue is full, UDP packets may be dropped, so busy environments need a real capacity and latency test.
+TCP creates a connection tracker. All UDP packets are hashed by key onto a worker queue, and the worker creates flows and forwards packets to them. A worker queue holds 256 packets (64 under `with_low_memory`). When it is full, packets are dropped with a warning, so busy environments need a real capacity and latency test.
 
 ## Package map
 

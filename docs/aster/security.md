@@ -29,6 +29,14 @@ aster:
 
 三者不可重用。
 
+**啟用 Aster 時務必設定 Controller `secret`。** 一般 API 可以讀寫整個核心的設定與連線，不受 `aster.secret` 保護。沒設時核心會採取較保守的行為：
+
+- `PUT /configs` 只能重新載入目前的設定檔，換成其他內容會回 403。
+- HTTP 與 HTTPS Controller 的一般 API 只接受以 IP、區網名稱或 `external-controller-cors.allow-origins` 列出的主機連線。
+- 啟動與重新載入時，日誌會印出提醒。
+
+這些限制不能取代 `secret`：同一台機器或區網內的程式仍可呼叫一般 API。
+
 ## Admin route 掛載規則
 
 | Controller transport | Aster Admin |
@@ -40,6 +48,8 @@ aster:
 | Windows named pipe | 掛載 |
 
 Subscription route 仍會掛在 Controller router 上，因為 remote client 需要存取。
+
+Unix socket 與 named pipe 上的一般 API 同樣會驗證 Controller `secret`。Admin API 沒有掛載時，日誌會印出警告與替代做法。
 
 ## Same-origin
 
@@ -113,7 +123,7 @@ flowchart TD
 
 ## Unix permissions
 
-Store parent directory 必須是 owner-only，state file 使用 `0600`。若既有檔案 owner 或 mode 不安全，載入會失敗。
+Store parent directory 必須屬於執行核心的帳號，而且 group 與其他使用者不可寫入（`0755` 可以，建議 `0700`）。State file 必須是 `0600`。若既有檔案的 owner 或 mode 不安全，載入會失敗。
 
 建議：
 
@@ -162,7 +172,7 @@ Aster 已設定 `Cache-Control: no-store`，proxy 不應覆寫成可快取。
 
 ## Operational checklist
 
-- [ ] Controller secret 與 Aster secret 不同。
+- [ ] 已設定 Controller secret，而且與 Aster secret 不同。
 - [ ] Aster secret 至少 32 random bytes。
 - [ ] Plain HTTP admin 只綁 loopback。
 - [ ] Public side 只暴露必要 route。

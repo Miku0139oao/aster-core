@@ -1,9 +1,14 @@
 package trafficcontrol
 
 import (
+	"encoding/json"
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/Miku0139oao/aster-core/common/yaml"
+
+	"github.com/stretchr/testify/require"
 )
 
 func boolPointer(value bool) *bool { return &value }
@@ -108,5 +113,87 @@ func TestReportsCanBeDisabled(t *testing.T) {
 	}
 	if config.Reports.Enabled {
 		t.Fatal("reports should be disabled")
+	}
+}
+
+func TestParseConfigUnitsRoundTripAsIntegers(t *testing.T) {
+	root := t.TempDir()
+	resolve := func(path string) (string, error) { return filepath.Join(root, path), nil }
+
+	var raw RawConfig
+	require.NoError(t, yaml.Unmarshal([]byte(`
+enabled: true
+max-store-size: 128MiB
+global:
+  upload-bps: 20mbps
+  download-bps: 100mbps
+  quota:
+    total-bytes: 100GiB
+    upload-bytes: 10GB
+    download-bytes: 90GB
+    window: 30d
+    overage-upload-bps: 64kbps
+    overage-download-bps: 256kbps
+devices:
+  - id: phone
+    source-cidrs: [192.0.2.9/32]
+    download-bps: 1gbps
+`), &raw))
+	config, err := ParseConfig(&raw, resolve)
+	require.NoError(t, err)
+	require.Equal(t, int64(128<<20), config.MaxStoreSize)
+	require.Len(t, config.Policies, 2)
+	require.Equal(t, int64(20_000_000), config.Policies[0].UploadBPS)
+	require.Equal(t, int64(100_000_000), config.Policies[0].DownloadBPS)
+	require.Equal(t, QuotaConfig{
+		TotalBytes: 107_374_182_400, UploadBytes: 10_000_000_000, DownloadBytes: 90_000_000_000, Window: 30 * 24 * time.Hour,
+		OverageUploadBPS: 64_000, OverageDownloadBPS: 256_000, Portal: true,
+	}, config.Policies[0].Quota)
+	require.Equal(t, int64(1_000_000_000), config.Policies[1].DownloadBPS)
+
+	encodedJSON, err := json.Marshal(config.Raw())
+	require.NoError(t, err)
+	encodedYAML, err := yaml.Marshal(config.Raw())
+	require.NoError(t, err)
+	for _, field := range []struct{ key, value string }{
+		{"max-store-size", "134217728"},
+		{"upload-bps", "20000000"},
+		{"download-bps", "100000000"},
+		{"download-bps", "1000000000"},
+		{"total-bytes", "107374182400"},
+		{"upload-bytes", "10000000000"},
+		{"download-bytes", "90000000000"},
+		{"overage-upload-bps", "64000"},
+		{"overage-download-bps", "256000"},
+	} {
+		require.Contains(t, string(encodedJSON), `"`+field.key+`":`+field.value)
+		require.Contains(t, string(encodedYAML), field.key+": "+field.value+"\n")
+	}
+
+	var fromJSON, fromYAML RawConfig
+	require.NoError(t, json.Unmarshal(encodedJSON, &fromJSON))
+	require.NoError(t, yaml.Unmarshal(encodedYAML, &fromYAML))
+	for _, again := range []*RawConfig{&fromJSON, &fromYAML} {
+		reparsed, err := ParseConfig(again, resolve)
+		require.NoError(t, err)
+		require.Equal(t, config, reparsed)
+	}
+}
+
+func TestParseConfigRejectsNegativeIntegers(t *testing.T) {
+	for _, document := range []string{
+		"max-store-size: -1",
+		"global: {upload-bps: -1}",
+		"global: {download-bps: -1}",
+		"global: {quota: {total-bytes: -1, window: 1d}}",
+		"global: {quota: {upload-bytes: -1, window: 1d}}",
+		"global: {quota: {download-bytes: -1, window: 1d}}",
+		"global: {quota: {overage-upload-bps: -1}}",
+		"global: {quota: {overage-download-bps: -1}}",
+	} {
+		var raw RawConfig
+		require.NoError(t, yaml.Unmarshal([]byte("enabled: true\n"+document+"\n"), &raw), document)
+		_, err := ParseConfig(&raw, func(path string) (string, error) { return filepath.Join(t.TempDir(), path), nil })
+		require.Error(t, err, document)
 	}
 }

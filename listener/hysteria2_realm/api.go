@@ -1,6 +1,8 @@
 package hysteria2_realm
 
 import (
+	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -50,8 +52,14 @@ func (s *server) handle(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *server) checkRealmToken(r *http.Request) bool {
-	expected := s.realmToken
-	return expected != "" && bearer(r) == expected
+	if s.realmToken == "" {
+		return false
+	}
+	// Digests have a fixed size, so the comparison takes the same time however
+	// much of the token matches and whatever its length is.
+	expected := sha256.Sum256([]byte(s.realmToken))
+	provided := sha256.Sum256([]byte(bearer(r)))
+	return subtle.ConstantTimeCompare(provided[:], expected[:]) == 1
 }
 
 func (s *server) requestIP(r *http.Request) string {

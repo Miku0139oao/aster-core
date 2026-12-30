@@ -1,6 +1,8 @@
 package xhttp
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -98,6 +100,265 @@ func TestHTTPServerConnCloseInterruptsBlockedWrite(t *testing.T) {
 	require.ErrorIs(t, <-writeResult, os.ErrDeadlineExceeded)
 	_, err := conn.Write([]byte("after close"))
 	require.ErrorIs(t, err, io.ErrClosedPipe)
+}
+
+func TestHTTPServerConnCloseExpiresReadOnlyWithBody(t *testing.T) {
+	client, server := net.Pipe()
+	defer func() { _ = client.Close() }()
+	response := &serverLimitResponse{ResponseRecorder: httptest.NewRecorder(), conn: server}
+
+	require.NoError(t, newHTTPServerConn(response, http.NoBody).Close())
+	require.True(t, response.deadline.IsZero(), "the read that watches for a disconnect was interrupted")
+
+	require.NoError(t, newHTTPServerConn(response, server).Close())
+	require.False(t, response.deadline.IsZero(), "nothing interrupts a read of the body")
+}
+
+// stalledTimeout bounds every wait in the tests with a stalled client.
+const stalledTimeout = 10 * time.Second
+
+// stalledBodies lists how an HTTP/1 client can announce a body that it then
+// never sends. The server reads either of them to the end when it closes one.
+var stalledBodies = []struct {
+	name    string
+	headers string
+}{
+	{name: "Chunked", headers: "Transfer-Encoding: chunked\r\n"},
+	{name: "ContentLength", headers: "Content-Length: 1024\r\n"},
+}
+
+// stalledServer serves XHTTP on a socket. Its upper layer gives up on a silent
+// connection like a handshake timeout does. After it has closed the connection,
+// it reports how its read ended.
+func stalledServer(t *testing.T) (*requestHandler, string, <-chan error) {
+	t.Helper()
+	closed := make(chan error, 1)
+	handler, err := NewServerHandler(ServerOption{
+		Config: Config{Path: "/xhttp"},
+		ConnHandler: func(conn net.Conn) {
+			_ = conn.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+			_, readErr := conn.Read(make([]byte, 1))
+			_ = conn.Close()
+			closed <- readErr
+		},
+	})
+	require.NoError(t, err)
+	return handler.(*requestHandler), serverLimitListen(t, handler), closed
+}
+
+// stalledRequest sends the headers of an HTTP/1 request and nothing after them.
+// It returns the connection once the server has accepted the request.
+func stalledRequest(t *testing.T, address, method, sessionID, bodyHeaders string) net.Conn {
+	t.Helper()
+	config := Config{Path: "/xhttp"}
+	request, err := http.NewRequest(method, "http://"+address+config.NormalizedPath(), nil)
+	require.NoError(t, err)
+	require.NoError(t, config.FillStreamRequest(request, sessionID))
+	conn, status := stalledSend(t, address, request, bodyHeaders)
+	require.Equal(t, "HTTP/1.1 200 OK\r\n", status)
+	return conn
+}
+
+// stalledSend sends the headers of request over HTTP/1 and nothing after them.
+// It returns the connection and the status line of the response.
+func stalledSend(t *testing.T, address string, request *http.Request, bodyHeaders string) (net.Conn, string) {
+	t.Helper()
+	var head bytes.Buffer
+	_, _ = fmt.Fprintf(&head, "%s %s HTTP/1.1\r\nHost: %s\r\n%s", request.Method, request.URL.RequestURI(), request.Host, bodyHeaders)
+	require.NoError(t, request.Header.Write(&head))
+	head.WriteString("\r\n")
+
+	conn, err := net.Dial("tcp", address)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+	require.NoError(t, conn.SetDeadline(time.Now().Add(stalledTimeout)))
+	_, err = conn.Write(head.Bytes())
+	require.NoError(t, err)
+
+	status, err := bufio.NewReader(conn).ReadString('\n')
+	require.NoError(t, err, "the server did not answer")
+	return conn, status
+}
+
+func requireStalledClose(t *testing.T, closed <-chan error) {
+	t.Helper()
+	select {
+	case err := <-closed:
+		require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+	case <-time.After(stalledTimeout):
+		t.Fatal("Close is still waiting for the client")
+	}
+}
+
+// requireClosedByServer reads conn to the end. The server only closes it after
+// the HTTP handler has returned.
+func requireClosedByServer(t *testing.T, conn net.Conn) {
+	t.Helper()
+	_, err := io.Copy(io.Discard, conn)
+	require.NoError(t, err, "the server did not close the connection")
+}
+
+func TestStreamOneCloseDoesNotWaitForBody(t *testing.T) {
+	for _, body := range stalledBodies {
+		t.Run(body.name, func(t *testing.T) {
+			_, address, closed := stalledServer(t)
+			client := stalledRequest(t, address, http.MethodPost, "", body.headers)
+			requireStalledClose(t, closed)
+			requireClosedByServer(t, client)
+		})
+	}
+}
+
+func TestStreamUpCloseDoesNotWaitForBody(t *testing.T) {
+	for _, body := range stalledBodies {
+		t.Run(body.name, func(t *testing.T) {
+			handler, address, closed := stalledServer(t)
+			upload := stalledRequest(t, address, http.MethodPost, "session", body.headers)
+			require.NotNil(t, handler.getSession("session"))
+			download := stalledRequest(t, address, http.MethodGet, "session", "")
+			requireStalledClose(t, closed)
+			require.Nil(t, handler.getSession("session"))
+			requireClosedByServer(t, download)
+			requireClosedByServer(t, upload)
+		})
+	}
+}
+
+func TestRejectedRequestDoesNotWaitForBody(t *testing.T) {
+	fillSessions := func(t *testing.T, handler *requestHandler) {
+		for i := range maxXHTTPSessions {
+			session, err := handler.upsertSession(fmt.Sprintf("session-%d", i))
+			require.NoError(t, err)
+			session.markConnected() // an unconnected session would make room
+		}
+	}
+	testCases := []struct {
+		name       string
+		config     Config
+		method     string
+		sessionID  string
+		prepare    func(*testing.T, *requestHandler)
+		edit       func(*http.Request)
+		wantStatus int
+	}{
+		{
+			name:       "Path",
+			method:     http.MethodPost,
+			edit:       func(request *http.Request) { request.URL.Path = "/other" },
+			wantStatus: http.StatusNotFound,
+		},
+		{
+			name:       "Host",
+			config:     Config{Host: "example.com"},
+			method:     http.MethodPost,
+			wantStatus: http.StatusNotFound,
+		},
+		{
+			name:       "Mode",
+			config:     Config{Mode: "packet-up"},
+			method:     http.MethodPost,
+			wantStatus: http.StatusNotFound,
+		},
+		{
+			name:       "Options",
+			method:     http.MethodOptions,
+			wantStatus: http.StatusOK,
+		},
+		{
+			name:   "Cookies",
+			method: http.MethodPost,
+			edit: func(request *http.Request) {
+				request.Header.Set("Cookie", "a=b"+strings.Repeat("; a=b", maxXHTTPCookies))
+			},
+			wantStatus: http.StatusRequestHeaderFieldsTooLarge,
+		},
+		{
+			name:       "Padding",
+			method:     http.MethodPost,
+			edit:       func(request *http.Request) { request.Header.Del("Referer") },
+			wantStatus: http.StatusBadRequest,
+		},
+		{
+			name:       "SessionID",
+			method:     http.MethodPost,
+			sessionID:  strings.Repeat("a", maxXHTTPSessionIDBytes+1),
+			wantStatus: http.StatusBadRequest,
+		},
+		{
+			name:      "StreamUpConflict",
+			method:    http.MethodPost,
+			sessionID: "session",
+			prepare: func(t *testing.T, handler *requestHandler) {
+				session, err := handler.upsertSession("session")
+				require.NoError(t, err)
+				require.NoError(t, session.uploadQueue.Push(Packet{Reader: http.NoBody}))
+			},
+			wantStatus: http.StatusConflict,
+		},
+		{
+			name:       "StreamUpSessionLimit",
+			method:     http.MethodPost,
+			sessionID:  "session",
+			prepare:    fillSessions,
+			wantStatus: http.StatusServiceUnavailable,
+		},
+		{
+			name:       "DownloadSessionLimit",
+			method:     http.MethodGet,
+			sessionID:  "session",
+			prepare:    fillSessions,
+			wantStatus: http.StatusServiceUnavailable,
+		},
+	}
+
+	for _, testCase := range testCases {
+		for _, body := range stalledBodies {
+			t.Run(testCase.name+"/"+body.name, func(t *testing.T) {
+				config := testCase.config
+				config.Path = "/xhttp"
+				handlerValue, err := NewServerHandler(ServerOption{Config: config, ConnHandler: func(net.Conn) {}})
+				require.NoError(t, err)
+				handler := handlerValue.(*requestHandler)
+				handler.uploadIdleTimeout = 50 * time.Millisecond
+				if testCase.prepare != nil {
+					testCase.prepare(t, handler)
+				}
+				address := serverLimitListen(t, handler)
+
+				request, err := http.NewRequest(testCase.method, "http://"+address+config.NormalizedPath(), nil)
+				require.NoError(t, err)
+				require.NoError(t, config.FillStreamRequest(request, testCase.sessionID))
+				if testCase.edit != nil {
+					testCase.edit(request)
+				}
+				client, status := stalledSend(t, address, request, body.headers)
+				require.Equal(t, fmt.Sprintf("HTTP/1.1 %d %s\r\n", testCase.wantStatus, http.StatusText(testCase.wantStatus)), status)
+				requireClosedByServer(t, client)
+			})
+		}
+	}
+}
+
+func TestRejectedRequestKeepsConnection(t *testing.T) {
+	handler, err := NewServerHandler(ServerOption{Config: Config{Path: "/xhttp"}})
+	require.NoError(t, err)
+	client, err := net.Dial("tcp", serverLimitListen(t, handler))
+	require.NoError(t, err)
+	defer func() { _ = client.Close() }()
+	require.NoError(t, client.SetDeadline(time.Now().Add(stalledTimeout)))
+
+	reader := bufio.NewReader(client)
+	for range 2 {
+		_, err = io.WriteString(client, "POST /other HTTP/1.1\r\nHost: example.com\r\nContent-Length: 4\r\n\r\nbody")
+		require.NoError(t, err)
+		response, err := http.ReadResponse(reader, nil)
+		require.NoError(t, err)
+		_, err = io.Copy(io.Discard, response.Body)
+		require.NoError(t, err)
+		require.NoError(t, response.Body.Close())
+		require.Equal(t, http.StatusNotFound, response.StatusCode)
+		require.False(t, response.Close, "a complete request must not cost the connection")
+	}
 }
 
 type countingWriteCloser struct {

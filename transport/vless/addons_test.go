@@ -2,11 +2,39 @@ package vless
 
 import (
 	"bytes"
+	"io"
+	"math"
 	"strconv"
 	"testing"
 
+	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 )
+
+func TestReadAddonsRejectsInvalidLength(t *testing.T) {
+	for _, length := range []uint64{4, 1 << 20, math.MaxInt64, math.MaxUint64} {
+		t.Run(strconv.FormatUint(length, 10), func(t *testing.T) {
+			for _, field := range []uint64{1, 2} {
+				data := appendUvarint(nil, field<<3|2)
+				data = appendUvarint(data, length)
+				data = append(data, "abc"...) // shorter than every declared length
+
+				addons, err := ReadAddons(data)
+				require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+				require.Nil(t, addons)
+			}
+		})
+	}
+
+	addons, err := ReadAddons(WriteAddons(&Addons{Flow: XRV, Seed: []byte{1, 2, 3}}))
+	require.NoError(t, err)
+	require.Equal(t, XRV, addons.Flow)
+	require.Equal(t, []byte{1, 2, 3}, addons.Seed)
+
+	addons, err = ReadAddons([]byte{1<<3 | 2, 0}) // an empty field at the end of the data
+	require.NoError(t, err)
+	require.Empty(t, addons.Flow)
+}
 
 func TestAddons(t *testing.T) {
 	tests := []struct {

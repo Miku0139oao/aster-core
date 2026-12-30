@@ -55,6 +55,10 @@ type Builder struct {
 	tunnel C.Tunnel
 }
 
+// clientHelloRule: the server forwards everything to the website while it reads, so
+// a peer that does not speak TLS is being relayed from its first bytes on.
+var clientHelloRule = N.ClientHelloRule{HeaderEndsWait: N.NotTLSHandshake}
+
 func (b Builder) NewListener(l net.Listener) net.Listener {
 	return N.NewHandleContextListener(context.Background(), l, func(ctx context.Context, conn net.Conn) (net.Conn, error) {
 		forwardConn, err := inner.HandleTcp(b.tunnel, b.config.Dest, b.config.Proxy)
@@ -77,7 +81,7 @@ func (b Builder) NewListener(l net.Listener) net.Listener {
 	}, func(a any) {
 		stack := debug.Stack()
 		log.Errorln("tlsmirror server panic: %s\n%s", a, stack)
-	})
+	}, N.WithClientHelloRule(clientHelloRule))
 }
 
 type enrollmentTunnel struct {
@@ -88,10 +92,8 @@ type enrollmentTunnel struct {
 
 func (t *enrollmentTunnel) HandleTCPConn(conn net.Conn, metadata *C.Metadata) {
 	if metadata.NetWork == C.TCP && metadata.DstPort == 80 && strings.EqualFold(metadata.Host, t.controlHost) {
-		// ServeEnrollmentControlConnection leaves a watcher goroutine waiting on
-		// ctx.Done() for the lifetime of the context. Cancel it once Serve
-		// returns so that the watcher (and the retained server/listener) exits
-		// with the control connection.
+		// ServeEnrollmentControlConnection watches ctx. End the context with the
+		// control connection, so that nothing waiting on it outlives the call.
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		if err := tlsmirror.ServeEnrollmentControlConnection(ctx, conn, t.primaryKey); err != nil {

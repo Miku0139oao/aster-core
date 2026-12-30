@@ -3,7 +3,9 @@ package route
 import (
 	"bufio"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/url"
@@ -39,6 +41,31 @@ func decodeRequestJSONLimit(w http.ResponseWriter, r *http.Request, value any, l
 	return render.DecodeJSON(r.Body, value)
 }
 
+// badBodyError explains why decodeRequestJSON rejected a body. The message stays
+// the one of ErrBadRequest; the detail names the offending field when known. The
+// errors of the JSON decoder itself are described without quoting the body.
+func badBodyError(err error) *HTTPError {
+	var typeErr *json.UnmarshalTypeError
+	var sizeErr *http.MaxBytesError
+	var syntaxErr *json.SyntaxError
+	switch {
+	case errors.As(err, &typeErr) && typeErr.Field != "":
+		return newErrorDetail(ErrBadRequest.Message, fmt.Sprintf("field %q must be of type %s", typeErr.Field, typeErr.Type.Kind()))
+	case errors.As(err, &typeErr):
+		return newErrorDetail(ErrBadRequest.Message, "request body must be a JSON object")
+	case errors.As(err, &sizeErr):
+		return newErrorDetail(ErrBadRequest.Message, fmt.Sprintf("request body exceeds %d bytes", sizeErr.Limit))
+	case errors.As(err, &syntaxErr):
+		return newErrorDetail(ErrBadRequest.Message, fmt.Sprintf("request body is not valid JSON near byte %d", syntaxErr.Offset))
+	case errors.Is(err, io.ErrUnexpectedEOF):
+		return newErrorDetail(ErrBadRequest.Message, "request body ends before the JSON document is complete")
+	case errors.Is(err, io.EOF):
+		return newErrorDetail(ErrBadRequest.Message, "request body is empty")
+	default:
+		return newErrorDetail(ErrBadRequest.Message, strings.TrimPrefix(err.Error(), "json: "))
+	}
+}
+
 // isRequestBodyTooLarge reports whether err was caused by a request body
 // exceeding the MaxBytesReader limit.
 func isRequestBodyTooLarge(err error) bool {
@@ -46,16 +73,21 @@ func isRequestBodyTooLarge(err error) bool {
 	return errors.As(err, &maxErr)
 }
 
-// writeDecodeJSONError writes the response for a failed decodeRequestJSON call.
-// An oversized body is reported as 413, malformed JSON as 400.
-func writeDecodeJSONError(w http.ResponseWriter, r *http.Request, err error) {
+// decodeJSONError returns the response for a failed decodeRequestJSON call. An
+// oversized body is reported as 413, malformed JSON as 400.
+func decodeJSONError(err error) (status int, body *HTTPError) {
+	body = badBodyError(err)
 	if isRequestBodyTooLarge(err) {
-		render.Status(r, http.StatusRequestEntityTooLarge)
-		render.JSON(w, r, newError(err.Error()))
-		return
+		return http.StatusRequestEntityTooLarge, newErrorDetail(err.Error(), body.Detail)
 	}
-	render.Status(r, http.StatusBadRequest)
-	render.JSON(w, r, ErrBadRequest)
+	return http.StatusBadRequest, body
+}
+
+// writeDecodeJSONError writes the response described by decodeJSONError.
+func writeDecodeJSONError(w http.ResponseWriter, r *http.Request, err error) {
+	status, body := decodeJSONError(err)
+	render.Status(r, status)
+	render.JSON(w, r, body)
 }
 
 func isWebSocketRequest(r *http.Request) bool {

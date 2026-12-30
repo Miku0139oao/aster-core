@@ -42,7 +42,7 @@ type ShadowQuicJLSUpstream struct {
 	SNI              string `inbound:"sni,omitempty"`
 	Proxy            string `inbound:"proxy,omitempty"`
 	RateLimit        uint64 `inbound:"rate-limit,omitempty"`
-	QUICVersionProbe bool   `inbound:"quic-version-probe,omitempty"`
+	QUICVersionProbe bool   `inbound:"quic-version-probe,omitempty"` // accepted for old configurations, has no effect
 }
 
 func (u ShadowQuicUser) Build() LC.ShadowQuicUser {

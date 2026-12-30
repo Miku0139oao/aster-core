@@ -51,7 +51,13 @@ type dnsOverTLS struct {
 
 	access      sync.Mutex
 	closed      bool
-	connections deque.Deque[*dotConn] // LIFO
+	connections deque.Deque[*dotConn] // LIFO, each serves one query at a time
+
+	// Connections shared by concurrent queries, see dot_mux.go.
+	muxConns        []*dotMuxConn
+	muxDial         *dotMuxDial // dial in progress, nil if there is none
+	muxRejects      int         // shared connections in a row the server refused to share
+	serialOnlyUntil time.Time   // until then no connection is shared
 }
 
 var _ dnsClient = (*dnsOverTLS)(nil)
@@ -62,58 +68,52 @@ func (t *dnsOverTLS) Address() string {
 }
 
 func (t *dnsOverTLS) ExchangeContext(ctx context.Context, m *D.Msg) (*D.Msg, error) {
-	forceFresh := false
-	for { // retry loop; only retry when reusing old conn
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
-		var conn net.Conn
-		isOldConn := false
-
-		t.access.Lock()
-		if t.closed {
-			t.access.Unlock()
-			return nil, net.ErrClosed
-		}
-		for !t.disableReuse && !forceFresh && t.connections.Len() > 0 {
-			pooled := t.connections.PopBack()
-			if pooled == nil || pooled.conn == nil {
-				continue
-			}
-			if time.Since(pooled.lastUsed) > maxDotConnIdle {
-				_ = pooled.conn.Close()
-				continue
-			}
-			conn = pooled.conn
-			isOldConn = true
-			break
-		}
+	t.access.Lock()
+	if t.closed {
 		t.access.Unlock()
+		return nil, net.ErrClosed
+	}
+	var pooled net.Conn
+	if !t.disableReuse {
+		pooled = t.popPooledLocked()
+	}
+	shared := pooled == nil && !t.disableReuse && !t.serialOnlyLocked()
+	t.access.Unlock()
 
+	if shared {
+		return t.exchangeMux(ctx, m)
+	}
+	return t.exchangeExclusive(ctx, m, pooled)
+}
+
+// exchangeExclusive answers m on a connection that serves no other query in the
+// meantime: conn, which was taken from the pool, or a new one if conn is nil.
+func (t *dnsOverTLS) exchangeExclusive(ctx context.Context, m *D.Msg, conn net.Conn) (*D.Msg, error) {
+	isOldConn := conn != nil
+	for { // retry loop; only retry when reusing old conn
 		if conn == nil {
-			dial := t.dialContext
-			if t.dialFunc != nil {
-				dial = t.dialFunc
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if t.isClosed() {
+				return nil, net.ErrClosed
 			}
 			var err error
-			conn, err = dial(ctx)
+			conn, err = t.dial(ctx)
 			if err != nil {
 				if ctx.Err() != nil {
 					return nil, ctx.Err()
 				}
-				t.access.Lock()
-				closed := t.closed
-				t.access.Unlock()
-				if closed {
+				if t.isClosed() {
 					return nil, net.ErrClosed
 				}
 				return nil, err
 			}
-			t.access.Lock()
-			closed := t.closed
-			t.access.Unlock()
-			if closed {
+			if t.isClosed() {
 				_ = conn.Close()
 				return nil, net.ErrClosed
 			}
@@ -121,17 +121,7 @@ func (t *dnsOverTLS) ExchangeContext(ctx context.Context, m *D.Msg) (*D.Msg, err
 
 		exchangeTimeout := dotConnExchangeTimeout
 		if isOldConn {
-			exchangeTimeout = dotReusedConnTimeout
-			// Leave at least half of a caller-imposed deadline for a fresh
-			// dial if the reused connection turns out to be half-open.
-			if deadline, ok := ctx.Deadline(); ok {
-				if remaining := time.Until(deadline); remaining > 0 && remaining/2 < exchangeTimeout {
-					exchangeTimeout = remaining / 2
-				}
-			}
-			if exchangeTimeout <= 0 {
-				exchangeTimeout = time.Millisecond
-			}
+			exchangeTimeout = reusedDotTimeout(ctx)
 		}
 		msg, err := exchangeLengthPrefixedConnContext(ctx, conn, m, exchangeTimeout)
 		if err != nil {
@@ -139,14 +129,11 @@ func (t *dnsOverTLS) ExchangeContext(ctx context.Context, m *D.Msg) (*D.Msg, err
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
-			t.access.Lock()
-			closed := t.closed
-			t.access.Unlock()
-			if closed {
+			if t.isClosed() {
 				return nil, net.ErrClosed
 			}
 			if isOldConn { // stale pooled connection: dial fresh and retry once
-				forceFresh = true
+				conn, isOldConn = nil, false
 				continue
 			}
 			return nil, err
@@ -178,6 +165,52 @@ func (t *dnsOverTLS) ExchangeContext(ctx context.Context, m *D.Msg) (*D.Msg, err
 		t.access.Unlock()
 		return msg, nil
 	}
+}
+
+// popPooledLocked takes the most recently used pooled connection, and closes
+// those that were idle for too long. It returns nil if none is left.
+func (t *dnsOverTLS) popPooledLocked() net.Conn {
+	for t.connections.Len() > 0 {
+		pooled := t.connections.PopBack()
+		if pooled == nil || pooled.conn == nil {
+			continue
+		}
+		if time.Since(pooled.lastUsed) > maxDotConnIdle {
+			_ = pooled.conn.Close()
+			continue
+		}
+		return pooled.conn
+	}
+	return nil
+}
+
+func (t *dnsOverTLS) isClosed() bool {
+	t.access.Lock()
+	defer t.access.Unlock()
+	return t.closed
+}
+
+func (t *dnsOverTLS) dial(ctx context.Context) (net.Conn, error) {
+	if t.dialFunc != nil {
+		return t.dialFunc(ctx)
+	}
+	return t.dialContext(ctx)
+}
+
+// reusedDotTimeout returns how long a query waits on a connection that was
+// established earlier. It leaves at least half of a caller-imposed deadline for
+// a fresh dial if that connection turns out to be half-open.
+func reusedDotTimeout(ctx context.Context) time.Duration {
+	timeout := dotReusedConnTimeout
+	if deadline, ok := ctx.Deadline(); ok {
+		if remaining := time.Until(deadline); remaining > 0 && remaining/2 < timeout {
+			timeout = remaining / 2
+		}
+	}
+	if timeout <= 0 {
+		timeout = time.Millisecond
+	}
+	return timeout
 }
 
 // exchangeLengthPrefixedConn is a Background wrapper around
@@ -309,6 +342,7 @@ func (t *dnsOverTLS) dialContext(ctx context.Context) (net.Conn, error) {
 
 func (t *dnsOverTLS) ResetConnection() {
 	t.access.Lock()
+	t.closeMuxLocked(errDotMuxReset)
 	t.drainConnsLocked()
 	t.access.Unlock()
 }
@@ -317,6 +351,7 @@ func (t *dnsOverTLS) Close() error {
 	runtime.SetFinalizer(t, nil)
 	t.access.Lock()
 	t.closed = true
+	t.closeMuxLocked(net.ErrClosed)
 	t.drainConnsLocked()
 	t.access.Unlock()
 	return nil

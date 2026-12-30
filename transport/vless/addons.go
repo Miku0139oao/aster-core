@@ -40,6 +40,9 @@ func ReadAddons(data []byte) (*Addons, error) {
 			if err != nil {
 				return nil, err
 			}
+			if bytesLen > uint64(reader.Len()) { // the length is declared by the peer, check it before allocating
+				return nil, io.ErrUnexpectedEOF
+			}
 			bytesData := make([]byte, bytesLen)
 			_, err = io.ReadFull(reader, bytesData)
 			if err != nil {
