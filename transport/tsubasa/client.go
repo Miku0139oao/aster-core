@@ -446,6 +446,7 @@ type Client struct {
 
 	flows                          map[uint64]*stream
 	retired                        map[uint64]retiredStream
+	retiredOrder                   []uint64 // 按关闭先后排列，可能含已移除的流号
 	lastID                         uint64
 	initialMax, connMax, sent      uint64
 	consumed, buffered, lastCredit uint64

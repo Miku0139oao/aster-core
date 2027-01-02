@@ -84,10 +84,6 @@ func (c *Client) openLocked(addr string) (*stream, error) {
 		return nil, err
 	}
 	c.lastID = id
-	// 客户端流号均为奇数，只追踪最近 maxStreams 条已关闭流的在途数据。
-	if id > 2*maxStreams {
-		delete(c.retired, id-2*maxStreams)
-	}
 	s := &stream{c: c, id: id, limit: c.initialMax, readDeadline: deadline.MakePipeDeadline(), writeDeadline: deadline.MakePipeDeadline()}
 	c.flows[id] = s
 	return s, nil
@@ -295,6 +291,35 @@ func (c *Client) consume(n uint64) {
 // 本地 Close 后，对端在途数据仍会占用共享窗口。只归还新增区间，避免重复计数。
 type retiredStream struct{ highest, limit uint64 }
 
+// maxRetired 是同时追踪的已关闭流数量上限。
+const maxRetired = 2 * maxStreams
+
+// retire 追踪一条对端尚未发 FIN 的已关闭流，直到收到 FIN。新开流不影响追踪；只有
+// 超过 maxRetired 时才淘汰最早关闭的一条，它的在途数据最可能已经到齐。
+func (c *Client) retire(id uint64, r retiredStream) {
+	if c.retired == nil {
+		c.retired = make(map[uint64]retiredStream)
+	}
+	// limit-highest 只是对端尚未使用的额度，不是收到的数据，淘汰时不能归还，
+	// 否则连接窗口会超出 connWindow，守规矩的对端也会触发流重置。
+	for len(c.retired) >= maxRetired {
+		delete(c.retired, c.retiredOrder[0])
+		c.retiredOrder = c.retiredOrder[1:]
+	}
+	// 收到 FIN 的流只从 map 移除，队列积累到两倍上限时再一并清理。
+	if len(c.retiredOrder) >= 2*maxRetired {
+		live := make([]uint64, 0, maxRetired)
+		for _, old := range c.retiredOrder {
+			if _, ok := c.retired[old]; ok {
+				live = append(live, old)
+			}
+		}
+		c.retiredOrder = live
+	}
+	c.retired[id] = r
+	c.retiredOrder = append(c.retiredOrder, id)
+}
+
 func (c *Client) lateData(f streamFrame) {
 	prev, ok := c.retired[f.id]
 	end := f.offset + uint64(len(f.data))
@@ -401,24 +426,7 @@ func (s *stream) dropLocked(err error) {
 	if s.udp != nil {
 		delete(s.udp.flows, s.dst)
 	} else if !s.fin {
-		if s.c.retired == nil {
-			s.c.retired = make(map[uint64]retiredStream)
-		}
-		if len(s.c.retired) >= 2*maxStreams {
-			var oldestID uint64
-			var oldest retiredStream
-			first := true
-			for id, rs := range s.c.retired {
-				if first || id < oldestID {
-					oldestID, oldest, first = id, rs, false
-				}
-			}
-			delete(s.c.retired, oldestID)
-			if oldest.limit > oldest.highest {
-				s.c.credit(oldest.limit - oldest.highest)
-			}
-		}
-		s.c.retired[s.id] = retiredStream{s.highest, s.lastCredit + streamWindow}
+		s.c.retire(s.id, retiredStream{s.highest, s.lastCredit + streamWindow})
 	}
 	s.c.consume(s.highest - s.read)
 	s.input = bytes.Buffer{}

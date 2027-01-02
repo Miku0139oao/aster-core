@@ -108,11 +108,13 @@ func parseStreamPacket(p []byte) (pn, back uint64, frames []streamFrame, own []b
 	return
 }
 
-const maxStreamFrames = 64
+// maxStreamFrames 限制单个封包解析出的帧数，报告前缀里的帧另计。上限必须高于
+// 常见 MTU（含 9000 字节巨帧）能装下的最短帧数，否则合法封包永远无法被确认。
+const maxStreamFrames = 4096
 
 func (r frameCursor) frames(dst []streamFrame, report bool) ([]streamFrame, error) {
-	for len(r) != 0 {
-		if len(dst) >= maxStreamFrames {
+	for n := 0; len(r) != 0; n++ {
+		if n >= maxStreamFrames {
 			return nil, errStreamPacket
 		}
 		f := streamFrame{kind: r.octet()}

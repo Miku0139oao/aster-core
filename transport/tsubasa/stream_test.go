@@ -244,3 +244,48 @@ func TestReportGapMatchesRoundTripSixteenth(t *testing.T) {
 		t.Fatalf("high reportGap = %v, want 20ms", got)
 	}
 }
+
+func TestRetiredStreamEvictionKeepsWindow(t *testing.T) {
+	c, s := testStream(t)
+	// 最早关闭的流号反而最大：淘汰依关闭先后，不依流号。
+	const first = 1 << 20
+	for i := uint64(0); i < maxRetired; i++ {
+		c.retire(first-2*i, retiredStream{0, streamWindow})
+	}
+	c.deliver(streamFrame{kind: frameReset, id: s.id, value: 1})
+	if _, ok := c.retired[first]; ok || len(c.retired) != maxRetired {
+		t.Fatalf("earliest closed stream kept, %d retired", len(c.retired))
+	}
+	if _, ok := c.retired[s.id]; !ok {
+		t.Fatal("closed stream not retired")
+	}
+	// 对端一个字节也没发过，连接额度不能增加。
+	if c.consumed != 0 || c.lastCredit != 0 {
+		t.Fatalf("credited unsent data: consumed=%d last=%d", c.consumed, c.lastCredit)
+	}
+}
+
+func TestRetiredStreamCreditSurvivesNewStreams(t *testing.T) {
+	c, s := testStream(t)
+	s.Close()
+	for i := 0; i < 2*maxRetired+maxStreams; i++ {
+		// 确认已发的包并清空输出，只观察已关闭流的记录。
+		c.sender.ack(&ackReport{largest: c.sender.next - 1, next: c.sender.next}, time.Now())
+		for len(c.out) > 0 {
+			<-c.out
+		}
+		next, err := c.openLocked("example.org:443")
+		if err != nil {
+			t.Fatal(err)
+		}
+		next.closeLocked()
+		c.deliver(streamFrame{kind: frameData, id: next.id, fin: true})
+	}
+	if len(c.retired) != 1 || len(c.retiredOrder) > 2*maxRetired {
+		t.Fatalf("%d retired, %d queued", len(c.retired), len(c.retiredOrder))
+	}
+	c.deliver(streamFrame{kind: frameData, id: s.id, data: make([]byte, 1<<20), fin: true})
+	if c.consumed != 1<<20 || c.lastCredit != 1<<20 || len(c.retired) != 0 {
+		t.Fatalf("lost connection credit: consumed=%d last=%d retired=%d", c.consumed, c.lastCredit, len(c.retired))
+	}
+}
