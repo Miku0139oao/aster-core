@@ -145,7 +145,7 @@ func TestRequestHeaderLimit(t *testing.T) {
 	})
 
 	t.Run("closes a kept-alive connection", func(t *testing.T) {
-		conn, br, done := startHTTPProxyConn(t, measuringTunnel{}, authStore.Nil)
+		conn, br, _, state := startHTTPProxyConnState(t, measuringTunnel{}, authStore.Nil)
 		resp := writeHTTPProxyRequest(t, conn, br, plainKeepAliveRequest)
 		require.Equal(t, stdhttp.StatusOK, resp.StatusCode)
 
@@ -161,8 +161,21 @@ func TestRequestHeaderLimit(t *testing.T) {
 			_ = conn.Close()
 			<-writeDone
 		})
-		if reply := requireConnEnded(t, br, done); reply != "" {
-			require.Contains(t, reply, " 431 ")
+		select {
+		case err := <-state:
+			require.ErrorIs(t, err, net.ErrClosed, "the proxy left the connection open")
+		case <-time.After(5 * time.Second):
+			t.Fatal("proxy connection handler did not exit")
+		}
+
+		// The proxy closes with unread data. That may reset the connection and
+		// discard the reply, and macOS may deliver the reply but not the end of
+		// the connection in time, so a timeout is fine once the reply is here.
+		require.NoError(t, conn.SetReadDeadline(time.Now().Add(time.Second)))
+		reply, err := io.ReadAll(br)
+		var netErr net.Error
+		if len(reply) != 0 || errors.As(err, &netErr) && netErr.Timeout() {
+			require.Equal(t, string(requestHeaderTooLarge), string(reply))
 		}
 	})
 

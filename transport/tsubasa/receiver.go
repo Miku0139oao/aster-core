@@ -379,6 +379,9 @@ func (r *receiver) locateStripe(first uint64) (int, bool) {
 // insertStripe 在 at 插入一個起始於 first 的新條帶並回傳它。新條帶比 oldest
 // 更舊時由它接手：原本的 oldest 不再有額度豁免，合計超過預算就捨棄它的修復
 // 符號。其他條帶本來就在預算內，所以只需要處理這一條。
+//
+// 條帶數超過 receiveStripes 時淘汰最新的一條：已收的成員仍在 seen 中，只失去
+// 重建能力。stripeAllowed 保證此時新條帶必定不是最新的那條。
 func (r *receiver) insertStripe(at int, first uint64) *receiveStripe {
 	s := &receiveStripe{stripeSummary: stripeSummary{first: first}}
 	r.stripes = slices.Insert(r.stripes, at, s)
@@ -387,6 +390,12 @@ func (r *receiver) insertStripe(at int, first uint64) *receiveStripe {
 		if prev != nil && r.repairHeld > repairBudget {
 			r.dropRepairs(prev)
 		}
+	}
+	if n := len(r.stripes) - 1; n >= receiveStripes {
+		// accept 可能還持有這條條帶，markWhole 歸還位元組並讓它不再被重建。
+		r.markWhole(r.stripes[n])
+		r.stripes[n] = nil
+		r.stripes = r.stripes[:n]
 	}
 	return s
 }
@@ -476,8 +485,9 @@ func (r *receiver) setOf(first uint64) *receiveStripe {
 }
 
 // stripeAllowed 依序檢查：first>last 或跨度 >=receiveStripeSpan 拒絕；
-// last>=floor+receiveSpan 拒絕；已有同 first 條帶則接受，否則 at==0 或
-// len(r.stripes)<receiveStripes 才接受。
+// last>=floor+receiveSpan 拒絕；已有同 first 條帶則接受；未滿
+// receiveStripes 時接受；滿了只接受比最新條帶更舊的，由 insertStripe 淘汰
+// 最新的一條，否則補缺口的重傳進不來，next 無法前進，表也永遠清不空。
 func (r *receiver) stripeAllowed(first, last uint64) bool {
 	if first > last || last-first >= receiveStripeSpan {
 		return false
@@ -485,11 +495,8 @@ func (r *receiver) stripeAllowed(first, last uint64) bool {
 	if last >= r.floor+receiveSpan {
 		return false
 	}
-	_, found := r.locateStripe(first)
-	if found {
-		return true
-	}
-	return len(r.stripes) < receiveStripes
+	at, found := r.locateStripe(first)
+	return found || len(r.stripes) < receiveStripes || at < len(r.stripes)
 }
 
 // memberFrame 掃描幀列表中的成員幀，回傳其條帶起點與成員下標。
@@ -732,7 +739,7 @@ func (r *receiver) tryRebuild(s *receiveStripe, deliver func(streamFrame)) {
 			r.markWhole(s)
 		} else {
 			// rebuildMembers 回傳 false：累計 fails，留待下次收到修復
-			// 符號再嘗試。
+			// 符號或缺少的成員再嘗試。
 			s.fails++
 		}
 	}
@@ -754,8 +761,9 @@ func (r *receiver) markWhole(s *receiveStripe) {
 }
 
 // rebuildMembers 收集 kept 中缺的 idx 與對應半段來源後呼叫
-// streamFEC.recoverSources；false 表示方程組無解，true 時逐一解析 want
-// 內的封包並交付其中的幀。
+// streamFEC.recoverSources，再解析 want 內的封包並交付其中的幀。方程組無解
+// 或有封包無法使用時回傳 false：後者捨棄修復符號，可用的封包留作成員，條帶
+// 維持未完整，讓對端重傳其餘封包，不會把沒交付的資料報成已收到。
 func (r *receiver) rebuildMembers(s *receiveStripe, missing int, deliver func(streamFrame)) bool {
 	var want []int
 	sources := make([][]byte, 2*s.sources)
@@ -774,8 +782,13 @@ func (r *receiver) rebuildMembers(s *receiveStripe, missing int, deliver func(st
 	if len(want) != missing || !streamFEC.recoverSources(sources, s.repairs) {
 		return false
 	}
-	first, last := s.first, s.last
-	r.markWhole(s)
+	type rebuilt struct {
+		index  int
+		pn     uint64
+		own    []byte
+		frames []streamFrame
+	}
+	usable := make([]rebuilt, 0, len(want))
 	for _, idx := range want {
 		left, right := sources[2*idx], sources[2*idx+1]
 		if len(left) < len(right) || len(left) > len(right)+1 {
@@ -785,16 +798,28 @@ func (r *receiver) rebuildMembers(s *receiveStripe, missing int, deliver func(st
 		copy(raw, left)
 		copy(raw[len(left):], right)
 		pn, _, frames, own, err := parseStreamPacket(raw)
-		if err != nil || len(own) != len(raw) || pn < first || pn > last {
+		if err != nil || len(own) != len(raw) || pn < s.first || pn > s.last {
 			continue
 		}
-		// 還原出的封包沒有報告前綴，這裡只寫 seen、推 next 並交付幀。
-		if r.got(pn) {
-			continue
-		}
-		r.seen[pn] = true
-		r.advanceNext()
-		deliverFrames(frames, deliver)
+		usable = append(usable, rebuilt{idx, pn, own, frames})
 	}
-	return true
+	complete := len(usable) == len(want)
+	if complete {
+		r.markWhole(s)
+	} else {
+		r.dropRepairs(s)
+		for _, p := range usable {
+			r.addMember(s, p.pn, p.index, p.own)
+		}
+	}
+	for _, p := range usable {
+		// 還原出的封包沒有報告前綴，這裡只寫 seen、推 next 並交付幀。
+		if r.got(p.pn) {
+			continue
+		}
+		r.seen[p.pn] = true
+		r.advanceNext()
+		deliverFrames(p.frames, deliver)
+	}
+	return complete
 }

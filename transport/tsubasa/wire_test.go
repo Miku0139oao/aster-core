@@ -114,3 +114,23 @@ func TestStreamWireBounds(t *testing.T) {
 		}
 	}
 }
+
+func TestStreamFrameLimit(t *testing.T) {
+	report := []byte{0, 1, frameGone}
+	pings := func(n int) []byte {
+		return append([]byte{1, 0}, bytes.Repeat([]byte{framePing}, n)...)
+	}
+	for _, tc := range []struct {
+		n  int
+		ok bool
+	}{{65, true}, {1472, true}, {maxStreamFrames, true}, {maxStreamFrames + 1, false}} {
+		p := pings(tc.n)
+		// 报告前缀里的帧不占用额度，带不带报告结果必须一致。
+		for i, packet := range [][]byte{p, append(bytes.Clone(report), p...)} {
+			_, _, frames, _, err := parseStreamPacket(packet)
+			if (err == nil) != tc.ok || tc.ok && len(frames) != tc.n+i {
+				t.Errorf("%d frames, report=%v: parsed %d, err=%v", tc.n, i == 1, len(frames), err)
+			}
+		}
+	}
+}

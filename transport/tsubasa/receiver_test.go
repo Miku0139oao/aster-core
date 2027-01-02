@@ -556,20 +556,137 @@ func TestReceiverAcceptsRepairBeyondSpan(t *testing.T) {
 	}
 }
 
-func TestReceiverStripeLimitDropsNewest(t *testing.T) {
+func TestReceiverStripeLimitKeepsOldest(t *testing.T) {
 	r := receiver{floor: 1, next: 1}
 	for i := 0; i < receiveStripes; i++ {
 		r.stripes = append(r.stripes, &receiveStripe{stripeSummary: stripeSummary{first: uint64(2 + i)}})
 	}
-	// 满员时只接收已有条带，任何新条带（包括更靠前的）都按丢包处理，避免突破上限。
+	// 满员时更新的条带按丢包处理；已有条带与更靠前的条带照收，由后者挤掉最新的。
 	if r.stripeAllowed(uint64(2+receiveStripes), uint64(2+receiveStripes)) {
 		t.Fatal("accepted stripe beyond limit")
 	}
-	if r.stripeAllowed(1, 1) {
-		t.Fatal("accepted older stripe beyond limit")
+	if !r.stripeAllowed(1, 1) {
+		t.Fatal("rejected older stripe")
 	}
 	if !r.stripeAllowed(uint64(2+receiveStripes-1), uint64(2+receiveStripes-1)) {
 		t.Fatal("rejected existing stripe")
+	}
+	r.setOf(1)
+	if n := len(r.stripes); n != receiveStripes || r.stripes[0].first != 1 || r.stripes[n-1].first != receiveStripes {
+		t.Fatalf("%d stripes, first %d, last %d", n, r.stripes[0].first, r.stripes[n-1].first)
+	}
+}
+
+func acceptRaw(t *testing.T, r *receiver, raw []byte, back uint64, deliver func(streamFrame)) {
+	t.Helper()
+	pn, _, frames, own, err := parseStreamPacket(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.accept(0, pn, back, frames, own, time.Unix(1700000000, 0), deliver)
+}
+
+func TestReceiverFullStripeTableRecovers(t *testing.T) {
+	// 队首条带全部丢失，之后的条带占满表；重传必须能补上缺口并清空表。
+	var r receiver
+	delivered := 0
+	deliver := func(streamFrame) { delivered++ }
+	for i := uint64(0); i < receiveStripes; i++ {
+		acceptRaw(t, &r, packetAt(9+i, 9+i, 0, "x"), 8+i, deliver)
+	}
+	acceptRaw(t, &r, packetAt(9+receiveStripes, 9+receiveStripes, 0, "x"), 8+receiveStripes, deliver)
+	if r.got(9 + receiveStripes) {
+		t.Fatal("accepted newer stripe beyond limit")
+	}
+	for pn := uint64(1); pn <= 8; pn++ {
+		acceptRaw(t, &r, packetAt(pn, 1, int(pn-1), "h"), pn-1, deliver)
+		checkRepairAccounting(t, &r)
+		if len(r.stripes) > receiveStripes {
+			t.Fatalf("%d stripes", len(r.stripes))
+		}
+	}
+	if r.next != 9+receiveStripes || delivered != receiveStripes+8 {
+		t.Fatalf("next %d, delivered %d", r.next, delivered)
+	}
+	held := 0
+	for _, s := range r.stripes {
+		held += s.held
+	}
+	if r.held != held || r.buffered != held {
+		t.Fatalf("held %d buffered %d, stripes hold %d", r.held, r.buffered, held)
+	}
+}
+
+func TestReceiverEvictsStripeOfCurrentPacket(t *testing.T) {
+	// 同一封包是最新条带的成员，又带来更旧条带的修复帧：自己的条带会在处理途中被淘汰。
+	var r receiver
+	deliver := func(streamFrame) {}
+	for i := uint64(0); i < receiveStripes; i++ {
+		acceptRaw(t, &r, packetAt(9+2*i, 9+2*i, 0, "x"), 8+2*i, deliver)
+	}
+	last := uint64(9 + 2*(receiveStripes-1))
+	member := appendStreamFrame(packetAt(last+1, last, 1, "y"), repairFrame(0, 1, packetAt(1, 1, 0, "a"), packetAt(2, 1, 1, "b")))
+	acceptRaw(t, &r, member, last, deliver)
+	checkRepairAccounting(t, &r)
+	if _, found := r.locateStripe(last); found || len(r.stripes) != receiveStripes || r.stripes[0].first != 1 {
+		t.Fatalf("newest stripe kept: %d stripes", len(r.stripes))
+	}
+	held := 0
+	for _, s := range r.stripes {
+		held += s.held
+	}
+	if r.held != held || r.buffered != r.held+r.repairHeld {
+		t.Fatalf("held %d buffered %d repair %d, stripes hold %d", r.held, r.buffered, r.repairHeld, held)
+	}
+}
+
+func TestReceiverUnusableRebuildStaysIncomplete(t *testing.T) {
+	// 三个成员只收到 A；重建出的 C 无法解析。B 照常交付，条带不得报成完整。
+	a, b, c := packetAt(1, 1, 0, "A"), packetAt(2, 1, 1, "B"), packetAt(3, 1, 2, "C")
+	bad := append(append([]byte(nil), c...), 0xff)
+	var r receiver
+	var got string
+	deliver := func(f streamFrame) {
+		if f.kind == frameData {
+			got += string(f.data)
+		}
+	}
+	acceptRaw(t, &r, a, 0, deliver)
+	now := time.Unix(1700000000, 0)
+	for seed := uint32(0); seed < 4; seed++ {
+		pn := uint64(4 + seed)
+		r.accept(0, pn, pn-1, []streamFrame{repairFrame(seed, 2, a, b, bad)}, nil, now, deliver)
+	}
+	if got != "AB" || r.next != 3 || r.got(3) || len(r.stripes) != 1 || r.stripes[0].whole || r.stripes[0].received != 2 {
+		t.Fatalf("got %q next %d stripes %+v", got, r.next, r.report(now, 0).stripes)
+	}
+	checkRepairAccounting(t, &r)
+	// 对端重传 C 后条带完整，所有占用归还。
+	acceptRaw(t, &r, c, 2, deliver)
+	if got != "ABC" || r.next != 8 || r.buffered != 0 || r.held != 0 || r.oldest != nil {
+		t.Fatalf("after retransmission: got %q next %d buffered %d held %d", got, r.next, r.buffered, r.held)
+	}
+}
+
+func TestReceiverRebuildsPacketWithManyFrames(t *testing.T) {
+	a, b := packetAt(1, 1, 0, "A"), packetAt(2, 1, 1, "B")
+	for i := uint64(0); i < 100; i++ {
+		b = appendStreamFrame(b, streamFrame{kind: frameLimit, id: 2*i + 1, value: streamWindow})
+	}
+	var r receiver
+	limits := 0
+	deliver := func(f streamFrame) {
+		if f.kind == frameLimit {
+			limits++
+		}
+	}
+	acceptRaw(t, &r, a, 0, deliver)
+	for seed := uint32(0); seed < 2; seed++ {
+		pn := uint64(3 + seed)
+		r.accept(0, pn, pn-1, []streamFrame{repairFrame(seed, 1, a, b)}, nil, time.Unix(1700000000, 0), deliver)
+	}
+	if limits != 100 || r.next != 5 {
+		t.Fatalf("delivered %d limits, next %d", limits, r.next)
 	}
 }
 
