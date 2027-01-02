@@ -180,10 +180,18 @@ func (cfg *Config) dialWith(ctx context.Context, npaths int, targets []string, d
 		if err != nil {
 			return nil, err
 		}
-		// 多条流共用一个套接字，尽量为突发流量留出接收空间。
+		// 多条流共用一个套接字，尽量为突发流量留出收发空间。
 		if udp, ok := conn.(interface{ SetReadBuffer(int) error }); ok {
-			for size := 4 << 20; size >= 256<<10; size /= 2 {
+			for size := 16 << 20; size >= 256<<10; size /= 2 {
 				if udp.SetReadBuffer(size) == nil {
+					break
+				}
+			}
+		}
+		// 可靠数据的在途量受 sendWindow 限制，写缓冲过大只会让数据报在慢速上行排队。
+		if udp, ok := conn.(interface{ SetWriteBuffer(int) error }); ok {
+			for size := 2 << 20; size >= 256<<10; size /= 2 {
+				if udp.SetWriteBuffer(size) == nil {
 					break
 				}
 			}
