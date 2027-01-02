@@ -83,23 +83,36 @@ func newTestProxyConn(input string) (*benchConn, *bytes.Buffer) {
 // read seeing an immediate EOF.
 func startHTTPProxyConn(t *testing.T, tunnel C.Tunnel, store auth.AuthStore) (net.Conn, *bufio.Reader, <-chan struct{}) {
 	t.Helper()
+	conn, br, done, _ := startHTTPProxyConnState(t, tunnel, store)
+	return conn, br, done
+}
+
+// startHTTPProxyConnState also reports, once the handler has returned, the
+// error of using the proxy's side of the connection: net.ErrClosed if the
+// handler closed it. Unlike waiting for EOF on the client, this does not depend
+// on when the kernel tells the peer.
+func startHTTPProxyConnState(t *testing.T, tunnel C.Tunnel, store auth.AuthStore) (net.Conn, *bufio.Reader, <-chan struct{}, <-chan error) {
+	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = ln.Close() })
 	done := make(chan struct{})
+	state := make(chan error, 1)
 	go func() {
 		defer close(done)
 		conn, err := ln.Accept()
 		if err != nil {
+			state <- err
 			return
 		}
 		HandleConn(conn, tunnel, store, inbound.WithInName("http-in"))
+		state <- conn.SetDeadline(time.Time{})
 	}()
 	conn, err := net.Dial("tcp", ln.Addr().String())
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = conn.Close() })
 	require.NoError(t, conn.SetDeadline(time.Now().Add(5*time.Second)))
-	return conn, bufio.NewReader(conn), done
+	return conn, bufio.NewReader(conn), done, state
 }
 
 func writeHTTPProxyRequest(t *testing.T, conn net.Conn, br *bufio.Reader, request string) *stdhttp.Response {
