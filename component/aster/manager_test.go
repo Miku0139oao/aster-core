@@ -540,6 +540,24 @@ func TestManagerPreservesTrafficRecordedDuringReconfigure(t *testing.T) {
 	require.EqualValues(t, 15, persisted.Listeners[managed.name].Users[0].UploadBytes)
 }
 
+// waitRuntimeRetiring waits until Configure, whose result arrives on done, starts
+// draining runtime. Configure writes and syncs the store before that, which can
+// take seconds on a busy machine. It must not return while a recorder is held.
+func waitRuntimeRetiring(t *testing.T, runtime *runtimeState, done <-chan error) {
+	t.Helper()
+	timeout := time.After(30 * time.Second)
+	for retiring := false; !retiring; {
+		retiring = runtime.recorders.Load()&runtimeRetiring != 0
+		select {
+		case err := <-done:
+			t.Fatalf("Configure completed before draining its recorder: %v", err)
+		case <-timeout:
+			t.Fatal("Configure did not start draining the runtime")
+		case <-time.After(time.Millisecond):
+		}
+	}
+}
+
 func TestManagerDisableDrainsRetiringTraffic(t *testing.T) {
 	managed := newManagedVLESSTestListener()
 	registerManagedTestListener(t, managed)
@@ -561,14 +579,7 @@ func TestManagerDisableDrainsRetiringTraffic(t *testing.T) {
 
 	disableDone := make(chan error, 1)
 	go func() { disableDone <- manager.Configure(nil) }()
-	require.Eventually(t, func() bool {
-		return retiring.recorders.Load()&runtimeRetiring != 0
-	}, time.Second, time.Millisecond)
-	select {
-	case err := <-disableDone:
-		t.Fatalf("disable completed before draining its recorder: %v", err)
-	default:
-	}
+	waitRuntimeRetiring(t, retiring, disableDone)
 
 	addTraffic(&retiring.traffic[key].upload, 17)
 	manager.dirty.Store(true)
@@ -608,14 +619,7 @@ func TestManagerStorePathChangeDrainsRetiringTraffic(t *testing.T) {
 	go func() {
 		reconfigureDone <- manager.Configure(managerTestConfig(newStorePath, managed.name))
 	}()
-	require.Eventually(t, func() bool {
-		return retiring.recorders.Load()&runtimeRetiring != 0
-	}, time.Second, time.Millisecond)
-	select {
-	case err := <-reconfigureDone:
-		t.Fatalf("store-path change completed before draining its recorder: %v", err)
-	default:
-	}
+	waitRuntimeRetiring(t, retiring, reconfigureDone)
 
 	addTraffic(&retiring.traffic[key].download, 23)
 	manager.dirty.Store(true)
